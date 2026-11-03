@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- anthropic 协议构造 `ChatAnthropic` 时传入登记的 `max_output_tokens`。模型名不在 langchain-anthropic 内置 profile 表内（中转/非官方模型）时会静默回落 4096，而 Messages 协议下思考块计入 `max_tokens` 预算，思考型模型因此整轮只输出思考、正文为空（`stop_reason=max_tokens`）。
+- `ModelConfig.from_dict` 兼容历史 `max_tokens` 键，作为 `max_output_tokens` 的别名（仅当规范键缺席或为 0 时生效）。
+
+### 变更
+
+- anthropic 协议下 `max_output_tokens` 不再只是元数据，而是作为请求的 `max_tokens` 发送（调用未自带上限时生效），其他协议仍只作元数据。配置里若按模型能力填写了较大的值（如 128000），再把该 provider 切到 anthropic 协议，会按原值发送，超出模型或中转实际输出上限时请求被拒绝（400），需改为模型真实的最大输出 Token 数。
+- anthropic 协议下上下文压缩按登记的 `max_output_tokens` 预留输出空间（此前中转模型按 4096 的回落值预留）。登记值接近上下文窗口时可用输入预算明显变小；达到上下文窗口的 95% 后输入预算归零，模型调用报 `ContextOverflowError`。
+
 ## [1.0.16] - 2026-12-18
 
 ### 新增
