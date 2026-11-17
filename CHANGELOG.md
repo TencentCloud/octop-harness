@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- Add bounded binary download APIs for workspace, composite and cloud storage; reject oversized streams before buffering complete objects.
+
 ## [1.0.14] - 2026-12-02
 
 ### 新增
