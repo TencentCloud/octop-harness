@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复内置工具 `current_time` 在无系统时区数据库的环境（Windows、`python:*-slim` 镜像）下无法解析任何时区的问题，系统库缺失时自动回退到 `tzdata` wheel。
+
+### 变更
+
+- 运行时依赖新增 `tzdata`，为无系统时区数据库的环境提供时区数据。
+
 ## [1.0.13] - 2026-11-26
 
 ### 新增
