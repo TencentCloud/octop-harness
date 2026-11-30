@@ -47,6 +47,22 @@
 | 💬 | **Teams** | Peer inbox; `peer_invoke_mode` selects sync / async / both |
 | ⌨️ | **Terminal CLI** | Interactive chat, provider/skill config, and agent management |
 
+### CubeSandbox backend
+
+Install `octop-harness[cubesandbox-native,remote-backends]` for the native
+SDK and PostgreSQL locking, or use `[cubesandbox,remote-backends]` for the E2B
+compatibility SDK. Resolve a backend with
+`{"type": "cubesandbox", "template": "...", "octop_user": "...", "octop_agent": "..."}`.
+Set `CUBE_API_URL`, the SDK's API key environment variable, and
+`OCTOP_CUBESANDBOX_LOCK_DSN` on the harness host. Managed hosts must share the
+lock database. The default `octop_scope` of `agent` reuses a sandbox per agent.
+Use `user` to share the workspace across that user's agents. Closing a backend
+releases its connection. Call `destroy()` to terminate the sandbox explicitly.
+Add `workspace_backup` (a nested backend spec such as `{"type": "cos", "bucket": "..."}`)
+to mirror the sandbox workspace into object storage: it is copied into every freshly
+created sandbox, and `archive_workspace()` pushes it back before the sandbox goes away.
+
+
 ## Why Octop Harness?
 
 octop-harness is a library (not an app) that turns deepagents into a deployable runtime. A single `HarnessAgentManager` owns a registry of agents; each agent wires together a model, a set of tools/skills, a memory backend, and a LangGraph checkpoint — all assembled through the `harness` layering discipline (L0 I/O helpers → L1 workspace facade → L2 business logic → L3 assembly).
@@ -98,8 +114,16 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
   `memory_save` reports conflicts or incomplete checks. Duplicates remain stored
   and are suppressed against matching session context. Uncertain checks leave facts
   active. File-tool guards complement the host's shell/OS permissions.
-- Remember requests use `memory_save(content, topic)` to persist directly through
-  octop-memory; `memory_search` / `memory_get` retrieve additional history.
+- Remember requests use `memory_save(content, topic, kind)` to persist directly through
+  octop-memory; the current model chooses Fact, Preference, Decision or Task without
+  an extra classification call. Omitted kind remains Fact; topic/entity type is separate.
+  Typed saves require the companion unreleased memory `save(kind=...)` API: old versions
+  return an upgrade error rather than silently saving a Fact. Release/adopt memory first;
+  dependency declarations remain on the existing release until a supporting release exists.
+  Historical facts are unchanged and saving a Task does not schedule a reminder.
+  `memory_search` / `memory_get` retrieve additional history.
+  CI checks released-library compatibility separately from the classified-save
+  source contract pinned to the companion memory PR revision.
 - Eligible conversation content is captured as **L0 raw events**, then distilled asynchronously into **L2 atoms** (`AtomCard`s) and **L3 entity pages**. Runtime failures are excluded; normal troubleshooting knowledge and explicit remember requests remain eligible.
 - Model failures raise after retries; retry eligibility follows LangChain's defaults, with the existing retry budget and backoff settings. Callers must handle exceptions from `call()` / streaming. Checkpoints retain failed tasks without adding a synthetic assistant reply. Hosts display errors separately; automatic team failure notifications use `configurable.octop_memory_capture_exclude=true` to keep diagnostics out of memory.
 - Powered by the octop-memory middleware; memory travels with the workspace.
@@ -118,6 +142,20 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
   text is not logged.
   Set `memory_recall_inject_enabled=False` on `HarnessAgentConfig` to disable
   fresh automatic recall while retaining memory tools and exact replay of old turns.
+- Host middlewares registered via `HarnessAgentConfig(middleware=[...])` run
+  after `MemoryMiddleware` and can call `get_recall_candidates(message)` (from
+  `octop_harness.middleware`) in `before_model` to inspect a read-only tuple of
+  `RecallCandidate` records (`atom_id`, 1-based `rank`, `layer`, `role_hint`,
+  `timestamp_iso`) stamped for the turn. It returns `()` when recall ran with no
+  hits, and `None` when recall is disabled, unsupported, or invalidated by a
+  content rewrite. Read it in `before_model` rather than `wrap_model_call`,
+  because `MemoryMiddleware` replays and strips private snapshot metadata before
+  forwarding API copies.
+
+You can guide candidate and episode extraction with `memory_extract_keep_rules` and
+`memory_extract_skip_rules`. Each accepts up to 2,000 characters. Empty values use
+the built-in prompt. Explicit rules require a version of octop-memory that exposes
+`MemoryService.supports_extraction_rules`.
 
 Memory extraction can be configured independently of main chat:
 `memory_extract_max_tokens` sets the candidate/episode output budget (default
@@ -128,6 +166,15 @@ to 1 second and doubles up to 60 seconds. Only transport/transient HTTP failures
 are retried. SDK retries are disabled on separate cached model instances, so
 main-chat retry settings are unaffected. `ChatModelFactory.get_chat_model(ref,
 max_retries=0)` exposes that isolated construction path.
+
+Automatic context compaction follows deepagents' defaults (trigger at 85% of
+the context window and keep 10% when the model profile exposes
+`max_input_tokens`). Override it on `HarnessAgentConfig` with
+`summarization_trigger`, `summarization_keep`, and `summarization_trim_tokens`.
+`summarization_enabled=False` turns off that automatic trigger and tool-argument
+truncation. The middleware stays installed, so `/compact` and a real
+context-window overflow can still summarize, and an earlier summary stays
+applied on later turns. `/compact` keeps its own recent-message tail.
 
 `memory_aux_thinking="auto"` or `"off"` disables thinking for known Qwen3/QwQ
 chat-template models; unsupported models keep their defaults. `"on"` keeps the
@@ -163,13 +210,14 @@ config = HarnessAgentConfig(
 )
 ```
 
-Generated files are stored under `generated/images/` and `generated/videos/` in the agent workspace. The tools
-are deferred by default and become visible through the configured tool-search strategy only when needed.
-Expected provider failures return a structured, model-visible error envelope with retry guidance instead of
-terminating the agent stream.
+Generated files are stored under `generated/images/`, `generated/videos/`, and `generated/3d/` in the agent
+workspace. The tools (`generate_image`, `generate_video`, `generate_3d`) are deferred by default and become visible
+through the configured tool-search strategy only when needed. Expected provider failures return a structured,
+model-visible error envelope with retry guidance instead of terminating the agent stream.
 
-For separate image and video routes, configure named providers. Built-in adapters cover Volcengine Ark
-(Seedream/Seedance), Alibaba Cloud Model Studio (Wan), and MiniMax (image-01/H3):
+For separate image, video, and 3D routes, configure named providers. Built-in adapters cover Volcengine Ark
+(Seedream/Seedance), Alibaba Cloud Model Studio (Wan), MiniMax (image-01/H3), and Tencent Cloud TokenHub
+(Hy-Image / Hy-Video / Hy3D 3.6):
 
 ```python
 from octop_harness import HarnessAgentConfig, MediaGenerationConfig, MediaProviderConfig
@@ -216,7 +264,7 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
 
 ## How to Use
 
-Current release: **1.0.8**. See the [release notes](CHANGELOG.md).
+Current release: **1.0.13**. See the [release notes](CHANGELOG.md).
 
 ### Prerequisites
 - **Python 3.12+**
@@ -279,6 +327,18 @@ async for chunk in agent.stream(request):
     print(chunk.delta, end="")
 ```
 
+### Per-invocation tool permissions
+
+Pass `ChatRequest(messages="Hello", allowed_tools=[])` for a chat-only turn, or
+an exact tool-name list such as `["web_fetch"]` to narrow that invocation.
+`None` keeps existing behavior. This ceiling intersects configured permissions
+and Ask/Plan restrictions, filters the final tool catalog, and rejects forbidden
+tool calls before execution. Managed subagents and in-process HITL resumes retain
+the request scope; concurrent requests do not mutate the agent configuration.
+Hosts must derive the ceiling from trusted authorization data. Custom tools and
+precompiled subagents remain responsible for operations they perform internally.
+Tool permissions do not remove private memory already included in model context.
+
 ### Progressive tool loading
 
 Large, low-frequency tool sets can be hidden until the model needs them. The
@@ -332,6 +392,39 @@ HITL `resume_hitl(thread_id, decisions)` retains the paused stream's user, tool
 selections and other request configuration across nested approvals. The host must
 authorize the resume caller. This context is process-local, isolated by thread,
 and released when the resumed stream finishes or the agent closes.
+
+### Scheduled SQLite checkpoint backups
+
+PostgreSQL checkpoint tables are shared. Scheduled retention skips them.
+Hosts can prune a verified thread offline after
+pausing its execution, resumption and forks across all hosts.
+
+With a Memory version exposing `acheckpoint_activity(thread_id)`, Harness holds
+that activity scope through calls, streams, HITL resumes, history reads and state
+updates. Cancellation drains accepted saver I/O before releasing the lease, and
+late saver tasks are rejected. The v3 stream keeps its scope across pull tasks
+until it finishes or is aborted. Hosts
+using `agent.graph` directly must guard the entire operation with
+`async with agent.checkpoint_activity(thread_id)`; the equivalent helper is
+`octop_harness.memory.checkpoint_activity(checkpointer, thread_id)`. This also
+applies to history forks and their source reads. All runtimes sharing those
+threads must participate before a host enables coordinated PostgreSQL retention.
+Older Memory versions remain compatible, but provide no coordination guarantee.
+
+With checkpoint retention enabled, `OCTOP_CHECKPOINT_BACKUP_BEFORE_PRUNE`
+defaults to `first`. The first cleanup with eligible checkpoints attempts to
+write `memory.sqlite.pre-prune.bak`. If the database plus WAL and 10% headroom
+do not fit, or if the copy fails, maintenance warns and continues pruning.
+`memory.sqlite.pre-prune.done` records the attempt and its outcome so later
+cleanups do not retry. Remove the marker to allow one more attempt the next
+time there are eligible checkpoints.
+
+Set the mode to `always` to replace the backup before every cleanup and defer
+checkpoint pruning if the backup cannot be written. Legacy values `1`,
+`true`, `on`, and `yes` also select `always`. Set `off` (or `0`, `false`,
+or `no`) to disable backups. Maintenance expires the backup after 7 days
+by default. Set `OCTOP_CHECKPOINT_BACKUP_KEEP_DAYS=0` to keep it indefinitely.
+Expiration leaves the marker in place.
 
 ## Documentation
 
@@ -449,3 +542,9 @@ async with ManagedMCPClient({"transport": "stdio", "command": "my-mcp", "args": 
 Explicit `await client.aclose()` is also supported. Closed or disconnected clients
 must be replaced; writes are never retried automatically. Default MCP tool loading
 remains stateless.
+
+For Octop group-chat protection, deploy this capability together with a gateway
+that emits `InboundMessage.allowed_tools` and an Octop version that forwards it.
+The Octop release must upgrade both SDKs; older gateways silently lack the field,
+while older harness versions reject the new request parameter. Source integration
+tests are distinct from acceptance with the released, locked dependency set.

@@ -11,6 +11,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 可选网页搜索 `keenable`（`keenable_search`）。显式配置 `["keenable"]` 无需 API key（每 IP 每小时 1000 次）；设置 `KEENABLE_API_KEY` 走带 key 的端点并提高限额。仅在设置 `KEENABLE_API_KEY` 后才加入 `auto`，默认工具集不变。
 
+## [1.0.13] - 2026-11-26
+
+### 新增
+
+- 支持按专家配置记忆提取的保留规则和跳过规则。
+
+### 变更
+
+- 将 `octop-memory` 的最低依赖版本从 `1.0.6` 提升至 `1.0.7`。
+
+### 修复
+
+- 首次及后续动态挂载的 MCP 服务可在当轮显式选择；未选择的服务工具继续隐藏。
+- `memory_search` 返回带图原话的文字，过滤图片引用和图片数据；跳过只有图片的命中。旧库原话索引待升级时，工具会显示升级提示，并保留已命中的长期记忆。
+- `memory_get` 打开带图原始记录时保留文字和分页位置，纯图片摘录返回没有可用内容。
+- 修复事件循环退出时同步关闭 SQLite checkpointer 可能触发的后台线程异常。
+
+## [1.0.12] - 2026-11-26
+
+### 新增
+
+- 新增按回合限制 `allowed_tools` 的能力，并在工具执行入口强制执行。
+- 新增只读记忆召回候选接口，宿主中间件可获取候选元数据。
+- 新增 CubeSandbox 后端及工作区恢复能力，支持远程命令、虚拟文件系统和沙箱复用。
+- 文件系统中间件按回合捕获文件写入前后状态，支持生成变更记录和恢复。
+
+### 修复
+
+- 将 `octop-memory` 最低依赖升级到 `1.0.6`。
+- 修复记忆运行时对已移除 LangGraph 消息 reducer 的依赖。
+- SQLite checkpoint 数据库损坏时，中止裁剪与 vacuum，避免继续破坏数据。
+- 修复浏览器导航目标和 profile 名称的路径安全检查。
+- 工具筛选时始终保留 `memory_save`。
+- OBS 客户端改用单个秒级超时，并跳过 agents 目录中缺少 YAML frontmatter 的普通 Markdown。
+- 托管 ACP 智能体初始化时保留 checkpointer，支持继续已有会话。
+
+## [1.0.11] - 2026-11-17
+
+### 新增
+
+- 托管 ACP 回合可以带上本轮的 MCP 服务器、会话模式和附加提示。YOLO 会切到代理公布的免审批模式，并自动放行未被硬拦截的权限请求。代理拒绝这批 MCP 时，会话改为不带这些工具继续。
+
+### 修复
+
+- Memory 支持活动锁时，checkpoint 的执行、恢复和读写会避开宿主裁剪；取消或提前结束也会等图退出再放锁。直接改图（如分叉）可调用 `HarnessAgent.checkpoint_activity(thread_id)`。
+- 最低依赖 octop-memory 1.0.5。定时裁剪跳过 PostgreSQL 共享表；宿主确认线程归属并暂停该线程后，可用离线接口按线程裁剪。SQLite 会把保留边界仍需要的旧消息并入边界 checkpoint，再删掉更早的父链。
+
+## [1.0.10] - 2026-11-15
+
+### 新增
+
+- 每个 agent 可单独配置自动压缩的触发、保留和截断，也可关闭自动触发。`/compact` 和上下文溢出仍可摘要。
+- 配置 `managed_runner` 后，该 agent 把每一轮转发给指定 ACP runner，不再进入模型循环。
+
+### 修复
+
+- OpenAI 兼容流式调用只保留最后一个 chunk 的 usage，避免累计 usage 被重复累加。
+
+## [1.0.9] - 2026-11-10
+
+### 新增
+
+- MiniMax（国内站 / 国际站）供应商预设加入 MiniMax-M3 和 MiniMax-M3.1-Flash，上下文 1M，原生多模态。
+
+### 修复
+
+- `/compact` 写入的摘要事件带上 `cutoff_message_id` 和 `created_at_index`，与 deepagents 自动摘要一致：压缩后保留的消息不再带着已被摘要掉的对话所绑定的 Claude 推理块；截止点优先按消息 id 定位，仅在 id 找不到时才回退为「摘要 + 最新消息」。
+- 已禁用的 skill 不再出现在系统提示词中；请求级 `skills` 过滤（包括 Ask/Plan 模式的 `skills=[]`）也作用于提示词。此前只拦截文件工具访问，模型仍能看到这些 skill。
+- 存储的摘要截止点超出当前消息列表时，回退为「摘要 + 最新消息」，模型不再只看到旧摘要；切片不会从裸工具结果开始。
+- 空闲维护时清理旧的 LangGraph checkpoint，默认保留每个线程最近 20 个及恢复依赖，跳过有待处理工作的线程。保留窗口、裁剪前备份及 VACUUM 仍可配置。
+- `memory_save(content, topic, kind)` 支持 Fact、Preference、Decision、Task；中英文运行时规则引导当前对话模型直接选择类别，不额外调用分类模型。旧调用默认 Fact；连接不支持 kind 的旧 memory 库时，非 Fact 保存明确提示升级，不静默降级。需先合入并安装 memory 对应 API；保存 Task 不创建提醒，历史事实不变。
+
+### 变更
+
+- 要求 `deepagents>=0.7.35`，随之需要 langchain 1.4.9+、langchain-core 1.7.6+、langgraph 1.2.12+。主 agent 的模型拒答仍作为普通回复返回，不中断本轮；子 agent 拒答时，`task` 结果会说明拒答原因，不再是空字符串。系统提示词中 skill 段落的位置有变化，升级后第一轮提示词缓存会失效一次。
+- SQLite checkpoint 裁剪默认只在首次清理前尝试备份，备份保留 7 天。空间不足或备份失败时继续裁剪，标记会阻止重复尝试。`always` 要求每次备份成功后才裁剪，`off` 关闭备份。
+- LangGraph checkpoint 默认在调用退出时保存（`OCTOP_CHECKPOINT_DURABILITY=exit`），减少中间步骤的写入。若进程在一轮进行中被强制终止，该轮尚未落盘的消息、工具结果和执行进度会丢失，已产生的外部工具副作用可能仍在。设 `OCTOP_CHECKPOINT_DURABILITY=async` 可恢复按步骤异步保存，也可设为 `sync` 按步骤同步保存。
+
 ## [1.0.8] - 2026-11-05
 
 ### 新增
