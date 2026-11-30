@@ -1827,6 +1827,8 @@ class HarnessAgent:
                     team=self._team_manager,
                     language=cfg.language,
                     skills_rendered_late=True,
+                    mcp_server_configs=cfg.mcp_server_configs,
+                    mcp_tool_names=self._mcp_tool_name_set,
                 )
             )
 
