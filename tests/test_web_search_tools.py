@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
@@ -432,47 +432,280 @@ class TestGoogleSearch:
 # ---------------------------------------------------------------------------
 
 
+class _KimiResp:
+    def __init__(self, status_code: int = 200, body: Any = None, *, bad_json: bool = False) -> None:
+        self.status_code = status_code
+        self._body = body
+        self._bad_json = bad_json
+
+    def json(self) -> Any:
+        if self._bad_json:
+            raise ValueError("invalid json")
+        return self._body
+
+
+def _kimi_client(
+    responses: dict[str, _KimiResp | Exception],
+    calls: list[dict[str, Any]],
+) -> type:
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> _KimiResp:
+            calls.append({"url": url, "headers": headers, "payload": json})
+            outcome = responses[url]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    return _FakeClient
+
+
+_KIMI_BODY = {
+    "search_results": [
+        {
+            "title": "Kimi API",
+            "url": "https://platform.moonshot.cn/docs/api/web-search",
+            "snippet": "Web search results",
+            "site_name": "Kimi Open Platform",
+            "date": "2026-10-20",
+        }
+    ]
+}
+
+
 class TestKimiSearch:
     @pytest.fixture(autouse=True)
     def _clean(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
 
     @pytest.mark.asyncio
-    async def test_missing_api_key_returns_error(self) -> None:
+    @pytest.mark.parametrize("raw_key", ["", "   "])
+    async def test_missing_api_key_returns_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        raw_key: str,
+    ) -> None:
+        if raw_key:
+            monkeypatch.setenv("MOONSHOT_API_KEY", raw_key)
         result = await kimi_search.ainvoke({"query": "x"})
         assert "MOONSHOT_API_KEY" in result
 
     @pytest.mark.asyncio
-    async def test_calls_sdk_when_configured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_calls_search_api_default_cn(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", " secret ")
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(body=_KIMI_BODY),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
+            result = await kimi_search.ainvoke({"query": "  agent search  "})
+
+        assert json.loads(result) == _KIMI_BODY["search_results"]
+        assert len(calls) == 1
+        assert calls[0]["url"] == "https://api.moonshot.cn/v1/tools/search"
+        assert calls[0]["headers"] == {
+            "Authorization": "Bearer secret",
+            "Content-Type": "application/json",
+        }
+        assert calls[0]["payload"] == {
+            "text_query": "agent search",
+            "limit": 5,
+            "include_content": False,
+        }
+
+    @pytest.mark.asyncio
+    async def test_explicit_limit_and_include_content(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
         monkeypatch.setenv("MOONSHOT_API_KEY", "secret")
-        captured: dict[str, Any] = {}
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(body=_KIMI_BODY),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
+            await kimi_search.ainvoke({"query": "hello", "limit": 3, "include_content": True})
 
-        # Build a fake ``openai`` module exposing ``AsyncOpenAI``.
-        class _FakeChatCompletions:
-            async def create(self, **kwargs: Any) -> Any:
-                captured["call"] = kwargs
-                return SimpleNamespace(
-                    choices=[SimpleNamespace(message=SimpleNamespace(content="answer"))],
-                )
+        assert calls[0]["payload"] == {
+            "text_query": "hello",
+            "limit": 3,
+            "include_content": True,
+        }
 
-        class _FakeChat:
-            def __init__(self) -> None:
-                self.completions = _FakeChatCompletions()
+    @pytest.mark.asyncio
+    async def test_empty_results_returns_no_results_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
 
-        class _FakeAsyncOpenAI:
-            def __init__(self, **kwargs: Any) -> None:
-                captured["init"] = kwargs
-                self.chat = _FakeChat()
+        monkeypatch.setenv("MOONSHOT_API_KEY", "secret")
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(body={"search_results": []}),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
+            result = await kimi_search.ainvoke({"query": "nothing"})
+        assert result == "No results found."
 
-        fake_module = ModuleType("openai")
-        fake_module.AsyncOpenAI = _FakeAsyncOpenAI  # type: ignore[attr-defined]
-        with patch.dict(sys.modules, {"openai": fake_module}):
+    @pytest.mark.asyncio
+    async def test_falls_back_to_intl_on_401(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "intl-key")
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(status_code=401),
+            mod.INTL_ENDPOINT: _KimiResp(body=_KIMI_BODY),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
             result = await kimi_search.ainvoke({"query": "hello"})
-        assert result == "answer"
-        assert captured["init"]["api_key"] == "secret"
-        assert captured["init"]["base_url"].startswith("https://api.moonshot.cn")
-        assert captured["call"]["model"].startswith("moonshot-")
-        assert any(t.get("type") == "web_search" for t in captured["call"]["tools"])
+
+        assert [c["url"] for c in calls] == [mod.DEFAULT_ENDPOINT, mod.INTL_ENDPOINT]
+        assert json.loads(result) == _KIMI_BODY["search_results"]
+
+    @pytest.mark.asyncio
+    async def test_intl_fallback_surfaces_non_401_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "intl-key")
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(status_code=401),
+            mod.INTL_ENDPOINT: _KimiResp(status_code=402),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
+            result = await kimi_search.ainvoke({"query": "hello"})
+        assert "insufficient balance" in result
+
+    @pytest.mark.asyncio
+    async def test_both_regions_401_returns_auth_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "bad-key")
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(status_code=401),
+            mod.INTL_ENDPOINT: _KimiResp(status_code=401),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
+            result = await kimi_search.ainvoke({"query": "hello"})
+        assert [c["url"] for c in calls] == [mod.DEFAULT_ENDPOINT, mod.INTL_ENDPOINT]
+        assert "authentication failed" in result
+
+    @pytest.mark.asyncio
+    async def test_intl_fallback_network_error_preserves_auth_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "cn-key")
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(status_code=401),
+            mod.INTL_ENDPOINT: mod.httpx.ConnectError("network down"),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
+            result = await kimi_search.ainvoke({"query": "hello"})
+        assert "authentication failed" in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("payload", "message"),
+        [
+            ({"query": ""}, "must not be empty"),
+            ({"query": "   "}, "must not be empty"),
+            ({"query": "x", "limit": 0}, "between 1 and 20"),
+            ({"query": "x", "limit": 21}, "between 1 and 20"),
+        ],
+    )
+    async def test_rejects_invalid_parameters(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        payload: dict[str, Any],
+        message: str,
+    ) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "secret")
+        calls: list[dict[str, Any]] = []
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client({}, calls)):
+            result = await kimi_search.ainvoke(payload)
+        assert message in result
+        assert calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [
+            (402, "insufficient balance"),
+            (403, "authentication failed"),
+            (429, "rate limit"),
+            (503, "HTTP 503"),
+        ],
+    )
+    async def test_maps_actionable_http_errors_without_fallback(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        status: int,
+        message: str,
+    ) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "secret")
+        calls: list[dict[str, Any]] = []
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(status_code=status),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, calls)):
+            result = await kimi_search.ainvoke({"query": "x"})
+        assert message in result
+        assert [c["url"] for c in calls] == [mod.DEFAULT_ENDPOINT]
+
+    @pytest.mark.asyncio
+    async def test_invalid_json_returns_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "secret")
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(bad_json=True),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, [])):
+            result = await kimi_search.ainvoke({"query": "x"})
+        assert "non-JSON" in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [{}, {"search_results": "bad"}])
+    async def test_invalid_payload_shape_returns_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        body: dict[str, Any],
+    ) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "secret")
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: _KimiResp(body=body),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, [])):
+            result = await kimi_search.ainvoke({"query": "x"})
+        assert "invalid response" in result
+
+    @pytest.mark.asyncio
+    async def test_primary_network_failure_returns_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_harness.builtin.tools.web_search import kimi as mod
+
+        monkeypatch.setenv("MOONSHOT_API_KEY", "secret")
+        responses: dict[str, _KimiResp | Exception] = {
+            mod.DEFAULT_ENDPOINT: mod.httpx.ConnectError("connection refused"),
+        }
+        with patch.object(mod.httpx, "AsyncClient", _kimi_client(responses, [])):
+            result = await kimi_search.ainvoke({"query": "x"})
+        assert "Kimi Search request failed" in result
 
 
 # ---------------------------------------------------------------------------
