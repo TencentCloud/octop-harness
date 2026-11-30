@@ -271,13 +271,63 @@ def build_chat_model(provider: ProviderConfig, model: ModelConfig) -> BaseChatMo
 
 
 def _is_codex_base_url(base_url: str | None) -> bool:
-    """Match the ChatGPT Codex endpoint, without affecting API-key providers."""
+    """Match the legacy ChatGPT Codex endpoint, without affecting API-key providers."""
     endpoint = urlsplit(base_url or "")
     return (
         endpoint.scheme == "https"
         and endpoint.hostname == "chatgpt.com"
         and endpoint.path.rstrip("/") == "/backend-api/codex"
     )
+
+
+def _is_chatgpt_plan_provider(provider: ProviderConfig) -> bool:
+    """Whether requests are billed to the user's ChatGPT plan.
+
+    ``ProviderConfig.chatgpt_plan`` marks the official Sign in with ChatGPT
+    route (``https://api.openai.com/v1`` + OAuth access token). The legacy
+    ChatGPT Codex base URL keeps the same request shape for older configs.
+    """
+    return bool(getattr(provider, "chatgpt_plan", False)) or _is_codex_base_url(provider.base_url)
+
+
+# Responses fields the ChatGPT plan route rejects (Sign in with ChatGPT
+# preview limitations). ``previous_response_id`` is also dropped: HTTP
+# requests must carry the full history in ``input``.
+_CHATGPT_PLAN_UNSUPPORTED_FIELDS: tuple[str, ...] = (
+    "background",
+    "conversation",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "multi_agent",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+)
+
+
+def _adapt_chatgpt_plan_payload(payload: dict[str, Any]) -> None:
+    """Force stateless requests and drop fields the ChatGPT plan route rejects.
+
+    Streaming itself comes from ``streaming=True`` on the model; it is not
+    forced here so LangChain keeps control of the request path it chose.
+    """
+    for key in _CHATGPT_PLAN_UNSUPPORTED_FIELDS:
+        payload.pop(key, None)
+    extra_body = payload.get("extra_body")
+    if isinstance(extra_body, dict):
+        for key in _CHATGPT_PLAN_UNSUPPORTED_FIELDS:
+            extra_body.pop(key, None)
+        if not extra_body:
+            payload.pop("extra_body", None)
+    payload["store"] = False
 
 
 def _build_openai(provider: ProviderConfig, model: ModelConfig, *, max_retries: int | None = None) -> BaseChatModel:
@@ -301,14 +351,18 @@ def _build_openai(provider: ProviderConfig, model: ModelConfig, *, max_retries: 
     }
     if max_retries is not None:
         kwargs["max_retries"] = max_retries
-    is_codex = _is_codex_base_url(provider.base_url)
-    use_responses_api = is_codex or model.api_mode == "responses"
+    is_chatgpt_plan = _is_chatgpt_plan_provider(provider)
+    if provider.api_key_provider is not None:
+        # The OpenAI SDK resolves callables before each request, so renewed
+        # OAuth access tokens apply without rebuilding the model.
+        kwargs["api_key"] = provider.api_key_provider
+    use_responses_api = is_chatgpt_plan or model.api_mode == "responses"
     if model.native_tool_search and not use_responses_api:
         raise ValueError("OpenAI native_tool_search requires api_mode='responses'")
     kwargs["use_responses_api"] = use_responses_api
     if use_responses_api:
         kwargs["output_version"] = "responses/v1"
-    if is_codex:
+    if is_chatgpt_plan:
         # ChatGPT plan tokens require stateless, streaming Responses requests.
         # Keep the complete history, including encrypted reasoning for replay.
         kwargs.update(
@@ -333,11 +387,11 @@ def _build_openai(provider: ProviderConfig, model: ModelConfig, *, max_retries: 
     # client's Timeout(read=...).
     kwargs["timeout"] = LLM_HTTP_TIMEOUT
     instance: BaseChatModel = cls(**kwargs)
-    instance._harness_codex = is_codex  # type: ignore[attr-defined]
+    instance._harness_chatgpt_plan = is_chatgpt_plan  # type: ignore[attr-defined]
 
     fallback_instance: BaseChatModel | None = None
-    # Codex is Responses-only; never retry it through Chat Completions.
-    if model.api_fallback == "chat_completions" and not is_codex:
+    # The ChatGPT plan route is Responses-only; never retry it through Chat Completions.
+    if model.api_fallback == "chat_completions" and not is_chatgpt_plan:
         fallback_kwargs = dict(kwargs)
         fallback_kwargs["use_responses_api"] = False
         fallback_kwargs.pop("output_version", None)
@@ -749,9 +803,10 @@ def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
             # part. Images stay. Copies only messages that change.
             input_ = _omit_inline_file_blocks(input_)
             payload: dict[str, Any] = super()._get_request_payload(input_, stop=stop, **kwargs)
-            if getattr(self, "_harness_codex", False):
+            if getattr(self, "_harness_chatgpt_plan", False):
                 source_messages = _source_messages_for_payload(input_, kwargs, self._convert_input)
                 _adapt_codex_instructions(payload, source_messages)
+                _adapt_chatgpt_plan_payload(payload)
             messages_out = payload.get("messages")
             if not isinstance(messages_out, list):
                 return payload

@@ -524,6 +524,17 @@ class ProviderConfig:
     # most OpenAI-compatible vendors omit usage from streams without it.
     # Disable for relays that reject the ``stream_options`` field.
     stream_usage: bool = True
+    # openai protocol only: the provider authenticates with a Sign in with
+    # ChatGPT OAuth access token authorized for ChatGPT plan usage
+    # (``chatgpt.tokens.use.direct``). Requests go to the public Responses API
+    # and must be stateless streams (``store: false``, ``stream: true``)
+    # without the fields that route rejects.
+    chatgpt_plan: bool = False
+    # Optional per-request credential source. When set, the OpenAI client calls
+    # it before each request instead of reusing ``api_key``, so hosts can renew
+    # short-lived OAuth access tokens without rebuilding agents. ``api_key``
+    # stays required as the initial / display credential. Not serialized.
+    api_key_provider: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -575,6 +586,7 @@ class ProviderConfig:
             "session_header": self.session_header,
             "models": [m.to_dict() for m in self.models],
             "stream_usage": self.stream_usage,
+            "chatgpt_plan": self.chatgpt_plan,
         }
 
     @classmethod
@@ -590,6 +602,7 @@ class ProviderConfig:
             session_header=_optional_session_header(data.get("session_header")),
             models=[ModelConfig.from_dict(m) for m in data.get("models") or []],
             stream_usage=bool(data.get("stream_usage", True)),
+            chatgpt_plan=bool(data.get("chatgpt_plan", False)),
         )
 
 
