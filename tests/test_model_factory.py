@@ -817,6 +817,7 @@ class TestChatGPTPlanResponses:
         instance = build_chat_model(self._provider(api_key_provider=supplier), ModelConfig(id="gpt-5.5"))
         assert callable(instance.openai_api_key)
 
+
 class TestResponsesApiFallback:
     class UnsupportedEndpointError(Exception):
         status_code = 404
