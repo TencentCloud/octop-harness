@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 声明 `tzdata` 运行时依赖，修复 Windows 和缺少系统时区库的镜像中内置 `current_time` 对所有时区报 Unknown timezone 的问题。
+
 ## [1.0.13] - 2026-11-26
 
 ### 新增
