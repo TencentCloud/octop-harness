@@ -1607,7 +1607,12 @@ class HarnessAgent:
             build_send_file_to_user_tool(self._workspace),
             *build_env_file_tools(self._workspace),
         ]
-        tools.extend(load_web_search_tools(cfg.web_search_tools))
+        tools.extend(
+            load_web_search_tools(
+                cfg.web_search_tools,
+                kimi_region=cfg.kimi_search_region,
+            )
+        )
         if self._ask_user_active():
             tools.append(ask_user_question)
         if cfg.media_generation is not None and cfg.media_generation.has_api_key():
