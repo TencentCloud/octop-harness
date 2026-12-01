@@ -819,6 +819,10 @@ class HarnessAgentConfig:
     #     ``ValueError``; missing env vars raise ``RuntimeError`` so
     #     misconfiguration surfaces at agent construction time.
     web_search_tools: bool | Literal["auto", "all"] | Sequence[str] = "auto"
+    # Optional Kimi Search endpoint region passed through by hosts ("cn" →
+    # api.moonshot.cn, "intl" → api.moonshot.ai; None falls back to
+    # MOONSHOT_SEARCH_REGION and defaults to "cn").
+    kimi_search_region: Literal["cn", "intl"] | None = None
 
     # —— MCP servers (langchain-mcp-adapters) ——
     # Connection specs keyed by server name. When created via
@@ -954,12 +958,7 @@ class HarnessAgentConfig:
         if self.memory_aux_extra_body is not None and not isinstance(self.memory_aux_extra_body, dict):
             raise ValueError("memory_aux_extra_body must be a dict when set")
 
-        if self.manual_document_policy not in ("auto", "user", "agent"):
-            raise ValueError(
-                f"manual_document_policy must be 'auto', 'user', or 'agent', got {self.manual_document_policy!r}",
-            )
-        if self.language not in ("en", "zh"):
-            raise ValueError(f"language must be 'en' or 'zh', got {self.language!r}")
+        _validate_enum_choices(self)
         if self.tool_search_mode not in ("client", "native", "eager"):
             raise ValueError(
                 f"tool_search_mode must be 'client', 'native', or 'eager', got {self.tool_search_mode!r}",
@@ -1181,6 +1180,7 @@ class HarnessAgentConfig:
             "summarization_trim_tokens": self.summarization_trim_tokens,
             "media_generation": self.media_generation.to_dict() if self.media_generation is not None else None,
             "web_search_tools": _web_search_tools_to_jsonable(self.web_search_tools),
+            "kimi_search_region": self.kimi_search_region,
             "mcp_server_configs": dict(self.mcp_server_configs),
             "mcp_default_servers": list(self.mcp_default_servers) if self.mcp_default_servers else None,
             "acp_runners": _acp_runners_to_jsonable(self.acp_runners),
@@ -1377,6 +1377,19 @@ def _coerce_config_field(
     else:
         coerced = value
     return coerced
+
+
+def _validate_enum_choices(config: HarnessAgentConfig) -> None:
+    if config.manual_document_policy not in ("auto", "user", "agent"):
+        raise ValueError(
+            f"manual_document_policy must be 'auto', 'user', or 'agent', got {config.manual_document_policy!r}",
+        )
+    if config.kimi_search_region is not None and config.kimi_search_region not in ("cn", "intl"):
+        raise ValueError(
+            f"kimi_search_region must be 'cn', 'intl', or None, got {config.kimi_search_region!r}",
+        )
+    if config.language not in ("en", "zh"):
+        raise ValueError(f"language must be 'en' or 'zh', got {config.language!r}")
 
 
 def _validate_summarization_settings(config: HarnessAgentConfig) -> None:
