@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- Windows 上并行写入工作区文件时，`resolve()` 偶尔返回带 `\\?\` 前缀的路径，导致 `BackendWorkspace` 误判为工作区外并抛出 `PermissionError`；现在统一去掉该前缀后再比较。
+
 ## [1.0.13] - 2026-11-26
 
 ### 新增

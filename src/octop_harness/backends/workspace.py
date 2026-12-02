@@ -352,6 +352,27 @@ def remote_workspace_virtual_root(workspace_dir: Path) -> str:
     return f"/.octop/workspaces/{name}"
 
 
+_WIN_EXTENDED_PREFIX = "\\\\?\\"
+_WIN_EXTENDED_UNC_PREFIX = _WIN_EXTENDED_PREFIX + "UNC\\"
+
+
+def _resolve_without_extended_prefix(path: Path) -> Path:
+    """``path.resolve()`` without a Windows ``\\\\?\\`` extended-length prefix.
+
+    On Windows, ``ntpath.realpath`` keeps the ``\\\\?\\`` prefix when it
+    cannot re-open the plain path (for example while another thread is
+    still writing the file). The workspace root resolves without it, so
+    ``relative_to`` would then reject a path that is inside the workspace.
+    """
+    resolved = path.resolve()
+    text = str(resolved)
+    if text.upper().startswith(_WIN_EXTENDED_UNC_PREFIX):
+        return Path("\\\\" + text[len(_WIN_EXTENDED_UNC_PREFIX) :])
+    if text.startswith(_WIN_EXTENDED_PREFIX):
+        return Path(text[len(_WIN_EXTENDED_PREFIX) :])
+    return resolved
+
+
 def _local_workspace_path(fragment: str, workspace_dir: Path) -> Path:
     local = (workspace_dir / fragment).resolve()
     local.relative_to(workspace_dir.resolve())
@@ -500,7 +521,7 @@ class BackendWorkspace:
         fragment = self._stored_relative(s)
         if getattr(self._backend, "sandbox_fs", False):
             return "/" if not fragment or fragment == "." else f"/{fragment}"
-        resolved = str((self._workspace_dir / fragment).resolve())
+        resolved = str(_resolve_without_extended_prefix(self._workspace_dir / fragment))
         try:
             Path(resolved).relative_to(self._workspace_dir)
         except ValueError as exc:
@@ -539,12 +560,12 @@ class BackendWorkspace:
             return self._remap_cloud_absolute(mapped) if is_cloud_storage_backend(self._backend) else mapped
 
         fragment = self._stored_relative(s) if map_system_paths else _strip_relative_prefix(s.replace("\\", "/"))
-        workspace = self._workspace_dir.resolve()
+        workspace = _resolve_without_extended_prefix(self._workspace_dir)
         if not fragment or fragment == ".":
             local = workspace
             rel_posix = ""
         else:
-            local = (workspace / fragment).resolve()
+            local = _resolve_without_extended_prefix(workspace / fragment)
             try:
                 rel_posix = local.relative_to(workspace).as_posix()
             except ValueError as exc:

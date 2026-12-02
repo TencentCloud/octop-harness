@@ -68,6 +68,25 @@ class TestBackendWorkspace:
         with pytest.raises(PermissionError, match="outside workspace"):
             ws.exists("../outside.txt")
 
+    def test_windows_extended_prefix_on_resolved_file_stays_inside_workspace(
+        self, fs_backend: Any, tmp_path: Path
+    ) -> None:
+        # Windows realpath keeps ``\\?\`` when the file is busy (e.g. still being
+        # written by a parallel task); the workspace root resolves without it.
+        ws = BackendWorkspace(fs_backend, tmp_path)
+        target = "generated/images/image-1.png"
+        real_resolve = Path.resolve
+
+        def resolve_with_prefix(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict=strict)
+            if resolved.name == "image-1.png":
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        with patch.object(Path, "resolve", resolve_with_prefix):
+            assert ws.resolve_path(target) == str(tmp_path / target)
+            assert ws._backend_storage_key(target) == str(tmp_path / target)
+
     def test_exists(self, fs_backend: Any, tmp_path: Path) -> None:
         ws = BackendWorkspace(fs_backend, tmp_path)
         assert not ws.exists("missing.md")
