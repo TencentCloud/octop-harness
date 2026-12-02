@@ -16,7 +16,8 @@ import json
 import logging
 import re
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Set as AbstractSet
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -138,10 +139,76 @@ _HOST_DISPATCH_TOOLS = ("ask_agent", "agent_list")
 # Stable entry for long-tail tools. Its schema never changes, so it can sit in
 # the cached tool prefix while the selected schemas move to the turn note.
 _DEFERRED_TOOL_NAME = "call_deferred_tool"
+# Marks a relocated long-tail tool whose full JSON schema was already delivered
+# in the turn note, so downstream ToolSearchMiddleware allows forwarded calls.
+_DECISION_DELIVERED_EXTRA = "_octop_decision_schema_delivered"
 # Matches no teammate. A wrap-up that clears nobody closes dispatch for the
 # rest of that turn.
 _DISPATCH_CLOSED = frozenset({"\x00"})
 _AGENT_AT_TOKEN_RE = re.compile(r"@([^\W\d_][\w\-]*)(?![\w./\-~]*\.\w)")
+_BRACKET_LABEL_RE = re.compile(r"^\s*[\[【]([^\]】]{1,80})[\]】]")
+
+
+def _extract_bracket_label(text: str) -> str:
+    match = _BRACKET_LABEL_RE.match(text or "")
+    return match.group(1).strip() if match else ""
+
+
+def _mcp_server_for_tool(
+    name: str,
+    ordered_servers: list[str],
+    *,
+    mcp_tool_names: AbstractSet[str] = frozenset(),
+) -> str | None:
+    if mcp_tool_names and name not in mcp_tool_names:
+        return None
+    for server in ordered_servers:
+        if name.startswith(f"{server}_"):
+            return server
+    return None
+
+
+def _mcp_server_candidate(
+    server: str,
+    tools: list[Any],
+    spec: Mapping[str, Any],
+    *,
+    chinese: bool,
+) -> Candidate:
+    prefix_token = f"{server}_"
+    raw_prefix = str(spec.get("tool_description_prefix") or "").strip()
+    first_desc = _tool_description(tools[0]) if tools else ""
+    label = (
+        str(spec.get("display_name") or "").strip()
+        or _extract_bracket_label(raw_prefix)
+        or _extract_bracket_label(first_desc)
+        or server.split("__", 1)[0]
+        or server
+    )
+    short_names = [name.removeprefix(prefix_token) for tool in tools if (name := _tool_name(tool))]
+    server_desc = str(spec.get("server_description") or "").strip()
+    sample = ", ".join(short_names[:10])
+    if len(short_names) > 10:
+        sample += ", …"
+    if server_desc:
+        tools_summary = f"工具({len(short_names)}): {sample}" if chinese else f"Tools ({len(short_names)}): {sample}"
+        description = f"{server_desc} {tools_summary}".strip()
+    else:
+        snippets: list[str] = []
+        for tool in tools[:6]:
+            tname = _tool_name(tool).removeprefix(prefix_token)
+            tdesc = _tool_description(tool).strip()
+            if raw_prefix and tdesc.startswith(raw_prefix):
+                tdesc = tdesc[len(raw_prefix) :].strip()
+            elif label and _extract_bracket_label(tdesc) == label:
+                tdesc = _BRACKET_LABEL_RE.sub("", tdesc, count=1).strip()
+            snippets.append(f"{tname}: {_clip(tdesc, 36)}" if tdesc else tname)
+        description = "; ".join(snippets)
+    return Candidate(
+        id=f"mcp:{server}",
+        label=label,
+        description=_clip(description, _BLURB_LIMIT),
+    )
 
 
 def _call_with_savings(
@@ -248,20 +315,26 @@ def _clip(text: str, limit: int) -> str:
     return cleaned[: limit - 1].rstrip() + "…"
 
 
+_STATEMENT_TEMPLATES_ZH: dict[str, str] = {
+    "skill": "这轮需要技能「{label}」。{detail}",
+    "mcp": "这轮需要连接器「{label}」的工具。{detail}",
+    "tool": "这轮需要工具「{label}」。{detail}",
+    "member": "这轮应该派给成员「{label}」。{detail}",
+}
+_STATEMENT_TEMPLATES_EN: dict[str, str] = {
+    "skill": 'The skill "{label}" is needed for this request.{detail}',
+    "mcp": 'Tools from connector "{label}" are needed for this request.{detail}',
+    "tool": 'The tool "{label}" is needed for this request.{detail}',
+    "member": 'The teammate "{label}" should work on this request.{detail}',
+}
+
+
 def _statement(kind: str, label: str, description: str, *, chinese: bool) -> str:
     blurb = _clip(description, _BLURB_LIMIT)
     detail = f" {blurb}" if blurb else ""
-    if chinese:
-        if kind == "skill":
-            return f"这轮需要技能「{label}」。{detail}".strip()
-        if kind == "tool":
-            return f"这轮需要工具「{label}」。{detail}".strip()
-        return f"这轮应该派给成员「{label}」。{detail}".strip()
-    if kind == "skill":
-        return f'The skill "{label}" is needed for this request.{detail}'
-    if kind == "tool":
-        return f'The tool "{label}" is needed for this request.{detail}'
-    return f'The teammate "{label}" should work on this request.{detail}'
+    templates = _STATEMENT_TEMPLATES_ZH if chinese else _STATEMENT_TEMPLATES_EN
+    template = templates.get(kind, templates["member"])
+    return template.format(label=label, detail=detail).strip()
 
 
 class _DeferredCallArgs(BaseModel):
@@ -319,6 +392,8 @@ class _Work:
     skill_rows: list[dict[str, Any]] | None = None
     tool_ids: list[str] | None = None
     tools_in: list[Any] | None = None
+    tool_groups: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    tool_labels: dict[str, str] = field(default_factory=dict)
     member_ids: list[str] | None = None
     forced_member_ids: list[str] = field(default_factory=list)
     member_labels: dict[str, str] = field(default_factory=dict)
@@ -342,12 +417,16 @@ class DecisionMiddleware(AgentMiddleware[Any, Any]):
         language: str = "zh",
         scorer: Any | None = None,
         skills_rendered_late: bool = False,
+        mcp_server_configs: Mapping[str, Any] | None = None,
+        mcp_tool_names: AbstractSet[str] | None = None,
     ) -> None:
         super().__init__()
         self._config = config
         self._team = team
         self._chinese = language != "en"
         self._skills_rendered_late = skills_rendered_late
+        self._mcp_server_configs: Mapping[str, Any] = mcp_server_configs if mcp_server_configs is not None else {}
+        self._mcp_tool_names: AbstractSet[str] = mcp_tool_names if mcp_tool_names is not None else frozenset()
         self._scorer = scorer or HttpDecisionClient(
             endpoint=config.endpoint,
             api_key=config.api_key,
@@ -509,16 +588,40 @@ class DecisionMiddleware(AgentMiddleware[Any, Any]):
         named = [name for tool in tools_in if (name := _tool_name(tool))]
         if len(named) <= self._config.tool_min_count:
             return
+        ordered_servers = sorted(
+            (str(key) for key in self._mcp_server_configs if str(key).strip()),
+            key=len,
+            reverse=True,
+        )
+        grouped: dict[str, list[Any]] = {}
+        standalone: list[Any] = []
         # Builtin tools stay in context. Spending a question on them only
         # crowds out the long tail the decision model can actually drop.
-        candidates = [
-            Candidate(id=name, label=name, description=_clip(_tool_description(tool), _BLURB_LIMIT))
-            for tool in tools_in
-            if (name := _tool_name(tool))
-            and _deferrable(tool)
-            and name not in _TOOLS_ALWAYS_KEPT
-            and name != _DEFERRED_TOOL_NAME
-        ]
+        for tool in tools_in:
+            name = _tool_name(tool)
+            if not name or not _deferrable(tool) or name in _TOOLS_ALWAYS_KEPT or name == _DEFERRED_TOOL_NAME:
+                continue
+            server = _mcp_server_for_tool(
+                name,
+                ordered_servers,
+                mcp_tool_names=self._mcp_tool_names,
+            )
+            if server is not None:
+                grouped.setdefault(server, []).append(tool)
+            else:
+                standalone.append(tool)
+
+        candidates: list[Candidate] = []
+        for server, server_tools in grouped.items():
+            raw_spec = self._mcp_server_configs.get(server)
+            spec = raw_spec if isinstance(raw_spec, Mapping) else {}
+            cand = _mcp_server_candidate(server, server_tools, spec, chinese=self._chinese)
+            work.tool_groups[cand.id] = tuple(name for t in server_tools if (name := _tool_name(t)))
+            work.tool_labels[cand.id] = cand.label
+            candidates.append(cand)
+        for tool in standalone:
+            name = _tool_name(tool)
+            candidates.append(Candidate(id=name, label=name, description=_clip(_tool_description(tool), _BLURB_LIMIT)))
         if not candidates:
             return
         chosen = lexical_shortlist(candidates, text, limit=_CATALOG_LIMIT)
@@ -527,8 +630,9 @@ class DecisionMiddleware(AgentMiddleware[Any, Any]):
         work.tools_in = tools_in
         work.tool_ids = [item.id for item in chosen]
         for item in chosen:
+            stmt_kind = "mcp" if item.id in work.tool_groups else "tool"
             work.statements.append(
-                ("tool:" + item.id, _statement("tool", item.label, item.description, chinese=self._chinese))
+                ("tool:" + item.id, _statement(stmt_kind, item.label, item.description, chinese=self._chinese))
             )
 
     def _collect_members(self, request: ModelRequest, text: str, work: _Work) -> None:
@@ -755,7 +859,8 @@ class DecisionMiddleware(AgentMiddleware[Any, Any]):
             stable.append(self._deferred_call_tool)
         if has_long_tail or saw_dispatcher:
             request = request.override(tools=stable)
-        self._remember_deferred(request, [*direct, *deferred] if has_long_tail else [])
+        relocated = [_mark_decision_delivered(tool) for tool in deferred]
+        self._remember_deferred(request, [*direct, *relocated] if has_long_tail else [])
         return request, _deferred_tool_note(deferred, chinese=self._chinese)
 
     def _remember_deferred(self, request: ModelRequest, tools: list[Any]) -> None:
@@ -821,6 +926,16 @@ class DecisionMiddleware(AgentMiddleware[Any, Any]):
             return self._part("skill", None, scores), None
         return self._part("skill", chosen, scores), set(chosen) | set(unasked)
 
+    def _expand_tool_ids(self, work: _Work, ids: list[str]) -> set[str]:
+        expanded: set[str] = set()
+        for item_id in ids:
+            members = work.tool_groups.get(item_id)
+            if members is not None:
+                expanded.update(members)
+            else:
+                expanded.add(item_id)
+        return expanded
+
     def _apply_tools(self, work: _Work, probabilities: dict[str, float]) -> tuple[dict[str, Any], set[str]]:
         assert work.tool_ids is not None and work.tools_in is not None
         scores = _prefixed(probabilities, "tool")
@@ -833,17 +948,15 @@ class DecisionMiddleware(AgentMiddleware[Any, Any]):
             slack=_KEEP_SLACK,
         )
         if chosen is None:
-            # A real "no" on every asked tool drops the long tail. Missing
-            # scores keep the catalog — a partial reply is not a verdict.
-            # Either way the tool list stays the stable core set; kept
-            # long-tail schemas move to the turn note.
+            # A real "no" on every asked tool drops the long tail cleanly (without
+            # leaking overflow items from `unasked`). Missing scores keep the
+            # catalog — a partial reply is not a verdict.
             if _fully_scored(scores, asked):
-                kept = set(unasked) | _TOOLS_ALWAYS_KEPT
-                return self._part("tool", [], scores), kept
+                return self._part("tool", [], scores, work.tool_labels), set(_TOOLS_ALWAYS_KEPT)
             names = {name for tool in work.tools_in if (name := _tool_name(tool)) and name != _DEFERRED_TOOL_NAME}
-            return self._part("tool", None, scores), names
-        kept = set(chosen) | set(unasked) | _TOOLS_ALWAYS_KEPT
-        return self._part("tool", chosen, scores), kept
+            return self._part("tool", None, scores, work.tool_labels), names
+        kept = self._expand_tool_ids(work, chosen) | self._expand_tool_ids(work, unasked) | _TOOLS_ALWAYS_KEPT
+        return self._part("tool", chosen, scores, work.tool_labels), kept
 
     def _apply_members(
         self, request: ModelRequest, work: _Work, probabilities: dict[str, float]
@@ -1487,6 +1600,15 @@ def finalize_decision_skill_prompt(request: ModelRequest) -> ModelRequest:
     return request
 
 
+def _mark_decision_delivered(tool: Any) -> Any:
+    """Tag a relocated long-tail tool copy whose full schema is in the turn note."""
+    if not isinstance(tool, BaseTool):
+        return tool
+    extras = dict(tool.extras or {})
+    extras[_DECISION_DELIVERED_EXTRA] = True
+    return tool.model_copy(update={"extras": extras})
+
+
 def _tool_args_schema(tool: Any) -> str:
     schema = getattr(tool, "args_schema", None)
     model_json_schema = getattr(schema, "model_json_schema", None)
@@ -1497,6 +1619,8 @@ def _tool_args_schema(tool: Any) -> str:
             return ""
         if isinstance(raw, dict):
             return json.dumps(raw, ensure_ascii=False, sort_keys=True)
+    if isinstance(schema, dict):
+        return json.dumps(schema, ensure_ascii=False, sort_keys=True)
     if isinstance(tool, dict):
         return json.dumps(tool, ensure_ascii=False, sort_keys=True)
     return ""
