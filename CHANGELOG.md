@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复 openai SDK 3.x（httpx2 栈）下构造 OpenAI 协议模型报 `Invalid timeout: expected a number, `None`, a tuple or `httpx2.Timeout`` 的问题：共享超时策略 `LLM_HTTP_TIMEOUT` 改为可移植的 `(connect, read, write, pool)` 元组形式（#336）。
+
 ## [1.0.13] - 2026-11-26
 
 ### 新增
