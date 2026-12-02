@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
-- 修复 openai SDK 3.x（httpx2 栈）下构造 OpenAI 协议模型报 `Invalid timeout: expected a number, `None`, a tuple or `httpx2.Timeout`` 的问题：共享超时策略 `LLM_HTTP_TIMEOUT` 改为可移植的 `(connect, read, write, pool)` 元组形式（#336）。
+- 修复 OpenAI SDK 3.x 下创建 OpenAI 兼容模型时出现的 `Invalid timeout` 错误，保留既有连接、读取、写入和连接池超时设置（#336）。
+
+### 变更
+
+- 将 `octop-memory` 最低版本提升至 `1.0.8`。
 
 ## [1.0.13] - 2026-11-26
 
