@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Use only user text for multimodal memory recall while retaining image blocks in model requests.
 ### 变更
 
 - 将 `octop-memory` 最低版本提升至 `1.0.8`。
