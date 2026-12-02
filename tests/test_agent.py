@@ -143,6 +143,31 @@ class TestDeferredGraph:
             assert agent.checkpointer is saver
         assert create.call_count == 1
 
+    async def test_async_first_use_compiles_off_the_event_loop(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        import threading
+
+        saver = MagicMock(name="saver")
+        saver.aget_tuple = AsyncMock(return_value=None)
+        compile_threads: list[int] = []
+        with mock_model_factory(), stub_create_deep_agent as create:
+            graph = create.return_value
+            graph.aget_state = AsyncMock(return_value=MagicMock(values={}))
+
+            def record(*_args: Any, **_kwargs: Any) -> Any:
+                compile_threads.append(threading.get_ident())
+                return graph
+
+            create.side_effect = record
+            agent = HarnessAgent(replace(cfg, checkpointer=saver), defer_graph=True)
+            await agent.aget_history("t1")
+        assert compile_threads
+        assert threading.get_ident() not in compile_threads
+
     def test_concurrent_first_use_compiles_once(
         self,
         cfg: HarnessAgentConfig,
