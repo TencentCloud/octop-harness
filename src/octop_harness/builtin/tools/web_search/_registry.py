@@ -120,8 +120,25 @@ def _missing_env(env_vars: tuple[str, ...]) -> list[str]:
     return [name for name in env_vars if not os.getenv(name)]
 
 
+def _instantiate_provider(
+    name: str,
+    loader: Any,
+    *,
+    kimi_region: Literal["cn", "intl"] | None,
+    kimi_base_url: str | None,
+) -> Any:
+    if name == "kimi" and (kimi_region is not None or kimi_base_url is not None):
+        from octop_harness.builtin.tools.web_search.kimi import build_kimi_search_tool
+
+        return build_kimi_search_tool(region=kimi_region, base_url=kimi_base_url)
+    return loader()
+
+
 def load_web_search_tools(
     policy: bool | Literal["auto", "all"] | Iterable[str] = False,
+    *,
+    kimi_region: Literal["cn", "intl"] | None = None,
+    kimi_base_url: str | None = None,
 ) -> list[Any]:
     """Resolve a web-search policy into a list of LangChain tools.
 
@@ -133,10 +150,25 @@ def load_web_search_tools(
         out: list[Any] = []
         for name, (env_vars, loader) in WEB_SEARCH_PROVIDERS.items():
             if _provider_available(env_vars + _AUTO_REQUIRED_ENV.get(name, ())):
-                out.append(loader())
+                out.append(
+                    _instantiate_provider(
+                        name,
+                        loader,
+                        kimi_region=kimi_region,
+                        kimi_base_url=kimi_base_url,
+                    ),
+                )
         return out
     if policy == "all":
-        return [loader() for _, loader in WEB_SEARCH_PROVIDERS.values()]
+        return [
+            _instantiate_provider(
+                name,
+                loader,
+                kimi_region=kimi_region,
+                kimi_base_url=kimi_base_url,
+            )
+            for name, (_, loader) in WEB_SEARCH_PROVIDERS.items()
+        ]
 
     # Explicit list.
     names = list(policy)
@@ -158,7 +190,14 @@ def load_web_search_tools(
                 f"missing: {missing}. Either set them or remove "
                 f"{name!r} from web_search_tools.",
             )
-        out.append(loader())
+        out.append(
+            _instantiate_provider(
+                name,
+                loader,
+                kimi_region=kimi_region,
+                kimi_base_url=kimi_base_url,
+            ),
+        )
     return out
 
 

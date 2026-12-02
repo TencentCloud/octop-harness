@@ -1607,7 +1607,12 @@ class HarnessAgent:
             build_send_file_to_user_tool(self._workspace),
             *build_env_file_tools(self._workspace),
         ]
-        tools.extend(load_web_search_tools(cfg.web_search_tools))
+        tools.extend(
+            load_web_search_tools(
+                cfg.web_search_tools,
+                kimi_region=cfg.kimi_search_region,
+            )
+        )
         if self._ask_user_active():
             tools.append(ask_user_question)
         if cfg.media_generation is not None and cfg.media_generation.has_api_key():
@@ -1827,6 +1832,8 @@ class HarnessAgent:
                     team=self._team_manager,
                     language=cfg.language,
                     skills_rendered_late=True,
+                    mcp_server_configs=cfg.mcp_server_configs,
+                    mcp_tool_names=self._mcp_tool_name_set,
                 )
             )
 
@@ -1868,6 +1875,8 @@ class HarnessAgent:
                 media_tools.add("generate_image")
             if cfg.media_generation.has_video_provider():
                 media_tools.add("generate_video")
+            if cfg.media_generation.has_three_d_provider():
+                media_tools.add("generate_3d")
             deferred_tools = deferred_tools | media_tools
         if not (deferred_tools or cfg.defer_mcp_tools) or cfg.tool_search_mode == "eager":
             return None
@@ -2020,13 +2029,13 @@ class HarnessAgent:
         )
         if cfg.media_generation is None:
             directive += (
-                " Image and video generation tools are not configured in this runtime. "
+                " Image, video, and 3D generation tools are not configured in this runtime. "
                 "If the user asks for generated media, state that configuration is required; "
                 "do not claim that media was generated."
             )
         elif not cfg.media_generation.has_api_key():
             directive += (
-                " Image and video generation tools are unavailable because media-provider "
+                " Image, video, and 3D generation tools are unavailable because media-provider "
                 "credentials are missing. If the user asks for generated media, ask them to "
                 "configure credentials in the host application; do not retry or claim success."
             )
