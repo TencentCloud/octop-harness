@@ -84,6 +84,81 @@ def cfg(tmp_path: Path) -> HarnessAgentConfig:
 # ---------------------------------------------------------------------------
 
 
+class TestDeferredGraph:
+    """``defer_graph=True`` compiles the graph on first use, once."""
+
+    def test_construction_skips_compile_until_first_use(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        with mock_model_factory(), stub_create_deep_agent as create:
+            agent = HarnessAgent(cfg, defer_graph=True)
+            assert create.call_count == 0
+            graph = agent.graph
+            assert agent.graph is graph
+            assert agent.protocol is agent.get_protocol(cfg.protocol)
+        assert create.call_count == 1
+
+    def test_default_still_compiles_at_construction(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        with mock_model_factory(), stub_create_deep_agent as create:
+            HarnessAgent(cfg)
+        assert create.call_count == 1
+
+    def test_tool_changes_wait_for_the_first_compile(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        tool = MagicMock()
+        tool.name = "late_tool"
+        with mock_model_factory(), stub_create_deep_agent as create:
+            agent = HarnessAgent(cfg, defer_graph=True)
+            agent.append_mcp_tools([tool])
+            agent.reload_subagents()
+            assert create.call_count == 0
+            _ = agent.graph
+            assert create.call_count == 1
+            names = [getattr(t, "name", None) for t in create.call_args.kwargs["tools"]]
+            assert "late_tool" in names
+            agent.reload_subagents()
+        assert create.call_count == 2
+
+    def test_history_reads_resolve_the_checkpointer(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        saver = MagicMock(name="saver")
+        with mock_model_factory(), stub_create_deep_agent as create:
+            agent = HarnessAgent(replace(cfg, checkpointer=saver), defer_graph=True)
+            assert agent.checkpointer is saver
+        assert create.call_count == 1
+
+    def test_concurrent_first_use_compiles_once(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with mock_model_factory(), stub_create_deep_agent as create:
+            agent = HarnessAgent(cfg, defer_graph=True)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                graphs = list(pool.map(lambda _: agent.graph, range(8)))
+        assert create.call_count == 1
+        assert all(g is graphs[0] for g in graphs)
+
+
 class TestConstruction:
     def test_default_log_dir_is_global_not_workspace(
         self,

@@ -191,6 +191,7 @@ class HarnessAgent:
     _mcp_tools: list[Any]
     _mcp_tool_name_set: frozenset[str]
     _checkpointer_instance: Any
+    _compiled_graph: Any = None
 
     def __init__(
         self,
@@ -199,8 +200,18 @@ class HarnessAgent:
         model_factory: ChatModelFactory | None = None,
         team_manager: TeamManager | None = None,
         agent_id: str | None = None,
+        defer_graph: bool = False,
     ) -> None:
+        """Build the agent.
+
+        ``defer_graph=True`` skips compiling the graph here; it compiles on first
+        use (a call, a stream, :attr:`graph` or :attr:`protocol`). Hosts that load
+        many agents at once use it so startup only pays for the agents that run.
+        A broken tool or middleware then fails on first use instead of here.
+        """
         self._config = config
+        self._graph_lock = threading.RLock()
+        self._protocol: ChatProtocol | None = None
         self._team_manager = team_manager
         self._agent_id = agent_id
 
@@ -243,8 +254,9 @@ class HarnessAgent:
         # chain, so the instance is attached to each spec explicitly.
         self._file_capture = FileCaptureMiddleware(self._workspace, self._file_changes)
 
-        self._init_graph()
-        self._init_protocols()
+        if not defer_graph:
+            self._init_graph()
+            self._init_protocols()
         self._model_factory.bind_runtime(
             get_protocol=self._get_protocol,
             agent_config=self._config,
@@ -276,6 +288,26 @@ class HarnessAgent:
     def graph(self) -> Any:
         """The underlying deep-agent ``CompiledStateGraph`` (escape hatch)."""
         return self._graph
+
+    @property
+    def _graph(self) -> Any:
+        graph = self._compiled_graph
+        if graph is None:
+            with self._graph_lock:
+                if self._compiled_graph is None:
+                    self._init_graph()
+                graph = self._compiled_graph
+        return graph
+
+    @_graph.setter
+    def _graph(self, graph: Any) -> None:
+        self._compiled_graph = graph
+
+    def _refresh_graph(self) -> None:
+        """Recompile a compiled graph; a deferred one picks the change up when it compiles."""
+        with self._graph_lock:
+            if self._compiled_graph is not None:
+                self._init_graph()
 
     @property
     def backend(self) -> BackendProtocol:
@@ -381,6 +413,12 @@ class HarnessAgent:
         Returns the resolved checkpointer (e.g. SqliteSaver), ``False``
         if explicitly disabled, or ``None`` if unavailable.
         """
+        return self._ensure_checkpointer()
+
+    def _ensure_checkpointer(self) -> Any:
+        """The checkpointer, compiling a deferred graph first (compiling resolves it)."""
+        if not hasattr(self, "_checkpointer_instance"):
+            _ = self._graph
         return self._checkpointer_instance
 
     def checkpoint_activity(self, thread_id: str) -> AbstractAsyncContextManager[None]:
@@ -396,6 +434,9 @@ class HarnessAgent:
     @property
     def protocol(self) -> ChatProtocol:
         """Current default protocol instance."""
+        if self._protocol is None:
+            self._init_protocols()
+        assert self._protocol is not None
         return self._protocol
 
     @property
@@ -427,13 +468,13 @@ class HarnessAgent:
             return
         self._mcp_tools = list(new_tools) + list(self._mcp_tools)
         self._mcp_tool_name_set = mcp_tool_names(self._mcp_tools)
-        self._init_graph()
+        self._refresh_graph()
 
     def replace_mcp_tools(self, tools: list[Any]) -> None:
         """Replace in-process MCP tools and recompile the agent graph."""
         self._mcp_tools = list(tools)
         self._mcp_tool_name_set = mcp_tool_names(self._mcp_tools)
-        self._init_graph()
+        self._refresh_graph()
 
     def inject_mcp_tools(self, extra_tools: list[Any]) -> None:
         """Alias for :meth:`append_mcp_tools` (Orca gateway in-process MCP injection)."""
@@ -499,7 +540,7 @@ class HarnessAgent:
 
     def reload_subagents(self) -> None:
         """Rescan workspace agent markdown and recompile the agent graph."""
-        self._init_graph()
+        self._refresh_graph()
 
     async def list_skill_summaries(self) -> list[dict[str, Any]]:
         """Installed skills for this agent (builtin + workspace + ``skills_dir``)."""
@@ -800,7 +841,7 @@ class HarnessAgent:
         """
         from langchain_core.messages import BaseMessage  # runtime import: needed for isinstance() check
 
-        cp = self._checkpointer_instance
+        cp = self._ensure_checkpointer()
         if not cp:
             logger.warning(
                 "aget_history: checkpointer unavailable; returning empty history for thread %r",
@@ -851,7 +892,7 @@ class HarnessAgent:
             raise ValueError("thread_id must not be empty")
         if not messages:
             raise ValueError("messages must not be empty")
-        if not self._checkpointer_instance:
+        if not self._ensure_checkpointer():
             raise RuntimeError("cannot append messages without a checkpointer")
 
         now_ms = int(time.time() * 1000)
@@ -897,7 +938,7 @@ class HarnessAgent:
             keeping data the caller asked to delete is not an acceptable
             fallback for a privacy/retention operation.
         """
-        cp = self._checkpointer_instance
+        cp = self._ensure_checkpointer()
         # Captured write snapshots are per-thread in-memory data; a deleted
         # thread's file contents must not outlive the deletion request.
         self.discard_file_changes(thread_id)

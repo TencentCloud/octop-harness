@@ -172,7 +172,13 @@ class TestAgentManagerCRUD:
         with patch("octop_harness.manager.HarnessAgent", return_value=mock_agent):
             mgr = HarnessAgentManager()
             mgr.create_agent(_config(tmp_path))
-        mock_agent._init_graph.assert_called_once()
+        mock_agent._refresh_graph.assert_called_once()
+
+    def test_create_passes_defer_graph_to_the_agent(self, tmp_path: Path) -> None:
+        with patch("octop_harness.manager.HarnessAgent", return_value=_mock_agent()) as mock_cls:
+            mgr = HarnessAgentManager()
+            mgr.create_agent(_config(tmp_path), init_workspace=False, defer_graph=True)
+        assert mock_cls.call_args.kwargs["defer_graph"] is True
 
     def test_create_skips_graph_recompile_when_seed_is_a_no_op(self, tmp_path: Path) -> None:
         """An already-seeded workspace leaves the graph built in ``__init__`` intact."""

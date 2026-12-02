@@ -218,6 +218,8 @@ async for chunk in agent.stream(request):
     print(chunk.delta, end="")
 ```
 
+一次加载大量 Agent 的宿主可以用 `create_agent(config, defer_graph=True)`（`acreate_agent` 和 `HarnessAgent` 同样支持）。图会推迟到第一次使用时才编译，包括调用、流式输出、`graph`、`protocol` 和读取历史。启动时只为真正用到的 Agent 付出编译时间。代价是工具或中间件配置有错时，要到第一次使用才报错，`create_agent` 不再报。
+
 
 
 ## 文档
