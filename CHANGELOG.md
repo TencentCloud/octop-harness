@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### 变更
+### 新增
 
+- `create_agent`、`acreate_agent` 和 `HarnessAgent` 新增 `defer_graph` 参数，可以把图推迟到第一次使用时再编译；默认行为不变。宿主一次加载大量 Agent 时，启动更快。
+
+### 变更
 - 将 `octop-memory` 最低版本提升至 `1.0.8`。
 
 ## [1.0.13] - 2026-11-26
@@ -16,10 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 新增
 
 - 支持按专家配置记忆提取的保留规则和跳过规则。
-
-### 变更
-
-- 将 `octop-memory` 的最低依赖版本从 `1.0.6` 提升至 `1.0.7`。
 
 ### 修复
 

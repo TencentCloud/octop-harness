@@ -339,6 +339,14 @@ Hosts must derive the ceiling from trusted authorization data. Custom tools and
 precompiled subagents remain responsible for operations they perform internally.
 Tool permissions do not remove private memory already included in model context.
 
+### Loading many agents
+
+`create_agent(config, defer_graph=True)` (also on `acreate_agent` and `HarnessAgent`)
+skips compiling the graph until the agent is first used: a call, a stream, `graph`,
+`protocol` or a history read. Hosts that load hundreds of agents at startup only pay
+for the ones that run. A broken tool or middleware then fails on first use instead of
+in `create_agent`.
+
 ### Progressive tool loading
 
 Large, low-frequency tool sets can be hidden until the model needs them. The

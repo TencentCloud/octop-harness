@@ -151,6 +151,7 @@ class HarnessAgentManager:
         tags: list[str] | None = None,
         agent_id: str,
         init_workspace: bool = True,
+        defer_graph: bool = False,
     ) -> AgentEntry:
         effective_config = replace(
             config,
@@ -162,6 +163,7 @@ class HarnessAgentManager:
             model_factory=self._shared_factory,
             team_manager=self._team if effective_config.team_enabled else None,
             agent_id=agent_id,
+            defer_graph=defer_graph,
         )
         if init_workspace:
             seeded = agent.init_workspace()
@@ -175,7 +177,7 @@ class HarnessAgentManager:
                 or seeded.agents_created
                 or seeded.agents_overwritten
             ):
-                agent._init_graph()
+                agent._refresh_graph()
         if self._langfuse is not None:
             agent.set_langfuse_callbacks(self._langfuse.callbacks)
         entry = AgentEntry(
@@ -254,7 +256,9 @@ class HarnessAgentManager:
         tags: list[str] | None = None,
         agent_id: str | None = None,
         init_workspace: bool = True,
+        defer_graph: bool = False,
     ) -> AgentEntry:
+        """Build and register an agent. ``defer_graph`` is passed to :class:`HarnessAgent`."""
         aid = agent_id or generate_agent_id(occupied=set(self._registry.agent_ids()))
         return self._register_agent(
             config,
@@ -262,6 +266,7 @@ class HarnessAgentManager:
             tags=tags,
             agent_id=aid,
             init_workspace=init_workspace,
+            defer_graph=defer_graph,
         )
 
     def get_agent(self, agent_id: str) -> AgentEntry:
@@ -279,6 +284,7 @@ class HarnessAgentManager:
         tags: list[str] | None = None,
         agent_id: str | None = None,
         init_workspace: bool = True,
+        defer_graph: bool = False,
     ) -> AgentEntry:
         """Off-loop wrapper around :meth:`create_agent` (graph compile blocks the event loop)."""
         return await asyncio.to_thread(
@@ -288,6 +294,7 @@ class HarnessAgentManager:
             tags=tags,
             agent_id=agent_id,
             init_workspace=init_workspace,
+            defer_graph=defer_graph,
         )
 
     async def aremove_agent(self, agent_id: str) -> None:
