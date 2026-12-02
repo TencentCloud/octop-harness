@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复 OpenAI SDK 3.x 下创建 OpenAI 兼容模型时出现的 `Invalid timeout` 错误，保留既有连接、读取、写入和连接池超时设置（#336）。
+
 ### 变更
 
 - 将 `octop-memory` 最低版本提升至 `1.0.8`。
