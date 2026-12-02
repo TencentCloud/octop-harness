@@ -928,6 +928,9 @@ class HarnessAgentConfig:
     memory_aux_max_retries: int = 2
     # Exponential delay: base * 2**attempt, capped at 60 seconds.
     memory_aux_retry_backoff_s: float = 1.0
+    # Optional runtime hook notified when background/auxiliary LLM calls
+    # (such as memory extraction) finish with token usage metadata.
+    on_aux_usage: Callable[[Any], None] | None = None
 
     # ------------------------------------------------------------------
     # Validation
@@ -1117,6 +1120,7 @@ class HarnessAgentConfig:
             "permissions",
             "interrupt_on",
             "response_format",
+            "on_aux_usage",
         },
     )
 

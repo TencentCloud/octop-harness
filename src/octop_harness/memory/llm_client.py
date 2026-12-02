@@ -39,6 +39,7 @@ import httpx
 from octop_memory.ports.llm import LLMClientError, LLMTier
 
 from octop_harness.llm.invoke_helpers import bind_call_options, build_text_messages, stringify_content
+from octop_harness.usage import AuxUsageCallback, AuxUsageEvent, extract_message_usage
 
 if TYPE_CHECKING:
     from octop_harness.llm.factory import ChatModelFactory
@@ -106,6 +107,7 @@ class HarnessAgentLLMClient:
         thinking: ThinkingMode = "auto",
         max_retries: int = 2,
         retry_backoff_s: float = 1.0,
+        on_aux_usage: AuxUsageCallback | None = None,
     ) -> None:
         configured = _first_ref(aux_model, light_model, heavy_model)
         if configured is None and default_model is None:
@@ -130,6 +132,7 @@ class HarnessAgentLLMClient:
         self._default_max_tokens = default_max_tokens
         self._extra_body = dict(extra_body) if extra_body else None
         self._thinking: ThinkingMode = thinking
+        self._on_aux_usage = on_aux_usage
         self._current_lock = threading.Lock()
         self._current_model: str | None = None
 
@@ -251,6 +254,7 @@ class HarnessAgentLLMClient:
             )
             try:
                 response = bound_model.invoke(messages, config={"callbacks": []})
+                self._emit_aux_usage(ref, response)
                 return stringify_content(response.content)
             except Exception as exc:
                 if temperature is not None and _is_temperature_rejection(exc):
@@ -280,6 +284,24 @@ class HarnessAgentLLMClient:
                 raise LLMClientError(
                     f"chat model {ref!r} failed for tier={tier!r}: {type(exc).__name__}: {detail}",
                 ) from exc
+
+    def _emit_aux_usage(self, ref: str, response: Any) -> None:
+        if self._on_aux_usage is None:
+            return
+        extracted = extract_message_usage(response)
+        if extracted is None:
+            return
+        usage, response_model = extracted
+        event = AuxUsageEvent(
+            source="memory_extract",
+            model_ref=ref,
+            usage=usage,
+            response_model=response_model,
+        )
+        try:
+            self._on_aux_usage(event)
+        except Exception:  # pragma: no cover - defensive host hook isolation
+            logger.debug("on_aux_usage callback failed for ref=%s", ref, exc_info=True)
 
 
 def _is_temperature_rejection(exc: BaseException) -> bool:

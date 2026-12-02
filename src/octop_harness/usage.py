@@ -2,8 +2,33 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True)
+class AuxUsageEvent:
+    """Normalized token usage emitted by background/auxiliary harness LLM calls.
+
+    Attributes:
+        source: Semantic source tag such as ``"memory_extract"`` or ``"compaction"``.
+        model_ref: Resolved ``"<provider>/<model>"`` ref attempted for the call.
+        usage: Disjoint cache-aware token counts returned by
+            :func:`normalize_usage_metadata`.
+        response_model: Raw model identifier reported in provider response metadata,
+            if any.
+        thread_id: Optional conversation thread identifier associated with the call.
+    """
+
+    source: str
+    model_ref: str
+    usage: dict[str, int]
+    response_model: str = ""
+    thread_id: str = ""
+
+
+AuxUsageCallback = Callable[[AuxUsageEvent], None]
 
 
 def _nonnegative_int(value: Any) -> int:
@@ -76,4 +101,41 @@ def normalize_usage_metadata(raw: Mapping[str, Any]) -> dict[str, int]:
     }
 
 
-__all__ = ["normalize_usage_metadata"]
+def extract_message_usage(message: Any) -> tuple[dict[str, int], str] | None:
+    """Extract normalized token usage and raw response model from an AI message.
+
+    Returns ``(usage, response_model)`` when either input or output tokens are
+    positive, or ``None`` when the message carries no usable token counts.
+    """
+    usage_metadata = getattr(message, "usage_metadata", None)
+    response_metadata = getattr(message, "response_metadata", None)
+    if isinstance(message, Mapping):
+        usage_metadata = message.get("usage_metadata")
+        response_metadata = message.get("response_metadata")
+
+    response_model = ""
+    wire_usage: dict[str, Any] = {}
+    if isinstance(response_metadata, Mapping):
+        response_model = str(response_metadata.get("model_name") or response_metadata.get("model") or "")
+        candidate = response_metadata.get("token_usage") or response_metadata.get("usage")
+        if isinstance(candidate, Mapping):
+            wire_usage = dict(candidate)
+
+    merged: dict[str, Any] = {
+        **wire_usage,
+        **(dict(usage_metadata) if isinstance(usage_metadata, Mapping) else {}),
+    }
+    if not merged:
+        return None
+    normalized = normalize_usage_metadata(merged)
+    if normalized["input_tokens"] <= 0 and normalized["output_tokens"] <= 0:
+        return None
+    return normalized, response_model
+
+
+__all__ = [
+    "AuxUsageCallback",
+    "AuxUsageEvent",
+    "extract_message_usage",
+    "normalize_usage_metadata",
+]
