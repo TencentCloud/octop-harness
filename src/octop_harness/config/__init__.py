@@ -32,7 +32,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from deepagents import SubAgent
 
@@ -47,6 +47,7 @@ else:
     ModelSelector = Callable  # runtime placeholder; only used for type hints
 
 ProtocolName = Literal["openai", "anthropic", "bedrock"]
+AuthMode = Literal["api_key", "chatgpt_oauth"]
 InputModality = Literal["text", "image", "audio", "video"]
 MediaProviderName = Literal["volcengine", "dashscope", "minimax", "tencent-tokenhub"]
 
@@ -504,6 +505,16 @@ def _optional_session_header(raw: Any) -> str | None:
     return header or None
 
 
+def _auth_mode_from_dict(data: dict[str, Any]) -> AuthMode:
+    """Read ``auth_mode``, accepting the retired ``chatgpt_plan`` boolean."""
+    raw = data.get("auth_mode")
+    if raw is None and data.get("chatgpt_plan"):
+        return "chatgpt_oauth"
+    if not isinstance(raw, str) or not raw:
+        return "api_key"
+    return cast(AuthMode, raw)
+
+
 @dataclass
 class ProviderConfig:
     """Connection info for an LLM provider plus its catalog of models."""
@@ -524,6 +535,18 @@ class ProviderConfig:
     # most OpenAI-compatible vendors omit usage from streams without it.
     # Disable for relays that reject the ``stream_options`` field.
     stream_usage: bool = True
+    # openai protocol only: ``chatgpt_oauth`` is a Sign in with ChatGPT access
+    # token authorized for ChatGPT subscription usage. Those requests go to
+    # the public Responses API and must be stateless streams
+    # (``store: false``, ``stream: true``) without the fields that route rejects.
+    # Hosts map their own preset ids onto this value; harness does not inspect
+    # preset names.
+    auth_mode: AuthMode = "api_key"
+    # Optional per-request credential source. When set, the OpenAI client calls
+    # it before each request instead of reusing ``api_key``, so hosts can renew
+    # short-lived OAuth access tokens without rebuilding agents. ``api_key``
+    # stays required as the initial / display credential. Not serialized.
+    api_key_provider: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -534,6 +557,8 @@ class ProviderConfig:
             raise ValueError("ProviderConfig.api_key is required")
         if self.protocol not in ("openai", "anthropic", "bedrock"):
             raise ValueError(f"Unsupported provider protocol: {self.protocol!r}")
+        if self.auth_mode not in ("api_key", "chatgpt_oauth"):
+            raise ValueError(f"Unsupported provider auth_mode: {self.auth_mode!r}")
         if self.protocol == "bedrock" and any(model.native_tool_search for model in self.models):
             raise ValueError("native_tool_search is only supported for openai and anthropic protocols")
         if self.session_header is not None:
@@ -575,6 +600,7 @@ class ProviderConfig:
             "session_header": self.session_header,
             "models": [m.to_dict() for m in self.models],
             "stream_usage": self.stream_usage,
+            "auth_mode": self.auth_mode,
         }
 
     @classmethod
@@ -590,6 +616,7 @@ class ProviderConfig:
             session_header=_optional_session_header(data.get("session_header")),
             models=[ModelConfig.from_dict(m) for m in data.get("models") or []],
             stream_usage=bool(data.get("stream_usage", True)),
+            auth_mode=_auth_mode_from_dict(data),
         )
 
 
@@ -1572,6 +1599,7 @@ def _web_search_tools_to_jsonable(value: bool | Literal["auto", "all"] | Sequenc
 __all__ = [
     "DEFAULT_CONFIG_FILENAME",
     "DEFAULT_SESSION_LOG_MAX_BYTES",
+    "AuthMode",
     "DecisionConfig",
     "HarnessAgentConfig",
     "InputModality",

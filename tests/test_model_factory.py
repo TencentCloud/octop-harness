@@ -705,6 +705,131 @@ class TestCodexResponses:
         assert not any(item.get("type") == "reasoning" for item in payload["input"])
 
 
+class TestChatGPTPlanResponses:
+    """Official Sign in with ChatGPT route: api.openai.com + OAuth access token."""
+
+    @staticmethod
+    def _provider(**overrides: Any) -> ProviderConfig:
+        data: dict[str, Any] = {
+            "id": "openai-codex",
+            "protocol": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "oauth-initial",
+            "auth_mode": "chatgpt_oauth",
+        }
+        data.update(overrides)
+        return ProviderConfig(**data)
+
+    def test_flag_enables_stateless_responses(self) -> None:
+        instance = build_chat_model(self._provider(), ModelConfig(id="gpt-5.5"))
+        payload = instance._get_request_payload([("system", "Be concise."), ("human", "ping")])
+        assert instance.use_responses_api is True
+        assert instance.use_previous_response_id is False
+        assert payload["store"] is False
+        assert payload["stream"] is True
+        assert payload["instructions"] == "Be concise."
+        assert not any(item.get("role") == "system" for item in payload["input"])
+
+    def test_unsupported_fields_are_dropped(self) -> None:
+        instance = build_chat_model(self._provider(), ModelConfig(id="gpt-5.5"))
+        payload = instance._get_request_payload(
+            [("human", "ping")],
+            temperature=0.2,
+            top_p=0.9,
+            max_output_tokens=128,
+            metadata={"k": "v"},
+            user="u",
+            truncation="auto",
+        )
+        for key in ("temperature", "top_p", "max_output_tokens", "metadata", "user", "truncation"):
+            assert key not in payload
+
+    def test_plain_openai_provider_is_unaffected(self) -> None:
+        instance = build_chat_model(self._provider(auth_mode="api_key"), ModelConfig(id="gpt-5.5"))
+        payload = instance._get_request_payload([("system", "Be concise."), ("human", "ping")])
+        assert "messages" in payload and "store" not in payload
+
+    def test_flag_round_trips_through_dict(self) -> None:
+        provider = self._provider(api_key_provider=lambda: "x")
+        data = provider.to_dict()
+        assert data["auth_mode"] == "chatgpt_oauth"
+        assert "chatgpt_plan" not in data
+        assert "api_key_provider" not in data
+        restored = ProviderConfig.from_dict(data)
+        assert restored.auth_mode == "chatgpt_oauth"
+        assert restored.api_key_provider is None
+
+    def test_retired_chatgpt_plan_flag_reads_as_oauth(self) -> None:
+        restored = ProviderConfig.from_dict(
+            {
+                "id": "openai-codex",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "oauth-initial",
+                "chatgpt_plan": True,
+            }
+        )
+        assert restored.auth_mode == "chatgpt_oauth"
+
+    @pytest.mark.asyncio
+    async def test_api_key_provider_supplies_each_request_token(self) -> None:
+        import json
+
+        import httpx
+
+        tokens = iter(["oauth-1", "oauth-2"])
+        seen: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            assert request.url.host == "api.openai.com"
+            assert request.url.path == "/v1/responses"
+            seen.append(request.headers["authorization"])
+            body = json.loads(request.content)
+            assert body["store"] is False
+            assert body["stream"] is True
+            events = [
+                {
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "item_id": "msg_test",
+                    "delta": "OK",
+                },
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_test",
+                        "object": "response",
+                        "created_at": 0,
+                        "model": "gpt-5.5",
+                        "status": "completed",
+                        "output": [],
+                        "parallel_tool_calls": True,
+                        "tool_choice": "auto",
+                        "tools": [],
+                    },
+                },
+            ]
+            sse = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+        provider = self._provider(api_key_provider=lambda: next(tokens))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            instance = build_chat_model(provider, ModelConfig(id="gpt-5.5"))
+            # Keep the client LangChain built (with the key supplier); swap transport only.
+            instance.root_async_client._client = http
+            for _ in range(2):
+                result = await instance.ainvoke([("human", "ping")])
+                assert result.text == "OK"
+        assert seen == ["Bearer oauth-1", "Bearer oauth-2"]
+
+    def test_api_key_provider_is_passed_to_client(self) -> None:
+        def supplier() -> str:
+            return "oauth-fresh"
+
+        instance = build_chat_model(self._provider(api_key_provider=supplier), ModelConfig(id="gpt-5.5"))
+        assert callable(instance.openai_api_key)
+
+
 class TestResponsesApiFallback:
     class UnsupportedEndpointError(Exception):
         status_code = 404
