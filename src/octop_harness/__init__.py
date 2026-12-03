@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     )
     from octop_harness.protocols.langgraph import AgentEventType
     from octop_harness.providers import ModelPreset, ProviderPreset
+    from octop_harness.usage import AuxUsageEvent
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ManagedMCPClient": ("octop_harness.mcp_client", "ManagedMCPClient"),
@@ -46,6 +47,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "register_protocol": ("octop_harness.protocols", "register_protocol"),
     "resolve_protocol": ("octop_harness.protocols", "resolve_protocol"),
     "AgentEventType": ("octop_harness.protocols.langgraph", "AgentEventType"),
+    "AuxUsageEvent": ("octop_harness.usage", "AuxUsageEvent"),
     "SecurityPolicy": ("octop_harness.security.models", "SecurityPolicy"),
 }
 
@@ -61,6 +63,7 @@ def __getattr__(name: str) -> object:  # pragma: no cover - thin re-export shim
 __all__ = [
     "AgentEntry",
     "AgentEventType",
+    "AuxUsageEvent",
     "ChatProtocol",
     "ChatRequest",
     "HarnessAgent",
