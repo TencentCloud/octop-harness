@@ -2124,3 +2124,31 @@ async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event() -> None
     assert chunks == [{"type": "token", "content": "ok"}]
     assert agent._cancel_events.get("t-race") is newer_event
     assert agent._in_flight == 0
+
+
+class TestGraphName:
+    """``HarnessAgentConfig.name`` is a memory namespace, not a message name.
+
+    langgraph stamps the graph name onto every assistant reply
+    (``response.name = name`` in ``langgraph.prebuilt.chat_agent_executor``),
+    so handing the config name over as the graph name makes replies replay from
+    history carrying ``name`` — which some model services reject with
+    ``message_name_not_supported``.
+    """
+
+    def test_config_name_is_not_passed_as_the_graph_name(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        def _record(**kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return MagicMock()
+
+        with mock_model_factory(), patch("deepagents.create_deep_agent", side_effect=_record):
+            HarnessAgent(cfg)
+
+        assert captured["model"] is not None
+        assert "name" not in captured

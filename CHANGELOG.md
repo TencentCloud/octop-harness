@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 工作区支持查询文件元数据和按范围读取，读取大文件时可限制数据量。
 - 流式调用取消或关闭时限制清理等待时间，恢复人工审批后的调用也支持取消。
 - 重新应用安全策略时保留会话审批条件和额外工具，修正内置技能中过时的工具指引。
+- `HarnessAgentConfig.name` 不再被当作 langgraph 图名传给 `create_deep_agent`：助手回复不再携带 `name` 字段，第二轮起的历史回放不会再触发 `message_name_not_supported`。
 
 ### 变更
 
