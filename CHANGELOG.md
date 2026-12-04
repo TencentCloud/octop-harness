@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- `HarnessAgentConfig.name` 不再被当作 langgraph 图名传给 `create_deep_agent`：助手回复不再携带 `name` 字段，第二轮起的历史回放不会再触发 `message_name_not_supported`。
+
 ## [1.0.14] - 2026-12-02
 
 ### 新增
