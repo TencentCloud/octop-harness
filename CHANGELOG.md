@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 内置技能按 `SKILL.md` 的 `compatibility` 字段过滤：`macos only` 的技能（apple-notes / apple-reminders / findmy / imessage）不再同步进非 macOS 工作区，`linux, macos` 的技能也不再进入 Windows 工作区。
+
 ## [1.0.14] - 2026-12-02
 
 ### 新增
