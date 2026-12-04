@@ -902,3 +902,81 @@ class TestSystemFilesPath:
         ws = BackendWorkspace(fs_backend, tmp_path, system_files_path=".octop")
         ws.init_workspace(include_md_files=False, include_skills=False, include_agents=False)
         assert (tmp_path / ".octop").is_dir()
+
+
+class TestBoundedReadAndStat:
+    """Bounded read_text, stat/astat, and non-downloading local_file_path (#3229)."""
+
+    def test_read_text_reads_bounded_without_full_file_load(
+        self, fs_backend: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "huge.log"
+        target.write_text("A" * 1024 + "B" * 1024, encoding="utf-8")
+
+        def _forbid_full_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+            raise AssertionError("read_text must stream bounded chars, not call Path.read_text")
+
+        monkeypatch.setattr(Path, "read_text", _forbid_full_read_text)
+        ws = BackendWorkspace(fs_backend, tmp_path)
+        assert ws.read_text("huge.log", limit=16) == "A" * 16
+
+    def test_read_text_skips_invalid_utf8_on_local_file(self, fs_backend: Any, tmp_path: Path) -> None:
+        (tmp_path / "binary.dat").write_bytes(b"\xff\xfe\xfd" * 64)
+        ws = BackendWorkspace(fs_backend, tmp_path)
+        assert ws.read_text("binary.dat", limit=100) is None
+
+    def test_read_text_remote_backend_does_not_download_full_file(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        from deepagents.backends.protocol import ReadResult
+
+        backend = MagicMock()
+        backend.virtual_mode = True
+        backend.cwd = None
+        backend.root_dir = None
+        backend.read.return_value = ReadResult(file_data={"content": "hello world"}, error=None)
+        backend.download_files.side_effect = AssertionError("must not download full file in read_text")
+
+        ws = BackendWorkspace(backend, tmp_path)
+        assert ws.read_text("notes.txt", limit=5) == "hello"
+        backend.read.assert_called_once()
+        backend.download_files.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stat_and_astat_local_and_remote(self, fs_backend: Any, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        from deepagents.backends.protocol import LsResult
+
+        (tmp_path / "sample.txt").write_bytes(b"1234567890")
+        ws = BackendWorkspace(fs_backend, tmp_path)
+
+        st = ws.stat("sample.txt")
+        assert st is not None
+        assert st.size == 10
+        assert st.is_dir is False
+        assert st.local_path == (tmp_path / "sample.txt").resolve()
+        assert ws.local_file_path("sample.txt") == (tmp_path / "sample.txt").resolve()
+
+        ast = await ws.astat("sample.txt")
+        assert ast == st
+
+        # Remote backend: stat reads parent ls metadata without calling download_files.
+        remote = MagicMock()
+        remote.virtual_mode = True
+        remote.cwd = None
+        remote.root_dir = None
+        remote.ls.return_value = LsResult(
+            entries=[{"path": "/big.log", "is_dir": False, "size": 5_000_000_000}],
+            error=None,
+        )
+        remote.download_files.side_effect = AssertionError("stat must not download remote file")
+
+        remote_ws = BackendWorkspace(remote, tmp_path)
+        remote_st = remote_ws.stat("big.log")
+        assert remote_st is not None
+        assert remote_st.size == 5_000_000_000
+        assert remote_st.is_dir is False
+        assert remote_st.local_path is None
+        assert remote_ws.local_file_path("big.log") is None
+        remote.download_files.assert_not_called()

@@ -38,6 +38,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -78,6 +79,17 @@ DEFAULT_AGENTS_DIR = "agents"
 DEFAULT_SESSIONS_DIR = "sessions"
 DEFAULT_ENV_FILENAME = ".env"
 DEFAULT_MEMORY_FILES: tuple[str, ...] = ("AGENTS.md", "MEMORY.md", "USER.md", "SOUL.md")
+
+
+@dataclass(frozen=True)
+class WorkspaceFileStat:
+    """Lightweight metadata returned by :meth:`BackendWorkspace.stat`."""
+
+    size: int
+    is_dir: bool = False
+    local_path: Path | None = None
+
+
 SYSTEM_DIR_NAMES: frozenset[str] = frozenset(
     {
         DEFAULT_SKILLS_DIR,
@@ -745,12 +757,102 @@ class BackendWorkspace:
             return None
         return False
 
-    def read_text(self, path: str, *, limit: int = 10_000_000) -> str | None:
+    def _resolve_local_file(self, path: str, *, map_system_paths: bool = True) -> Path | None:
+        """Resolve an existing local-mounted file without downloading from remote backends."""
+        for candidate in self._iter_materialize_candidates(path, map_system_paths=map_system_paths):
+            if candidate.is_file():
+                return candidate.resolve()
+        key = self._backend_storage_key(path, map_system_paths=map_system_paths)
+        if key is None:
+            return None
+        mounted = materialize_storage_path(key, backend=self._backend, must_exist=True)
+        if mounted is not None and mounted.is_file():
+            return mounted.resolve()
+        return None
+
+    def local_file_path(self, path: str) -> Path | None:
+        """Return a host filesystem path for *path* if locally mounted (never downloads remote files)."""
         for fragment in self._read_fragments(path):
-            local = self.materialize_local(fragment, map_system_paths=False)
+            local = self._resolve_local_file(fragment, map_system_paths=False)
+            if local is not None:
+                return local
+        return None
+
+    def _stat_remote_key(self, key: str) -> WorkspaceFileStat | None:
+        """Probe remote object metadata via parent ``ls`` without downloading bytes."""
+        ls_fn = getattr(self._backend, "ls", None)
+        cleaned = key.strip().replace("\\", "/").rstrip("/")
+        if not callable(ls_fn) or not cleaned:
+            return None
+        parent = (cleaned.rsplit("/", 1)[0] if "/" in cleaned else "/") or "/"
+        basename = cleaned.rsplit("/", 1)[-1]
+        try:
+            result = ls_fn(parent)
+        except BACKEND_CALL_ERRORS:
+            return None
+        if getattr(result, "error", None):
+            return None
+        for entry in getattr(result, "entries", None) or []:
+            entry_path = entry.get("path") if isinstance(entry, dict) else getattr(entry, "path", None)
+            if not isinstance(entry_path, str):
+                continue
+            norm_entry = entry_path.strip().replace("\\", "/").rstrip("/")
+            if norm_entry != cleaned and norm_entry.rsplit("/", 1)[-1] != basename:
+                continue
+            is_dir = bool(entry.get("is_dir") if isinstance(entry, dict) else getattr(entry, "is_dir", False))
+            raw_size = entry.get("size") if isinstance(entry, dict) else getattr(entry, "size", None)
+            if is_dir:
+                return WorkspaceFileStat(size=0, is_dir=True, local_path=None)
+            if isinstance(raw_size, int) and raw_size >= 0:
+                return WorkspaceFileStat(size=raw_size, is_dir=False, local_path=None)
+        return None
+
+    def stat(self, path: str) -> WorkspaceFileStat | None:
+        """Return lightweight file metadata (size / is_dir / local_path) without reading file contents."""
+        for fragment in self._read_fragments(path):
+            for candidate in self._iter_materialize_candidates(fragment, map_system_paths=False):
+                try:
+                    st = candidate.stat()
+                except OSError:
+                    continue
+                is_dir = candidate.is_dir()
+                return WorkspaceFileStat(
+                    size=0 if is_dir else int(st.st_size),
+                    is_dir=is_dir,
+                    local_path=candidate.resolve(),
+                )
+            key = self._backend_storage_key(fragment, map_system_paths=False)
+            if key is not None:
+                mounted = materialize_storage_path(key, backend=self._backend, must_exist=True)
+                if mounted is not None:
+                    try:
+                        st = mounted.stat()
+                    except OSError:
+                        pass
+                    else:
+                        is_dir = mounted.is_dir()
+                        return WorkspaceFileStat(
+                            size=0 if is_dir else int(st.st_size),
+                            is_dir=is_dir,
+                            local_path=mounted.resolve(),
+                        )
+            for key in self._candidate_storage_keys(fragment, map_system_paths=False):
+                remote_stat = self._stat_remote_key(key)
+                if remote_stat is not None:
+                    return remote_stat
+        return None
+
+    def read_text(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters without loading multi-GB files into memory."""
+        for fragment in self._read_fragments(path):
+            # Only read directly from local-mounted paths; never call
+            # materialize_local() here because remote/sandbox backends would
+            # download the entire file into RAM and disk before slicing.
+            local = self._resolve_local_file(fragment, map_system_paths=False)
             if local is not None:
                 try:
-                    text = local.read_text(encoding="utf-8")
+                    with local.open("r", encoding="utf-8") as handle:
+                        text = handle.read(max(0, limit))
                 except UnicodeDecodeError:
                     # Fail soft: hosts (e.g. Octop) own repair/skip policy for
                     # third-party skill packages. Never rewrite files here.
@@ -761,7 +863,7 @@ class BackendWorkspace:
                 except OSError:
                     logger.warning("BackendWorkspace.read_text local failed for %s", local, exc_info=True)
                 else:
-                    return text if len(text) <= limit else text[:limit]
+                    return text
 
             for key in self._candidate_storage_keys(fragment, map_system_paths=False):
                 try:
@@ -772,7 +874,11 @@ class BackendWorkspace:
                 if result.error is not None or result.file_data is None:
                     continue
                 content = result.file_data.get("content", "")
-                return content if isinstance(content, str) else None
+                return (
+                    (content if len(content) <= limit else content[: max(0, limit)])
+                    if isinstance(content, str)
+                    else None
+                )
         return None
 
     def write_text(self, path: str, content: str, *, force: bool = False) -> None:
@@ -887,6 +993,10 @@ class BackendWorkspace:
     async def aexists(self, path: str) -> bool:
         """Async wrapper around :meth:`exists` with identical read failback."""
         return await asyncio.to_thread(self.exists, path)
+
+    async def astat(self, path: str) -> WorkspaceFileStat | None:
+        """Async wrapper around :meth:`stat`."""
+        return await asyncio.to_thread(self.stat, path)
 
     async def aread_text(self, path: str, *, limit: int = 10_000_000) -> str | None:
         # Same local failback as ``read_text`` / ``download_bytes`` so virtual
@@ -1341,6 +1451,7 @@ __all__ = [
     "PROACTIVE_FILENAME",
     "USER_FILENAME",
     "BackendWorkspace",
+    "WorkspaceFileStat",
     "apply_system_files_prefix",
     "is_cloud_storage_backend",
     "normalize_system_files_path",
