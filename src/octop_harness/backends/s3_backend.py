@@ -38,7 +38,13 @@ from typing import Any, cast
 
 from deepagents.backends.protocol import FileData, FileInfo
 
-from octop_harness.backends.cloud_storage_base import CloudStorageBackend
+from octop_harness.backends.cloud_storage_base import (
+    _HEAD_UNSUPPORTED,
+    CloudStorageBackend,
+    _UnsupportedSentinel,
+    parse_content_range_total,
+    read_stream_bounded,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +322,76 @@ class S3Backend(CloudStorageBackend):
     # ------------------------------------------------------------------
     # SDK primitives
     # ------------------------------------------------------------------
+
+    def _get_object_range(self, key: str, start: int, end: int) -> tuple[bytes, int | None] | None:
+        from botocore.exceptions import ClientError
+
+        max_bytes = max(0, end - start + 1)
+
+        def _load(client: Any) -> tuple[bytes, int | None] | None:
+            try:
+                resp = client.get_object(
+                    Bucket=self._config.bucket,
+                    Key=key,
+                    Range=f"bytes={start}-{end}",
+                )
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code in {"NoSuchKey", "404", "NotFound"} or http_status == 404:
+                    return None
+                if code == "InvalidRange" or http_status == 416:
+                    return (b"", 0)
+                raise
+            data = read_stream_bounded(resp["Body"], max_bytes)
+            total = parse_content_range_total(resp.get("ContentRange"))
+            if total is None:
+                raw_len = resp.get("ContentLength")
+                if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0:
+                    # Only trustworthy as total size when server returned full object (not 206).
+                    status = (resp.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+                    if status != 206:
+                        total = raw_len
+            return (data, total)
+
+        try:
+            return _load(self._client)
+        except ClientError as exc:
+            if not (_is_s3_not_implemented(exc) or _is_s3_signature_mismatch(exc)):
+                raise
+            alt = self._alternate_client()
+            result = _load(alt)
+            self._client = alt
+            return result
+
+    def _head_object_size(self, key: str) -> int | None | _UnsupportedSentinel:
+        from botocore.exceptions import ClientError
+
+        head_fn = getattr(self._client, "head_object", None)
+        if not callable(head_fn):
+            return _HEAD_UNSUPPORTED
+
+        def _probe(client: Any) -> int | None:
+            try:
+                resp = client.head_object(Bucket=self._config.bucket, Key=key)
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code in {"NoSuchKey", "404", "NotFound"} or http_status == 404:
+                    return None
+                raise
+            raw_len = resp.get("ContentLength") if isinstance(resp, dict) else None
+            return int(raw_len) if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0 else None
+
+        try:
+            return _probe(self._client)
+        except ClientError as exc:
+            if not (_is_s3_not_implemented(exc) or _is_s3_signature_mismatch(exc)):
+                raise
+            alt = self._alternate_client()
+            result = _probe(alt)
+            self._client = alt
+            return result
 
     def _get_file_data(self, path: str) -> FileData | None:
         raw = self._get_object_bytes(self._key(path))
