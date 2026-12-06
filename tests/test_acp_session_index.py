@@ -101,3 +101,49 @@ async def test_new_session_without_id_raises() -> None:
 
     with pytest.raises(ACPSessionError):
         await resume_or_create_session(_Empty(), cwd="/work", session_id=None, load_supported=False)
+
+
+class _StrictConn:
+    """Agent that enforces the ACP schema: ``mcpServers`` is a required field."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def new_session(self, cwd: str, **kwargs: Any) -> Any:
+        del cwd
+        self.calls.append(kwargs)
+        if "mcp_servers" not in kwargs:
+            raise ValueError("mcpServers: Required value is missing")
+
+        class _Created:
+            session_id = "sess-strict"
+
+        return _Created()
+
+
+@pytest.mark.asyncio
+async def test_new_session_retries_with_empty_list_when_field_omitted() -> None:
+    """A strict agent must still get a session when the field was omitted."""
+    conn = _StrictConn()
+    opened = await resume_or_create_session(
+        conn,
+        cwd="/work",
+        session_id=None,
+        load_supported=False,
+    )
+    assert opened.session_id == "sess-strict"
+    assert conn.calls == [{}, {"mcp_servers": []}]
+
+
+@pytest.mark.asyncio
+async def test_new_session_does_not_retry_when_accepted() -> None:
+    """Agents that accept the omitted field keep exactly one call."""
+    conn = _Conn()
+    opened = await resume_or_create_session(
+        conn,
+        cwd="/work",
+        session_id=None,
+        load_supported=False,
+    )
+    assert opened.session_id == "sess-new"
+    assert conn.created is True

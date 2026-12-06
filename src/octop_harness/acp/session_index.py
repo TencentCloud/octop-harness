@@ -168,11 +168,29 @@ async def resume_or_create_session(
         kwargs = {} if attached is None else {"mcp_servers": attached}
         created = await conn.new_session(cwd=cwd, **kwargs)
     except Exception:
-        if not attached:
+        if attached is None:
+            # ``mcpServers`` is a REQUIRED field of the ACP ``session/new``
+            # request (an empty list is valid). Omitting it is a protocol
+            # violation, and strict agents answer with
+            # ``-32602 Invalid params`` -> the session never opens, and every
+            # later ``action='message'`` fails with "no bound ACP session
+            # found". Retry once with an explicit empty list; agents that
+            # accept the omitted field never reach this branch, so they keep
+            # their current behaviour.
+            try:
+                created = await conn.new_session(cwd=cwd, mcp_servers=[])
+            except Exception:
+                raise
+            logger.warning(
+                "ACP new_session was rejected because mcpServers was omitted; retried with an explicit empty list",
+                exc_info=True,
+            )
+        elif not attached:
             raise
-        logger.warning("ACP new_session rejected MCP servers; opening the session without them", exc_info=True)
-        created = await conn.new_session(cwd=cwd, mcp_servers=[])
-        degraded = True
+        else:
+            logger.warning("ACP new_session rejected MCP servers; opening the session without them", exc_info=True)
+            created = await conn.new_session(cwd=cwd, mcp_servers=[])
+            degraded = True
     new_id = str(getattr(created, "session_id", "") or "").strip()
     if not new_id:
         raise ACPSessionError("ACP new_session returned no session id")
