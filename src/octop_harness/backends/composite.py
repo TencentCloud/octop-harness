@@ -35,6 +35,17 @@ class MountedCompositeBackend(CompositeBackend):
         """Mirror the default backend so path helpers see virtual semantics."""
         return getattr(self.default, "virtual_mode", False) is True
 
+    @property
+    def sandbox_fs(self) -> bool:
+        """Mirror the default backend so sandbox workspaces stay inside the guest."""
+        return getattr(self.default, "sandbox_fs", False) is True
+
+    @property
+    def sandbox_workspace_dir(self) -> str | None:
+        """Mirror the default sandbox backend's guest workspace directory."""
+        guest = getattr(self.default, "sandbox_workspace_dir", None)
+        return guest if isinstance(guest, str) else None
+
     def _resolve_path(self, key: str) -> Path:
         resolve_fn = getattr(self.default, "_resolve_path", None)
         if callable(resolve_fn):

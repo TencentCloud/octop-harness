@@ -102,6 +102,7 @@ class CubeSandbox(BaseSandbox):
             if restore_workspace is not None or reuse_only:
                 raise ValueError("Workspace restoration and reuse require managed sandbox metadata")
             self._attach(self._create(template, timeout, None))
+            self._prepare_workspace(None)
 
     def _connection_options(
         self,
@@ -155,12 +156,17 @@ class CubeSandbox(BaseSandbox):
             if reuse_only:
                 raise CubeSandboxMissingError("No CubeSandbox exists for this Octop workspace")
             self._attach(self._create(template, timeout, metadata))
+            self._prepare_workspace(restore_workspace)
+
+    def _prepare_workspace(self, restore_workspace: Callable[[CubeSandbox], None] | None) -> None:
+        """Ensure the guest workspace directory exists before restoring or serving files."""
+        try:
+            self.mkdir_path(self.sandbox_workspace_dir)
             if restore_workspace is not None:
-                try:
-                    restore_workspace(self)
-                except Exception:
-                    self.destroy()
-                    raise
+                restore_workspace(self)
+        except Exception:
+            self.destroy()
+            raise
 
     def _attach(self, sandbox: Any) -> None:
         self._sandbox: Any = sandbox

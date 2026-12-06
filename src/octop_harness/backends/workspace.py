@@ -317,6 +317,22 @@ def _check_move_into_descendant(src_key: str, dest_key: str, *, src: str) -> Non
         raise ValueError(msg)
 
 
+def _sandbox_workspace_root(backend: object) -> str:
+    """Return the guest workspace root for a ``sandbox_fs`` backend (default ``/``)."""
+    raw = getattr(backend, "sandbox_workspace_dir", None)
+    if not isinstance(raw, str):
+        return "/"
+    stripped = raw.strip().replace("\\", "/").strip("/")
+    return f"/{stripped}" if stripped else "/"
+
+
+def _join_sandbox_workspace(root: str, relative: str) -> str:
+    """Join a workspace-relative fragment onto a sandbox workspace root."""
+    if not relative or relative == ".":
+        return root
+    return f"/{relative}" if root == "/" else f"{root}/{relative}"
+
+
 def _has_backend_mount(backend: object) -> bool:
     """True when the backend exposes a host disk mount for materialize failback.
 
@@ -443,8 +459,7 @@ class BackendWorkspace:
         """Resolve a workspace-relative fragment without system-path remapping."""
         text = _strip_relative_prefix(fragment.replace("\\", "/"))
         if getattr(self._backend, "sandbox_fs", False):
-            root = getattr(self._backend, "sandbox_workspace_dir", "/")
-            return root if not text or text == "." else root.rstrip("/") + "/" + text
+            return _join_sandbox_workspace(_sandbox_workspace_root(self._backend), text)
         resolved = str((self._workspace_dir / text).resolve())
         Path(resolved).relative_to(self._workspace_dir.resolve())
         return resolved
@@ -457,6 +472,19 @@ class BackendWorkspace:
             if callable(to_virt):
                 raw = str(to_virt(raw))
         return _present_workspace_path(raw, self._workspace_dir, self._backend)
+
+    def _resolve_relative_under_workspace(self, fragment: str, *, raw_path: str | Path) -> tuple[Path, str]:
+        """Resolve *fragment* under ``workspace_dir`` and reject ``..`` escapes."""
+        workspace = self._workspace_dir.resolve()
+        if not fragment or fragment == ".":
+            return workspace, ""
+        local = (workspace / fragment).resolve()
+        try:
+            rel_posix = local.relative_to(workspace).as_posix()
+        except ValueError as exc:
+            msg = f"path {raw_path!r} is outside workspace {self._workspace_dir}"
+            raise PermissionError(msg) from exc
+        return local, "" if rel_posix == "." else rel_posix
 
     def resolve_path(
         self,
@@ -498,15 +526,10 @@ class BackendWorkspace:
                         )
             return mapped
         fragment = self._stored_relative(s)
+        local, rel_posix = self._resolve_relative_under_workspace(fragment, raw_path=path)
         if getattr(self._backend, "sandbox_fs", False):
-            return "/" if not fragment or fragment == "." else f"/{fragment}"
-        resolved = str((self._workspace_dir / fragment).resolve())
-        try:
-            Path(resolved).relative_to(self._workspace_dir)
-        except ValueError as exc:
-            msg = f"path {path!r} is outside workspace {self._workspace_dir}"
-            raise PermissionError(msg) from exc
-        return resolved
+            return _join_sandbox_workspace(_sandbox_workspace_root(self._backend), rel_posix)
+        return str(local)
 
     def _backend_storage_key(
         self,
@@ -518,9 +541,10 @@ class BackendWorkspace:
         """Return a backend protocol key, or ``None`` for local workspace I/O.
 
         Relative paths are always resolved against this workspace's
-        ``workspace_dir`` (the path persisted on the agent). Docker /
-        OpenSandbox flatten to a virtual ``/…`` key (the sandbox *is* the
-        workspace). COS/S3/OSS/OBS/Postgres nest under
+        ``workspace_dir`` (the path persisted on the agent). Sandbox backends
+        (Docker / OpenSandbox / CubeSandbox) anchor relative keys at
+        ``sandbox_workspace_dir`` when set (e.g. ``/workspace``), or ``/``
+        otherwise. COS/S3/OSS/OBS/Postgres nest under
         ``/.octop/workspaces/<id>`` so listing the storage root shows
         workspace folders. Host-mounted backends keep mapping through
         ``root_dir`` / ``cwd``.
@@ -539,24 +563,14 @@ class BackendWorkspace:
             return self._remap_cloud_absolute(mapped) if is_cloud_storage_backend(self._backend) else mapped
 
         fragment = self._stored_relative(s) if map_system_paths else _strip_relative_prefix(s.replace("\\", "/"))
-        workspace = self._workspace_dir.resolve()
-        if not fragment or fragment == ".":
-            local = workspace
-            rel_posix = ""
-        else:
-            local = (workspace / fragment).resolve()
-            try:
-                rel_posix = local.relative_to(workspace).as_posix()
-            except ValueError as exc:
-                msg = f"path {path!r} is outside workspace {self._workspace_dir}"
-                raise PermissionError(msg) from exc
-            if rel_posix == ".":
-                rel_posix = ""
+        local, rel_posix = self._resolve_relative_under_workspace(fragment, raw_path=path)
 
         if not _has_backend_mount(self._backend):
             if is_cloud_storage_backend(self._backend):
-                root = remote_workspace_virtual_root(workspace)
+                root = remote_workspace_virtual_root(self._workspace_dir.resolve())
                 return root if not rel_posix else f"{root}/{rel_posix}"
+            if getattr(self._backend, "sandbox_fs", False):
+                return _join_sandbox_workspace(_sandbox_workspace_root(self._backend), rel_posix)
             return "/" if not rel_posix else f"/{rel_posix}"
 
         return _virtual_key_under_mount(local, self._backend)

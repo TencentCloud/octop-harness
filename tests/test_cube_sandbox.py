@@ -180,13 +180,30 @@ def test_concurrent_open_and_reload_reuse_one_sandbox(managed_sdk: Mock, sandbox
     sandbox.kill.assert_called_once()
 
 
-def test_missing_sandbox_is_recreated_and_workspace_restored(managed_sdk: Mock) -> None:
+def test_missing_sandbox_is_recreated_and_workspace_restored(managed_sdk: Mock, sandbox: Mock) -> None:
     _open_managed().close()
+    assert call("mkdir -p -- /workspace", timeout=120) in sandbox.commands.run.call_args_list
+    sandbox.commands.run.reset_mock()
     managed_sdk.Sandbox.connect.side_effect = MockNotFoundError()
     restore = Mock()
     remote = CubeSandbox(octop_user="user", octop_agent="agent", lock_dsn="fixture", restore_workspace=restore)
     assert managed_sdk.Sandbox.create.call_count == 2
+    sandbox.commands.run.assert_called_once_with("mkdir -p -- /workspace", timeout=120)
     restore.assert_called_once_with(remote)
+
+
+def test_new_sandbox_destroys_itself_when_workspace_dir_creation_fails(managed_sdk: Mock, sandbox: Mock) -> None:
+    sandbox.commands.run.return_value = SimpleNamespace(stdout="", stderr="permission denied", exit_code=1)
+    with pytest.raises(OSError, match=r"permission denied"):
+        _open_managed()
+    sandbox.kill.assert_called_once()
+
+
+def test_reconnect_does_not_recreate_workspace_dir(managed_sdk: Mock, sandbox: Mock) -> None:
+    _open_managed().close()
+    sandbox.commands.run.reset_mock()
+    _open_managed().close()
+    sandbox.commands.run.assert_not_called()
 
 
 def test_connect_errors_do_not_duplicate_sandbox(managed_sdk: Mock) -> None:
@@ -216,7 +233,9 @@ def _postgres_worker(dsn: str, state: Path, barrier: Barrier) -> None:
         records = discover()
         records.append({"sandboxID": "cube-test", "metadata": kwargs["metadata"]})
         state.write_text(json.dumps(records), encoding="utf-8")
-        return Mock(sandbox_id="cube-test")
+        created = Mock(sandbox_id="cube-test")
+        created.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=0)
+        return created
 
     sdk.Sandbox.list_v2.side_effect = discover
     sdk.Sandbox.create.side_effect = create

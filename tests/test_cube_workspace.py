@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from deepagents.backends.protocol import FileDownloadResponse, FileUploadResponse
+from deepagents.backends.protocol import FileDownloadResponse, FileUploadResponse, LsResult
 
-from octop_harness.backends import CubeSandbox, resolve_backend
+from octop_harness.backends import BackendWorkspace, CubeSandbox, MountedCompositeBackend, resolve_backend
 from octop_harness.backends import cube_workspace as module
 from octop_harness.backends.cube_workspace import CubeWorkspaceBackup, CubeWorkspaceError, default_workspace_prefix
 
@@ -188,3 +189,134 @@ def test_archive_requires_a_configured_backup() -> None:
         workspace_backup=CubeWorkspaceBackup(storage=FakeStorage(), prefix="/p"),
     )
     assert backed.archives_workspace is True
+
+
+class _RecordingCubeHandle:
+    """In-memory CubeSandbox handle recording paths written and listed."""
+
+    sandbox_id = "cube-ws-paths"
+
+    def __init__(self) -> None:
+        self.written: dict[str, bytes] = {}
+        self.commands: list[str] = []
+        self.files = SimpleNamespace(write=self._write, read=self._read)
+        self.commands_api = SimpleNamespace(run=self._run)
+
+    @property
+    def commands_runner(self) -> Any:
+        return self.commands_api
+
+    def kill(self) -> None:
+        pass
+
+    def _write(self, path: str, content: bytes | str) -> None:
+        self.written[path] = bytes(content) if isinstance(content, (bytes, bytearray)) else content.encode("utf-8")
+
+    def _read(self, path: str, format: str = "bytes") -> bytes:
+        del format
+        if path not in self.written:
+            raise FileNotFoundError(path)
+        return self.written[path]
+
+    def _run(self, command: str, timeout: int | None = None) -> SimpleNamespace:
+        del timeout
+        self.commands.append(command)
+        if "find " in command and "-type f -print" in command:
+            target = command.split("test -d ", 1)[1].split(" && ", 1)[0].strip().strip("'")
+            matched = sorted(p for p in self.written if p.startswith(target.rstrip("/") + "/"))
+            return SimpleNamespace(stdout="\n".join(matched) + ("\n" if matched else ""), stderr="", exit_code=0)
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+
+def _make_recording_handle() -> Any:
+    handle = _RecordingCubeHandle()
+    return SimpleNamespace(
+        sandbox_id=handle.sandbox_id,
+        files=handle.files,
+        commands=handle.commands_api,
+        kill=handle.kill,
+        _state=handle,
+    )
+
+
+def test_backend_workspace_anchors_relative_paths_to_cube_workspace_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handle = _make_recording_handle()
+    storage = FakeStorage()
+    backup = CubeWorkspaceBackup(storage=storage, prefix="/cube-workspaces/2/office")
+    remote = CubeSandbox(
+        sandbox=handle,
+        octop_user="2",
+        octop_agent="office",
+        workspace_backup=backup,
+    )
+    ws = BackendWorkspace(remote, tmp_path / "host-ws", system_files_path=".octop")
+
+    assert ws.resolve_path(".") == "/workspace"
+    assert ws.resolve_path("inbound/user.txt") == "/workspace/inbound/user.txt"
+    assert ws.resolve_path("skills/demo/SKILL.md") == "/workspace/.octop/skills/demo/SKILL.md"
+    with pytest.raises(PermissionError, match=r"outside workspace"):
+        ws.resolve_path("../etc/passwd")
+
+    ws.mkdir(".octop")
+    ws.upload_bytes("inbound/user.txt", b"from-user")
+    ws.write_text("AGENTS.md", "# agent\n", force=True)
+    # Simulate a model tool write inside /workspace/generated/.
+    remote.upload_files([("/workspace/generated/report.txt", b"from-model")])
+
+    assert sorted(handle._state.written) == [
+        "/workspace/AGENTS.md",
+        "/workspace/generated/report.txt",
+        "/workspace/inbound/user.txt",
+    ]
+    assert "mkdir -p -- /workspace/.octop" in handle._state.commands
+    assert ws.download_bytes("inbound/user.txt") == b"from-user"
+    assert ws.memory_paths(include_missing=True)[0] == "/workspace/AGENTS.md"
+    assert "/workspace/.octop/skills" in ws.skill_paths()
+
+    listed_paths: list[str] = []
+
+    def fake_ls(path: str) -> LsResult:
+        listed_paths.append(path)
+        return LsResult(
+            entries=[
+                {"path": "/workspace/.octop", "is_dir": True},
+                {"path": "/workspace/AGENTS.md", "is_dir": False},
+                {"path": "/workspace/inbound", "is_dir": True},
+            ]
+        )
+
+    monkeypatch.setattr(remote, "ls", fake_ls)
+    entries = ws.list_dir(".")
+    assert listed_paths == ["/workspace"]
+    assert entries is not None
+    assert [entry["path"] for entry in entries] == [".octop", "AGENTS.md", "inbound"]
+
+    # Turn-end backup archives both user uploads and model outputs.
+    assert remote.archive_workspace() == 3
+    assert sorted(storage.files) == [
+        "/cube-workspaces/2/office/AGENTS.md",
+        "/cube-workspaces/2/office/generated/report.txt",
+        "/cube-workspaces/2/office/inbound/user.txt",
+    ]
+
+
+def test_backend_workspace_honors_custom_cube_backup_dir_and_composite(tmp_path: Path) -> None:
+    handle = _make_recording_handle()
+    backup = CubeWorkspaceBackup(storage=FakeStorage(), prefix="/cube-workspaces/2/office", sandbox_dir="/srv/agent")
+    remote = CubeSandbox(
+        sandbox=handle,
+        octop_user="2",
+        octop_agent="office",
+        workspace_backup=backup,
+    )
+    composite = MountedCompositeBackend(default=remote, routes={})
+    ws = BackendWorkspace(composite, tmp_path / "host-ws", system_files_path=".octop")
+
+    assert composite.sandbox_fs is True
+    assert composite.sandbox_workspace_dir == "/srv/agent"
+    assert ws.resolve_path(".") == "/srv/agent"
+    assert ws.resolve_path("inbound/a.png") == "/srv/agent/inbound/a.png"
+    ws.upload_bytes("inbound/a.png", b"png")
+    assert "/srv/agent/inbound/a.png" in handle._state.written
