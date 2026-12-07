@@ -60,7 +60,7 @@ remote-backends = [
     'deepagents-backends>=0.2; python_version >= "3.12"',
 ]
 docker = ["docker>=7.0"]
-opensandbox = ["opensandbox>=0.1.16,<1.2"]
+opensandbox = ["opensandbox>=0.1.16,<1.4"]
 cubesandbox = ["e2b>=2.64,<3"]
 cubesandbox-native = ["cubesandbox>=0.8,<0.9"]
 observability = ["langfuse>=4.9.0"]
