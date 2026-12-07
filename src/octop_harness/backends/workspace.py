@@ -221,8 +221,8 @@ def _present_workspace_path(
     raw = storage_path.strip().replace("\\", "/")
     if not raw:
         return "."
-    guest_workspace = getattr(backend, "sandbox_workspace_dir", None)
-    if isinstance(guest_workspace, str):
+    guest_workspace = _sandbox_workspace_root(backend) if backend is not None else None
+    if guest_workspace is not None:
         relative = relative_virtual_path(raw, guest_workspace)
         if relative is not None:
             return relative or "."
@@ -326,6 +326,26 @@ def _has_backend_mount(backend: object) -> bool:
     if getattr(backend, "sandbox_fs", False):
         return False
     return materialize_storage_path("/", backend=backend, must_exist=False) is not None
+
+
+def _sandbox_workspace_root(backend: object) -> str | None:
+    """Return normalized in-sandbox workspace root (e.g. ``/workspace``) if set."""
+    raw = getattr(backend, "sandbox_workspace_dir", None)
+    if not isinstance(raw, str):
+        default = getattr(backend, "default", None)
+        raw = getattr(default, "sandbox_workspace_dir", None) if default is not None else None
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.replace("\\", "/").strip().strip("/")
+    return f"/{stripped}" if stripped else "/"
+
+
+def _join_guest_workspace(root: str, fragment: str) -> str:
+    """Join *fragment* under a normalized sandbox workspace root."""
+    clean = fragment.replace("\\", "/").strip("/")
+    if not clean or clean == ".":
+        return root
+    return f"/{clean}" if root == "/" else f"{root}/{clean}"
 
 
 def is_cloud_storage_backend(backend: object) -> bool:
@@ -443,11 +463,31 @@ class BackendWorkspace:
         """Resolve a workspace-relative fragment without system-path remapping."""
         text = _strip_relative_prefix(fragment.replace("\\", "/"))
         if getattr(self._backend, "sandbox_fs", False):
-            root = getattr(self._backend, "sandbox_workspace_dir", "/")
-            return root if not text or text == "." else root.rstrip("/") + "/" + text
+            root = _sandbox_workspace_root(self._backend) or "/"
+            return _join_guest_workspace(root, text)
         resolved = str((self._workspace_dir / text).resolve())
         Path(resolved).relative_to(self._workspace_dir.resolve())
         return resolved
+
+    def _remap_sandbox_absolute(self, mapped: str, guest_root: str) -> str:
+        """Map a host path inside ``workspace_dir`` onto the sandbox workspace root."""
+        if _is_host_root_path(self._workspace_dir):
+            return mapped
+        try:
+            rel = Path(mapped).resolve().relative_to(self._workspace_dir)
+        except (ValueError, OSError):
+            return mapped
+        posix = rel.as_posix()
+        return _join_guest_workspace(guest_root, "" if posix == "." else posix)
+
+    def _remap_remote_absolute(self, mapped: str) -> str:
+        """Remap an absolute path for cloud-storage or sandboxed backends."""
+        if is_cloud_storage_backend(self._backend):
+            return self._remap_cloud_absolute(mapped)
+        guest_root = _sandbox_workspace_root(self._backend)
+        if guest_root is not None:
+            return self._remap_sandbox_absolute(mapped, guest_root)
+        return mapped
 
     def present_path(self, storage_path: str) -> str:
         """Return *storage_path* as a workspace-relative fragment."""
@@ -483,23 +523,11 @@ class BackendWorkspace:
             return str(Path(s).expanduser().resolve())
         if s.startswith("/"):
             mapped = apply_system_files_prefix(s.replace("\\", "/"), self._system_files_path)
-            if getattr(self._backend, "sandbox_fs", False):
-                return mapped
-            if _backend_virtual_mode(self._backend):
-                resolve_fn = getattr(self._backend, "_resolve_path", None)
-                if callable(resolve_fn):
-                    try:
-                        return str(resolve_fn(mapped))
-                    except (OSError, PermissionError, ValueError):
-                        logger.debug(
-                            "BackendWorkspace.resolve_path virtual map failed for %s",
-                            mapped,
-                            exc_info=True,
-                        )
-            return mapped
+            return self._resolve_absolute_path(mapped)
         fragment = self._stored_relative(s)
         if getattr(self._backend, "sandbox_fs", False):
-            return "/" if not fragment or fragment == "." else f"/{fragment}"
+            root = _sandbox_workspace_root(self._backend) or "/"
+            return _join_guest_workspace(root, fragment)
         resolved = str((self._workspace_dir / fragment).resolve())
         try:
             Path(resolved).relative_to(self._workspace_dir)
@@ -507,6 +535,23 @@ class BackendWorkspace:
             msg = f"path {path!r} is outside workspace {self._workspace_dir}"
             raise PermissionError(msg) from exc
         return resolved
+
+    def _resolve_absolute_path(self, mapped: str) -> str:
+        if getattr(self._backend, "sandbox_fs", False):
+            guest_root = _sandbox_workspace_root(self._backend)
+            return self._remap_sandbox_absolute(mapped, guest_root) if guest_root is not None else mapped
+        if _backend_virtual_mode(self._backend):
+            resolve_fn = getattr(self._backend, "_resolve_path", None)
+            if callable(resolve_fn):
+                try:
+                    return str(resolve_fn(mapped))
+                except (OSError, PermissionError, ValueError):
+                    logger.debug(
+                        "BackendWorkspace.resolve_path virtual map failed for %s",
+                        mapped,
+                        exc_info=True,
+                    )
+        return mapped
 
     def _backend_storage_key(
         self,
@@ -532,34 +577,37 @@ class BackendWorkspace:
             path = default
         s = str(path).strip()
         if s.startswith("~"):
-            expanded = str(Path(s).expanduser().resolve())
-            return self._remap_cloud_absolute(expanded) if is_cloud_storage_backend(self._backend) else expanded
+            return self._remap_remote_absolute(str(Path(s).expanduser().resolve()))
         if s.startswith("/"):
             mapped = apply_system_files_prefix(s.replace("\\", "/"), self._system_files_path)
-            return self._remap_cloud_absolute(mapped) if is_cloud_storage_backend(self._backend) else mapped
+            return self._remap_remote_absolute(mapped)
 
         fragment = self._stored_relative(s) if map_system_paths else _strip_relative_prefix(s.replace("\\", "/"))
         workspace = self._workspace_dir.resolve()
-        if not fragment or fragment == ".":
-            local = workspace
-            rel_posix = ""
-        else:
-            local = (workspace / fragment).resolve()
-            try:
-                rel_posix = local.relative_to(workspace).as_posix()
-            except ValueError as exc:
-                msg = f"path {path!r} is outside workspace {self._workspace_dir}"
-                raise PermissionError(msg) from exc
-            if rel_posix == ".":
-                rel_posix = ""
+        local = workspace if not fragment or fragment == "." else (workspace / fragment).resolve()
+        rel_posix = self._relative_workspace_posix(local, workspace, path=path) if local != workspace else ""
 
         if not _has_backend_mount(self._backend):
-            if is_cloud_storage_backend(self._backend):
-                root = remote_workspace_virtual_root(workspace)
-                return root if not rel_posix else f"{root}/{rel_posix}"
-            return "/" if not rel_posix else f"/{rel_posix}"
+            return self._unmounted_storage_key(workspace, rel_posix)
 
         return _virtual_key_under_mount(local, self._backend)
+
+    def _relative_workspace_posix(self, local: Path, workspace: Path, *, path: str | Path) -> str:
+        try:
+            rel_posix = local.relative_to(workspace).as_posix()
+        except ValueError as exc:
+            msg = f"path {path!r} is outside workspace {self._workspace_dir}"
+            raise PermissionError(msg) from exc
+        return "" if rel_posix == "." else rel_posix
+
+    def _unmounted_storage_key(self, workspace: Path, rel_posix: str) -> str:
+        if is_cloud_storage_backend(self._backend):
+            root = remote_workspace_virtual_root(workspace)
+            return root if not rel_posix else f"{root}/{rel_posix}"
+        guest_root = _sandbox_workspace_root(self._backend)
+        if guest_root is not None:
+            return _join_guest_workspace(guest_root, rel_posix)
+        return "/" if not rel_posix else f"/{rel_posix}"
 
     def _remap_cloud_absolute(self, mapped: str) -> str:
         """Map a host or virtual absolute onto the remote workspace folder."""
@@ -610,7 +658,12 @@ class BackendWorkspace:
     def _mutation_storage_key(self, path: str) -> str | None:
         """Return the backend key used by mkdir/delete/move protocol helpers."""
         key = self._backend_storage_key(path)
-        if key is None or _backend_virtual_mode(self._backend) or is_cloud_storage_backend(self._backend):
+        if (
+            key is None
+            or _backend_virtual_mode(self._backend)
+            or is_cloud_storage_backend(self._backend)
+            or _sandbox_workspace_root(self._backend) is not None
+        ):
             return key
         return f"/{self._stored_relative(_normalize_workspace_fragment(path))}"
 
