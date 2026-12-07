@@ -105,6 +105,40 @@ def _choice(value: Any, allowed: tuple[str, ...], default: str) -> Any:
     return value if value in allowed else default
 
 
+def _merge_interrupt_on(
+    incoming: dict[str, Any] | None,
+    resolved: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Overlay caller interrupt predicates on the policy map.
+
+    ``resolved is None`` means HITL is off, so the caller map is cleared.
+    Otherwise each caller ``when`` replaces the policy predicate for that
+    tool, and tools the policy does not list are kept.
+    """
+    if not resolved:
+        return None
+    if not incoming:
+        return resolved
+    merged: dict[str, Any] = {
+        name: dict(entry) if isinstance(entry, dict) else entry for name, entry in resolved.items()
+    }
+    for name, entry in incoming.items():
+        if name not in merged:
+            merged[name] = entry
+            continue
+        if not isinstance(entry, dict):
+            continue
+        when = entry.get("when")
+        if when is None:
+            continue
+        base = merged[name]
+        if isinstance(base, dict):
+            merged[name] = {**base, "when": when}
+        else:
+            merged[name] = entry
+    return merged
+
+
 def _hitl_from_raw(hitl_raw: dict[str, Any]) -> HitlPolicy:
     tools_raw = hitl_raw.get("tools", "default")
     if tools_raw == "default":
@@ -318,11 +352,16 @@ class SecurityPolicy:
         :class:`~octop_harness.middleware.filesystem_guard.FilesystemGuardMiddleware`
         can enforce them. deepagents only receives permissions when the backend
         does not support shell execution (see ``HarnessAgent`` graph build).
+
+        A caller ``when`` on an incoming ``interrupt_on`` entry is kept. Hosts
+        attach session bypass there, and a second apply (manager policy at
+        register time) must not drop it. Tools only the caller listed are kept
+        too. Disabling HITL still clears the whole map.
         """
         permissions = self.resolve_permissions()
         return replace(
             cfg,
-            interrupt_on=self.resolve_interrupt_on(),
+            interrupt_on=_merge_interrupt_on(cfg.interrupt_on, self.resolve_interrupt_on()),
             permissions=permissions,
             pii_enabled=self.pii.enabled,
             pii_strategy=self.pii.strategy,
