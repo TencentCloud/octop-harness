@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 修复
 
 - 再次套用安全策略时保留调用方已经挂上的审批 `when`，以及策略名单之外的工具。会话级放行不会在注册智能体时被全局策略清掉。
+- 修复 Docker 沙箱命令超时后 exec 启动的进程及其子进程未被终止、可能耗尽容器 PID 上限的问题；清理失败改记 warning 日志（#357）。
 
 ## [1.0.14] - 2026-12-02
 

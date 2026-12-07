@@ -43,6 +43,7 @@ import shlex
 import tarfile
 import threading
 import time
+import uuid
 import weakref
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
@@ -66,6 +67,11 @@ _DEFAULT_SANDBOX_PREFIX: Final[str] = "sandbox"
 _LABEL_SANDBOX: Final[str] = "harness.agent.sandbox"
 _LABEL_AGENT_ID: Final[str] = "harness.agent.id"
 _LABEL_SCOPE: Final[str] = "harness.agent.sandbox_scope"
+# Env var that tags every process started by one ``execute()`` call; children
+# inherit it, which lets the timeout cleanup find the whole process tree.
+_EXEC_TAG_ENV: Final[str] = "OCTOP_EXEC_ID"
+_EXEC_KILL_PASSES: Final[int] = 5
+_EXEC_KILL_LOG_CHARS: Final[int] = 200
 
 SandboxScope = Literal["agent", "user", "fixed"]
 
@@ -281,6 +287,34 @@ def _in_container_workspace_root(
     if not root.startswith("/"):
         root = f"/{root}"
     return _normalize_container_path(root.rstrip("/") or _DEFAULT_WORKSPACE_PATH)
+
+
+def _build_kill_tagged_script(exec_tag: str) -> str:
+    """Build a bash script that SIGKILLs every process tagged with ``exec_tag``.
+
+    The script scans ``/proc/<pid>/environ`` (bash builtins plus ``kill`` only,
+    no extra tools) and repeats until a pass finds nothing left to kill, so
+    processes forked during cleanup are caught too. Exit code ``0`` means all
+    tagged processes are gone; ``1`` means some survived ``_EXEC_KILL_PASSES``.
+    """
+    return "\n".join(
+        [
+            f"tag={shlex.quote(f'{_EXEC_TAG_ENV}={exec_tag}')}",
+            f"for _ in {' '.join(['x'] * _EXEC_KILL_PASSES)}; do",
+            "  found=0",
+            "  for f in /proc/[0-9]*/environ; do",
+            "    pid=${f#/proc/}; pid=${pid%/environ}",
+            '    [ "$pid" = "$$" ] && continue',
+            "    while IFS= read -r -d '' kv; do",
+            '      if [ "$kv" = "$tag" ]; then kill -9 "$pid" 2>/dev/null && found=1; break; fi',
+            '    done 2>/dev/null < "$f"',
+            "  done",
+            '  [ "$found" = 0 ] && exit 0',
+            "  sleep 0.1",
+            "done",
+            "exit 1",
+        ]
+    )
 
 
 class DockerSandbox(BaseSandbox):
@@ -530,12 +564,13 @@ class DockerSandbox(BaseSandbox):
     ) -> ExecuteResponse:
         self._ensure_open()
         effective = max(1, int(timeout if timeout is not None else self._command_timeout))
+        exec_tag = uuid.uuid4().hex
         try:
             exec_id = self._client.api.exec_create(
                 self._container.id,
                 cmd=["bash", "-lc", command],
                 workdir=self._workspace_root,
-                environment=self._resolve_execute_env(),
+                environment={**self._resolve_execute_env(), _EXEC_TAG_ENV: exec_tag},
             )["Id"]
         except self._docker.errors.APIError as exc:
             return ExecuteResponse(
@@ -556,7 +591,7 @@ class DockerSandbox(BaseSandbox):
         worker.start()
         worker.join(effective)
         if worker.is_alive():
-            self._kill_exec(exec_id)
+            self._kill_exec(exec_id, exec_tag)
             worker.join(5)
             return ExecuteResponse(
                 output=f"Command timed out after {effective}s",
@@ -593,18 +628,29 @@ class DockerSandbox(BaseSandbox):
             truncated=truncated,
         )
 
-    def _kill_exec(self, exec_id: str) -> None:
-        """Best-effort kill of a timed-out exec process inside the container."""
+    def _kill_exec(self, exec_id: str, exec_tag: str) -> None:
+        """Kill every process of a timed-out exec inside the container.
+
+        ``exec_inspect()['Pid']`` lives in the Docker daemon's PID namespace and
+        is meaningless inside the container, so processes are found by the
+        ``OCTOP_EXEC_ID`` tag that :meth:`execute` put in the exec environment.
+        """
         try:
-            info = self._client.api.exec_inspect(exec_id)
-            pid = info.get("Pid")
-            if pid:
-                self._container.exec_run(
-                    cmd=["bash", "-lc", f"kill -9 {int(pid)} 2>/dev/null || true"],
-                    workdir="/",
-                )
-        except Exception:  # best-effort kill of a timed-out exec; pylint: disable=broad-except
-            logger.debug("Failed to kill timed-out exec %s", exec_id, exc_info=True)
+            exit_code, output = self._container.exec_run(
+                cmd=["bash", "-c", _build_kill_tagged_script(exec_tag)],
+                workdir="/",
+            )
+        except Exception:  # cleanup must not mask the timeout result; pylint: disable=broad-except
+            logger.warning("Failed to clean up processes of timed-out exec %s", exec_id, exc_info=True)
+            return
+        if exit_code != 0:
+            detail = bytes(output or b"").decode("utf-8", errors="replace").strip()[:_EXEC_KILL_LOG_CHARS]
+            logger.warning(
+                "Cleanup of timed-out exec %s exited with code %s (1 = tagged processes survived): %s",
+                exec_id,
+                exit_code,
+                detail,
+            )
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         self._ensure_open()

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
+import subprocess
+import sys
 import tarfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -842,6 +846,135 @@ class TestExecuteTimeout:
         assert result.exit_code == 124
         assert "timed out" in result.output.lower()
         sandbox.close()
+
+    @staticmethod
+    def _timed_out_sandbox(tmp_path: Path, client: Any) -> Any:
+        from octop_harness.backends.docker_sandbox import DockerSandbox
+
+        client.api.exec_create.return_value = {"Id": "exec1"}
+
+        def slow_start(*_a: Any, **_k: Any) -> bytes:
+            time.sleep(1.5)
+            return b"late\n"
+
+        client.api.exec_start.side_effect = slow_start
+        return DockerSandbox(workspace_dir=tmp_path, command_timeout=1, agent_id="t1")
+
+    def test_timeout_runs_tag_cleanup_in_container(self, tmp_path: Path, mock_docker: Any) -> None:
+        _docker_mod, client, container = mock_docker
+        sandbox = self._timed_out_sandbox(tmp_path, client)
+        baseline = len(container.exec_run.call_args_list)
+
+        result = sandbox.execute("sleep 600 & wait", timeout=1)
+
+        assert result.exit_code == 124
+        tag = client.api.exec_create.call_args.kwargs["environment"]["OCTOP_EXEC_ID"]
+        assert tag
+        cleanup_calls = container.exec_run.call_args_list[baseline:]
+        assert len(cleanup_calls) == 1
+        assert f"OCTOP_EXEC_ID={tag}" in cleanup_calls[0].kwargs["cmd"][-1]
+        sandbox.close()
+
+    def test_each_exec_gets_its_own_tag(self, tmp_path: Path, mock_docker: Any) -> None:
+        from octop_harness.backends.docker_sandbox import DockerSandbox
+
+        _docker_mod, client, _container = mock_docker
+        sandbox = DockerSandbox(workspace_dir=tmp_path, agent_id="t1")
+        sandbox.execute("echo a")
+        sandbox.execute("echo b")
+        tags = [c.kwargs["environment"]["OCTOP_EXEC_ID"] for c in client.api.exec_create.call_args_list]
+        assert len(tags) == 2
+        assert tags[0] != tags[1]
+        sandbox.close()
+
+    def test_cleanup_error_is_logged_as_warning(
+        self, tmp_path: Path, mock_docker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _docker_mod, client, container = mock_docker
+        sandbox = self._timed_out_sandbox(tmp_path, client)
+        container.exec_run.side_effect = RuntimeError("Resource temporarily unavailable")
+
+        with caplog.at_level(logging.WARNING, logger="octop_harness.backends.docker_sandbox"):
+            result = sandbox.execute("sleep 600", timeout=1)
+
+        assert result.exit_code == 124
+        assert any(r.levelno == logging.WARNING and "exec1" in r.getMessage() for r in caplog.records)
+        sandbox.close()
+
+    def test_failed_cleanup_warning_has_exit_code_and_output(
+        self, tmp_path: Path, mock_docker: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _docker_mod, client, container = mock_docker
+        sandbox = self._timed_out_sandbox(tmp_path, client)
+        container.exec_run.return_value = (126, b"bash: cannot fork")
+
+        with caplog.at_level(logging.WARNING, logger="octop_harness.backends.docker_sandbox"):
+            result = sandbox.execute("sleep 600", timeout=1)
+
+        assert result.exit_code == 124
+        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("exec1" in m and "126" in m and "cannot fork" in m for m in messages)
+        sandbox.close()
+
+    def test_normal_execute_does_not_run_cleanup(self, tmp_path: Path, mock_docker: Any) -> None:
+        from octop_harness.backends.docker_sandbox import DockerSandbox
+
+        _docker_mod, _client, container = mock_docker
+        sandbox = DockerSandbox(workspace_dir=tmp_path, agent_id="t1")
+        baseline = len(container.exec_run.call_args_list)
+
+        result = sandbox.execute("echo ok")
+
+        assert result.exit_code == 0
+        assert result.output == "ok\n"
+        assert container.exec_run.call_args_list[baseline:] == []
+        sandbox.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc")
+class TestKillTaggedScript:
+    """Dry runs of the cleanup script: ``kill`` is shadowed, nothing is signalled."""
+
+    @staticmethod
+    def _dry_run(tag: str) -> subprocess.CompletedProcess[str]:
+        from octop_harness.backends.docker_sandbox import _build_kill_tagged_script
+
+        script = 'kill() { echo "$2"; return 0; }\n' + _build_kill_tagged_script(tag)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, check=False)
+
+    def test_selects_whole_tagged_tree_only(self) -> None:
+        tag = "test-" + os.urandom(8).hex()
+        env = {k: v for k, v in os.environ.items() if k != "OCTOP_EXEC_ID"}
+        # A tagged parent shell with a tagged child (``sleep`` inherits the env).
+        parent = subprocess.Popen(["bash", "-c", "sleep 3 & wait"], env={**env, "OCTOP_EXEC_ID": tag})
+        other_tag = subprocess.Popen(["sleep", "3"], env={**env, "OCTOP_EXEC_ID": tag + "x"})
+        untagged = subprocess.Popen(["sleep", "3"], env=env)
+        try:
+            children = Path(f"/proc/{parent.pid}/task/{parent.pid}/children")
+            if not children.exists():
+                pytest.skip("kernel without /proc/<pid>/task/<tid>/children")
+            deadline = time.monotonic() + 5
+            while not children.read_text().split() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            child_pids = {int(p) for p in children.read_text().split()}
+            assert child_pids
+
+            proc = self._dry_run(tag)
+
+            selected = {int(p) for p in proc.stdout.split()}
+            assert selected == {parent.pid, *child_pids}
+            assert other_tag.pid not in selected
+            assert untagged.pid not in selected
+            # The shadowed ``kill`` stops nothing, so the script reports survivors.
+            assert proc.returncode == 1
+        finally:
+            for p in (parent, other_tag, untagged):
+                p.wait(timeout=10)
+
+    def test_succeeds_when_nothing_is_tagged(self) -> None:
+        proc = self._dry_run("test-" + os.urandom(8).hex())
+        assert proc.returncode == 0
+        assert proc.stdout == ""
 
 
 class TestMaterializePath:
