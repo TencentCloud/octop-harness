@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 命令护栏新增 `is_readonly_shell_command`：只认单个只读命令的朴素形式（带管道、重定向、替换或未知程序一律不算），供宿主实现智能审批时自动放行无风险的 shell 调用。
+
 ### 修复
 
+- 再次套用安全策略时保留调用方已经挂上的审批 `when`，以及策略名单之外的工具。会话级放行不会在注册智能体时被全局策略清掉。
 - 修复内置工具 `current_time` 在无系统时区数据库的环境（Windows、`python:*-slim` 镜像）下无法解析任何时区的问题，系统库缺失时自动回退到 `tzdata` wheel。
 
 ### 变更
