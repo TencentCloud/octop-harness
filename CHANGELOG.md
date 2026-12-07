@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 命令护栏新增 `is_readonly_shell_command`：只认单个只读命令的朴素形式（带管道、重定向、替换或未知程序一律不算），供宿主实现智能审批时自动放行无风险的 shell 调用。
+
+### 修复
+
+- 再次套用安全策略时保留调用方已经挂上的审批 `when`，以及策略名单之外的工具。会话级放行不会在注册智能体时被全局策略清掉。
+
 ## [1.0.14] - 2026-12-02
 
 ### 新增
