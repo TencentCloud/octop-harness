@@ -32,7 +32,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from deepagents import SubAgent
 
@@ -47,7 +47,6 @@ else:
     ModelSelector = Callable  # runtime placeholder; only used for type hints
 
 ProtocolName = Literal["openai", "anthropic", "bedrock"]
-AuthMode = Literal["api_key", "chatgpt_oauth"]
 InputModality = Literal["text", "image", "audio", "video"]
 MediaProviderName = Literal["volcengine", "dashscope", "minimax", "tencent-tokenhub"]
 
@@ -505,14 +504,26 @@ def _optional_session_header(raw: Any) -> str | None:
     return header or None
 
 
-def _auth_mode_from_dict(data: dict[str, Any]) -> AuthMode:
-    """Read ``auth_mode``, accepting the retired ``chatgpt_plan`` boolean."""
-    raw = data.get("auth_mode")
-    if raw is None and data.get("chatgpt_plan"):
-        return "chatgpt_oauth"
-    if not isinstance(raw, str) or not raw:
-        return "api_key"
-    return cast(AuthMode, raw)
+def _normalize_unsupported_params(raw: Any) -> tuple[str, ...]:
+    """Return unique request-field names, preserving the caller's order."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: tuple[Any, ...] | list[Any] = (raw,)
+    elif isinstance(raw, list | tuple):
+        items = raw
+    else:
+        raise ValueError("unsupported_params must be a sequence of parameter names")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"unsupported_params contains an invalid name: {item!r}")
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
 
 
 @dataclass
@@ -535,17 +546,22 @@ class ProviderConfig:
     # most OpenAI-compatible vendors omit usage from streams without it.
     # Disable for relays that reject the ``stream_options`` field.
     stream_usage: bool = True
-    # openai protocol only: ``chatgpt_oauth`` is a Sign in with ChatGPT access
-    # token authorized for ChatGPT subscription usage. Those requests go to
-    # the public Responses API and must be stateless streams
-    # (``store: false``, ``stream: true``) without the fields that route rejects.
-    # Hosts map their own preset ids onto this value; harness does not inspect
-    # preset names.
-    auth_mode: AuthMode = "api_key"
+    # openai protocol only. Requests use the Responses API as a stateless
+    # stream: ``store`` is false, ``previous_response_id`` is omitted, and the
+    # call always streams. The leading system message becomes ``instructions``;
+    # later system roles are sent as ``developer``. Encrypted reasoning is
+    # included so it can be replayed without server-side response state.
+    # Chat Completions fallback is not used. Which parameters the endpoint
+    # rejects is ``unsupported_params``, not part of this flag.
+    stateless_responses: bool = False
+    # openai protocol only. Request fields, including the same names inside
+    # ``extra_body``, that this endpoint rejects. Hosts name them; harness
+    # does not infer an endpoint or a credential type from the list.
+    unsupported_params: tuple[str, ...] = ()
     # Optional per-request credential source. When set, the OpenAI client calls
     # it before each request instead of reusing ``api_key``, so hosts can renew
-    # short-lived OAuth access tokens without rebuilding agents. ``api_key``
-    # stays required as the initial / display credential. Not serialized.
+    # short-lived credentials without rebuilding agents. ``api_key`` stays
+    # required as the initial credential. Not serialized.
     api_key_provider: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -557,8 +573,11 @@ class ProviderConfig:
             raise ValueError("ProviderConfig.api_key is required")
         if self.protocol not in ("openai", "anthropic", "bedrock"):
             raise ValueError(f"Unsupported provider protocol: {self.protocol!r}")
-        if self.auth_mode not in ("api_key", "chatgpt_oauth"):
-            raise ValueError(f"Unsupported provider auth_mode: {self.auth_mode!r}")
+        if not isinstance(self.stateless_responses, bool):
+            raise ValueError("stateless_responses must be a bool")
+        self.unsupported_params = _normalize_unsupported_params(self.unsupported_params)
+        if self.protocol != "openai" and (self.stateless_responses or self.unsupported_params):
+            raise ValueError("stateless_responses and unsupported_params require protocol='openai'")
         if self.protocol == "bedrock" and any(model.native_tool_search for model in self.models):
             raise ValueError("native_tool_search is only supported for openai and anthropic protocols")
         if self.session_header is not None:
@@ -600,7 +619,8 @@ class ProviderConfig:
             "session_header": self.session_header,
             "models": [m.to_dict() for m in self.models],
             "stream_usage": self.stream_usage,
-            "auth_mode": self.auth_mode,
+            "stateless_responses": self.stateless_responses,
+            "unsupported_params": list(self.unsupported_params),
         }
 
     @classmethod
@@ -616,7 +636,8 @@ class ProviderConfig:
             session_header=_optional_session_header(data.get("session_header")),
             models=[ModelConfig.from_dict(m) for m in data.get("models") or []],
             stream_usage=bool(data.get("stream_usage", True)),
-            auth_mode=_auth_mode_from_dict(data),
+            stateless_responses=bool(data.get("stateless_responses", False)),
+            unsupported_params=_normalize_unsupported_params(data.get("unsupported_params")),
         )
 
 
@@ -1595,7 +1616,6 @@ def _web_search_tools_to_jsonable(value: bool | Literal["auto", "all"] | Sequenc
 __all__ = [
     "DEFAULT_CONFIG_FILENAME",
     "DEFAULT_SESSION_LOG_MAX_BYTES",
-    "AuthMode",
     "DecisionConfig",
     "HarnessAgentConfig",
     "InputModality",

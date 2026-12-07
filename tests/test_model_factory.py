@@ -446,7 +446,10 @@ class TestReasoningContentRoundTrip:
 class TestCodexResponses:
     @staticmethod
     def _build(
-        base_url: str = "https://chatgpt.com/backend-api/codex", *, model_config: ModelConfig | None = None
+        base_url: str = "https://chatgpt.com/backend-api/codex",
+        *,
+        model_config: ModelConfig | None = None,
+        stateless_responses: bool = True,
     ) -> Any:
         return build_chat_model(
             ProviderConfig(
@@ -455,6 +458,7 @@ class TestCodexResponses:
                 base_url=base_url,
                 api_key="sk-test",
                 headers={"ChatGPT-Account-Id": "test-account"},
+                stateless_responses=stateless_responses,
             ),
             model_config or ModelConfig(id="gpt-5.5"),
         )
@@ -484,7 +488,9 @@ class TestCodexResponses:
 
     def test_other_responses_endpoints_keep_their_instructions_behavior(self) -> None:
         instance = self._build(
-            "https://api.example.com/v1", model_config=ModelConfig(id="gpt-5.5", api_mode="responses")
+            "https://api.example.com/v1",
+            model_config=ModelConfig(id="gpt-5.5", api_mode="responses"),
+            stateless_responses=False,
         )
         payload = instance._get_request_payload([("system", "Be concise."), ("human", "ping")])
         assert instance.use_responses_api is True
@@ -605,7 +611,7 @@ class TestCodexResponses:
         ],
     )
     def test_other_endpoints_keep_chat_completions(self, base_url: str) -> None:
-        instance = self._build(base_url)
+        instance = self._build(base_url, stateless_responses=False)
         payload = instance._get_request_payload([("system", "Be concise."), ("human", "ping")])
         assert "messages" in payload and "input" not in payload
         assert payload["messages"][0]["role"] == "system"
@@ -705,17 +711,38 @@ class TestCodexResponses:
         assert not any(item.get("type") == "reasoning" for item in payload["input"])
 
 
-class TestChatGPTPlanResponses:
-    """Official Sign in with ChatGPT route: api.openai.com + OAuth access token."""
+_STATELESS_UNSUPPORTED_PARAMS = (
+    "background",
+    "conversation",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "multi_agent",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+)
+
+
+class TestStatelessResponses:
+    """Responses calls that keep no server-side response state."""
 
     @staticmethod
     def _provider(**overrides: Any) -> ProviderConfig:
         data: dict[str, Any] = {
-            "id": "openai-codex",
+            "id": "responses-stateless",
             "protocol": "openai",
             "base_url": "https://api.openai.com/v1",
             "api_key": "oauth-initial",
-            "auth_mode": "chatgpt_oauth",
+            "stateless_responses": True,
+            "unsupported_params": _STATELESS_UNSUPPORTED_PARAMS,
         }
         data.update(overrides)
         return ProviderConfig(**data)
@@ -745,30 +772,60 @@ class TestChatGPTPlanResponses:
             assert key not in payload
 
     def test_plain_openai_provider_is_unaffected(self) -> None:
-        instance = build_chat_model(self._provider(auth_mode="api_key"), ModelConfig(id="gpt-5.5"))
+        instance = build_chat_model(
+            self._provider(stateless_responses=False, unsupported_params=()),
+            ModelConfig(id="gpt-5.5"),
+        )
         payload = instance._get_request_payload([("system", "Be concise."), ("human", "ping")])
         assert "messages" in payload and "store" not in payload
 
-    def test_flag_round_trips_through_dict(self) -> None:
+    def test_unsupported_params_are_independent_of_stateless_responses(self) -> None:
+        instance = build_chat_model(
+            self._provider(stateless_responses=False, unsupported_params=("temperature", "user")),
+            ModelConfig(id="gpt-5.5"),
+        )
+        payload = instance._get_request_payload([("human", "ping")], temperature=0.2, user="u", top_p=0.9)
+        assert payload["top_p"] == 0.9
+        assert "temperature" not in payload
+        assert "user" not in payload
+        assert "store" not in payload
+
+    def test_legacy_endpoint_without_the_flag_stays_on_chat_completions(self) -> None:
+        instance = build_chat_model(
+            self._provider(
+                base_url="https://chatgpt.com/backend-api/codex",
+                stateless_responses=False,
+                unsupported_params=(),
+            ),
+            ModelConfig(id="gpt-5.5"),
+        )
+        payload = instance._get_request_payload([("system", "Be concise."), ("human", "ping")])
+        assert "messages" in payload and "input" not in payload
+
+    def test_flags_round_trip_through_dict(self) -> None:
         provider = self._provider(api_key_provider=lambda: "x")
         data = provider.to_dict()
-        assert data["auth_mode"] == "chatgpt_oauth"
-        assert "chatgpt_plan" not in data
+        assert data["stateless_responses"] is True
+        assert data["unsupported_params"] == list(_STATELESS_UNSUPPORTED_PARAMS)
+        assert "auth_mode" not in data
         assert "api_key_provider" not in data
         restored = ProviderConfig.from_dict(data)
-        assert restored.auth_mode == "chatgpt_oauth"
+        assert restored.stateless_responses is True
+        assert restored.unsupported_params == _STATELESS_UNSUPPORTED_PARAMS
         assert restored.api_key_provider is None
 
-    def test_retired_chatgpt_plan_flag_reads_as_oauth(self) -> None:
+    def test_retired_auth_fields_do_not_enable_stateless_responses(self) -> None:
         restored = ProviderConfig.from_dict(
             {
-                "id": "openai-codex",
+                "id": "responses-stateless",
                 "base_url": "https://api.openai.com/v1",
                 "api_key": "oauth-initial",
+                "auth_mode": "chatgpt_oauth",
                 "chatgpt_plan": True,
             }
         )
-        assert restored.auth_mode == "chatgpt_oauth"
+        assert restored.stateless_responses is False
+        assert restored.unsupported_params == ()
 
     @pytest.mark.asyncio
     async def test_api_key_provider_supplies_each_request_token(self) -> None:
