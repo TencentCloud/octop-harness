@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- Add bounded binary download APIs for workspace, composite and cloud storage; reject oversized streams before buffering complete objects. Capped workspace reads use local-only materialization and never invoke legacy remote downloads.
 - 命令护栏新增 `is_readonly_shell_command`：只认单个只读命令的朴素形式（带管道、重定向、替换或未知程序一律不算），供宿主实现智能审批时自动放行无风险的 shell 调用。
 
 ### 修复
