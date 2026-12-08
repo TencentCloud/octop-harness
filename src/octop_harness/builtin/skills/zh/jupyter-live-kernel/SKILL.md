@@ -21,22 +21,6 @@ metadata:
 
 # Jupyter Live Kernel (hamelnb)
 
-## Harness-agent tools#
-
-本技能从 Octop 移植。使用以下 harness/deepagents 工具：
-
-| 概念 | 工具 |
-|---------|------|
-| Shell | `execute` |
-| 读/写/编辑文件 | `read_file`, `write_file`, `edit_file` |
-| 查找文件/搜索内容 | `glob`, `grep` |
-| 获取 URL | `web_fetch` |
-| 浏览器自动化 | `browser_use` |
-| 子代理工作 | `task` |
-| 记忆 | `memory_store`, `memory_recall`, `memory_search` |
-
-内置技能文件位于 `/_builtin_skills/<name>/`。用户安装的技能位于 `/skills/<name>/`。
-
 通过实时 Jupyter kernel 为你提供**有状态的 Python REPL**。变量在多次执行之间持续存在。当你需要逐步构建状态、探索 API、检查 DataFrames 或迭代复杂代码时，使用此技能代替 `execute`。
 
 ## 何时使用此工具 vs 其他工具#

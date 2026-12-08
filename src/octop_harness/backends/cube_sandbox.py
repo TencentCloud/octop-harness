@@ -24,6 +24,12 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends.utils import (
+    sandbox_read_bytes_range,
+    sandbox_read_text_bounded,
+    sandbox_stat_file,
+)
+
 
 def _load_sdk(preferred: str | None) -> Any:
     if preferred not in (None, "cubesandbox", "e2b"):
@@ -267,6 +273,39 @@ class CubeSandbox(BaseSandbox):
 
         output = "\n".join(part.rstrip("\n") for part in (result.stdout, result.stderr) if part)
         return ExecuteResponse(output=output, exit_code=int(result.exit_code), truncated=False)
+
+    def stat_file(self, path: str) -> dict[str, Any] | None:
+        """Probe exact byte size, directory flag, and mtime inside the sandbox."""
+        try:
+            target = str(_virtual_path(path))
+        except ValueError:
+            return None
+        return sandbox_stat_file(self, target)
+
+    async def astat_file(self, path: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.stat_file, path)
+
+    def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        """Read at most *max_bytes* bytes starting at *offset* from a sandbox file."""
+        try:
+            target = str(_virtual_path(path))
+        except ValueError:
+            return None
+        return sandbox_read_bytes_range(self, target, offset=offset, max_bytes=max_bytes)
+
+    async def aread_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        return await asyncio.to_thread(lambda: self.read_bytes_range(path, offset=offset, max_bytes=max_bytes))
+
+    def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters from a sandbox file without full-file loads."""
+        try:
+            target = str(_virtual_path(path))
+        except ValueError:
+            return None
+        return sandbox_read_text_bounded(self, target, limit=limit)
+
+    async def aread_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        return await asyncio.to_thread(lambda: self.read_text_bounded(path, limit=limit))
 
     def mkdir_path(self, path: str) -> None:
         """Create a directory and any missing parents inside the workspace."""

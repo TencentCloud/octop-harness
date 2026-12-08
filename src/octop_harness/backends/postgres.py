@@ -47,6 +47,7 @@ DEFAULT_POSTGRES_CONFIG_FIELDS: frozenset[str] = frozenset(
 )
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
 
 
 def postgres_config_kwargs(
@@ -155,6 +156,34 @@ def _require_psycopg() -> Any:
     return psycopg
 
 
+def _base64_decoded_size(encoded: str) -> int | None:
+    """Compute exact decoded byte length of a base64 string without allocating decoded bytes."""
+    stripped = "".join(encoded.split())
+    if not stripped:
+        return 0
+    if len(stripped) % 4 != 0 or not _BASE64_RE.fullmatch(stripped):
+        return None
+    padding = 2 if stripped.endswith("==") else 1 if stripped.endswith("=") else 0
+    return max(0, (len(stripped) // 4) * 3 - padding)
+
+
+def _content_byte_size(content: Any) -> int | None:
+    """Return the true byte size of a stored Postgres ``content`` value, or ``None``."""
+    if isinstance(content, str):
+        return len(content.encode("utf-8"))
+    if not isinstance(content, dict) or "content" not in content:
+        return None
+    body = content.get("content")
+    encoding = str(content.get("encoding") or "utf-8").lower()
+    if encoding == "base64":
+        return _base64_decoded_size(body) if isinstance(body, str) else None
+    if isinstance(body, str):
+        return len(body.encode("utf-8"))
+    if isinstance(body, list):
+        return len("\n".join(str(line) for line in body).encode("utf-8"))
+    return None
+
+
 @dataclass
 class PostgresConfig:
     """Connection parameters for the bundled Postgres workspace backend."""
@@ -226,7 +255,10 @@ class PostgresBackend(CloudStorageBackend):
         return self._config.prefix
 
     def _storage_error_types(self) -> tuple[type[BaseException], ...]:
-        psycopg = _require_psycopg()
+        try:
+            psycopg = _require_psycopg()
+        except ImportError:
+            return super()._storage_error_types()
         return (*super()._storage_error_types(), psycopg.Error)
 
     def close(self) -> None:
@@ -301,6 +333,162 @@ class PostgresBackend(CloudStorageBackend):
             return None
         return self._normalize_stored(row[0])
 
+    def stat_file(self, path: str) -> dict[str, Any] | None:
+        """Return true byte size / directory metadata without transferring file contents."""
+        key = self._key(path).rstrip("/")
+        if not key:
+            return {"size": 0, "is_dir": True}
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        CASE
+                            WHEN jsonb_typeof(content) = 'string'
+                                THEN octet_length(content #>> '{{}}')
+                            WHEN jsonb_typeof(content) != 'object' OR NOT (content ? 'content')
+                                THEN NULL
+                            WHEN lower(COALESCE(content->>'encoding', 'utf-8')) = 'base64'
+                                AND jsonb_typeof(content->'content') = 'string'
+                                THEN (
+                                    SELECT CASE
+                                        WHEN length(b64) = 0 THEN 0
+                                        WHEN length(b64) %% 4 = 0 AND b64 ~ '^[A-Za-z0-9+/]*={{0,2}}$' THEN
+                                            GREATEST(
+                                                0,
+                                                (length(b64) / 4) * 3 - CASE
+                                                    WHEN right(b64, 2) = '==' THEN 2
+                                                    WHEN right(b64, 1) = '=' THEN 1
+                                                    ELSE 0
+                                                END
+                                            )
+                                        ELSE NULL
+                                    END
+                                    FROM (SELECT regexp_replace(content->>'content', '\\s+', '', 'g') AS b64) AS s
+                                )
+                            WHEN jsonb_typeof(content->'content') = 'string'
+                                THEN octet_length(content->>'content')
+                            WHEN jsonb_typeof(content->'content') = 'array'
+                                THEN (
+                                    SELECT COALESCE(SUM(octet_length(elem)), 0) + GREATEST(COUNT(*) - 1, 0)
+                                    FROM jsonb_array_elements_text(content->'content') AS elem
+                                )
+                            ELSE NULL
+                        END AS byte_size,
+                        EXTRACT(EPOCH FROM modified_at) AS mtime,
+                        (content ? 'content' OR jsonb_typeof(content) = 'string') AS has_content
+                    FROM {self._qualified}
+                    WHERE path = %s
+                    """,
+                    (key,),
+                ).fetchone()
+                if row is not None:
+                    byte_size, mtime, has_content = row
+                    if has_content:
+                        size_val = (
+                            int(byte_size)
+                            if isinstance(byte_size, int) and not isinstance(byte_size, bool) and byte_size >= 0
+                            else None
+                        )
+                        out: dict[str, Any] = {"size": size_val, "is_dir": False}
+                        if isinstance(mtime, (int, float)) and not isinstance(mtime, bool):
+                            out["mtime"] = float(mtime)
+                        return out
+                dir_row = conn.execute(
+                    f"SELECT 1 FROM {self._qualified} WHERE path LIKE %s LIMIT 1",
+                    (f"{key}/%",),
+                ).fetchone()
+                if dir_row is not None:
+                    return {"size": 0, "is_dir": True}
+        except self._storage_error_types():
+            logger.debug("PostgresBackend.stat_file failed for %s", path, exc_info=True)
+        return None
+
+    def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters directly in SQL without fetching full rows."""
+        key = self._key(path)
+        if not key or key.endswith("/"):
+            return None
+        char_limit = max(0, int(limit))
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        CASE
+                            WHEN lower(COALESCE(content->>'encoding', 'utf-8')) = 'base64'
+                                THEN NULL
+                            WHEN jsonb_typeof(content->'content') = 'string'
+                                THEN left(content->>'content', %s)
+                            WHEN jsonb_typeof(content->'content') = 'array'
+                                THEN (
+                                    SELECT COALESCE(left(string_agg(elem, E'\\n' ORDER BY ord), %s), '')
+                                    FROM jsonb_array_elements_text(content->'content') WITH ORDINALITY AS t(elem, ord)
+                                )
+                            WHEN jsonb_typeof(content) = 'string'
+                                THEN left(content #>> '{{}}', %s)
+                            ELSE NULL
+                        END
+                    FROM {self._qualified}
+                    WHERE path = %s
+                    """,
+                    (char_limit, char_limit, char_limit, key),
+                ).fetchone()
+        except self._storage_error_types():
+            logger.debug("PostgresBackend.read_text_bounded failed for %s", path, exc_info=True)
+            return None
+        if row is None or not isinstance(row[0], str):
+            return None
+        return row[0][:char_limit]
+
+    def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        """Read at most *max_bytes* bytes starting at *offset* directly in SQL."""
+        key = self._key(path)
+        if not key or key.endswith("/"):
+            return None
+        start_1based = max(0, int(offset)) + 1
+        count = max(0, int(max_bytes))
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        CASE
+                            WHEN lower(COALESCE(content->>'encoding', 'utf-8')) = 'base64'
+                                AND jsonb_typeof(content->'content') = 'string'
+                                THEN substring(decode(content->>'content', 'base64') from %s for %s)
+                            WHEN jsonb_typeof(content->'content') = 'string'
+                                THEN substring(convert_to(content->>'content', 'UTF8') from %s for %s)
+                            WHEN jsonb_typeof(content->'content') = 'array'
+                                THEN substring(
+                                    convert_to(
+                                        COALESCE(
+                                            (
+                                                SELECT string_agg(elem, E'\\n' ORDER BY ord)
+                                                FROM jsonb_array_elements_text(content->'content')
+                                                    WITH ORDINALITY AS t(elem, ord)
+                                            ),
+                                            ''
+                                        ),
+                                        'UTF8'
+                                    ) from %s for %s
+                                )
+                            WHEN jsonb_typeof(content) = 'string'
+                                THEN substring(convert_to(content #>> '{{}}', 'UTF8') from %s for %s)
+                            ELSE NULL
+                        END
+                    FROM {self._qualified}
+                    WHERE path = %s
+                    """,
+                    (start_1based, count, start_1based, count, start_1based, count, start_1based, count, key),
+                ).fetchone()
+        except self._storage_error_types():
+            logger.debug("PostgresBackend.read_bytes_range failed for %s", path, exc_info=True)
+            return None
+        if row is None or row[0] is None:
+            return None
+        return bytes(row[0])[:count]
+
     def _put_file_data(self, path: str, file_data: FileData) -> None:
         from psycopg.types.json import Jsonb
 
@@ -364,12 +552,9 @@ class PostgresBackend(CloudStorageBackend):
                 entries.append({"path": self._virtual_path(str(key).rstrip("/")), "is_dir": True})
                 continue
             info: FileInfo = {"path": self._virtual_path(str(key)), "is_dir": False}
-            if isinstance(content, dict):
-                body = content.get("content")
-                if isinstance(body, str):
-                    info["size"] = len(body.encode("utf-8"))
-                elif isinstance(body, list):
-                    info["size"] = len(body)
+            byte_size = _content_byte_size(content)
+            if byte_size is not None:
+                info["size"] = byte_size
             if modified_at is not None:
                 info["modified_at"] = str(modified_at)
             entries.append(info)
