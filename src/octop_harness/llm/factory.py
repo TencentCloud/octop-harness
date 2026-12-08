@@ -23,6 +23,18 @@ We solve that with a small ``ChatOpenAI`` subclass that captures
 ``reasoning_content`` into ``AIMessage.additional_kwargs`` on parse and
 re-attaches it on serialize. The behaviour is no-op for providers that don't
 emit the field, so it's always-on for ``protocol="openai"``.
+
+Gemini tool-call ``thought_signature`` round-trip
+-------------------------------------------------
+Google's OpenAI-compatible Gemini / Vertex AI endpoints attach an opaque
+``extra_content.google.thought_signature`` to assistant tool calls and reject
+subsequent tool-result turns with HTTP 400 when it is absent.
+``langchain-openai`` strips ``extra_content`` during parse and serialization,
+and also drops streamed tool calls when Gemini omits ``delta.tool_calls[*].index``.
+The same subclass preserves thought signatures in ``AIMessage.additional_kwargs``,
+backfills missing stream ``index`` values, and replays signatures only for
+Google's HTTPS Gemini / Vertex AI endpoints so other providers never see
+Google-specific fields.
 """
 
 from __future__ import annotations
@@ -30,8 +42,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import urlsplit
 
 from octop_harness.config import ModelConfig, ProviderConfig
@@ -280,6 +293,23 @@ def _is_codex_base_url(base_url: str | None) -> bool:
     )
 
 
+_GEMINI_VERTEX_SUFFIX = "-aiplatform.googleapis.com"
+
+
+def _is_gemini_base_url(base_url: str | None) -> bool:
+    """Match Google's HTTPS OpenAI-compatible Gemini and Vertex AI endpoints."""
+    endpoint = urlsplit(base_url or "")
+    if endpoint.scheme != "https":
+        return False
+    host = (endpoint.hostname or "").lower()
+    if host in {"generativelanguage.googleapis.com", "aiplatform.googleapis.com"}:
+        return True
+    if not host.endswith(_GEMINI_VERTEX_SUFFIX):
+        return False
+    region = host.removesuffix(_GEMINI_VERTEX_SUFFIX)
+    return bool(region) and "." not in region and not region.startswith("-") and not region.endswith("-")
+
+
 def _build_openai(provider: ProviderConfig, model: ModelConfig, *, max_retries: int | None = None) -> BaseChatModel:
     try:
         from langchain_openai import ChatOpenAI
@@ -526,7 +556,194 @@ def _fallback_model_for(instance: Any, exc: BaseException, kwargs: Mapping[str, 
     return fallback
 
 
-def _copy_reasoning_from_response(result: Any, response: Any) -> Any:
+_GEMINI_TOOL_CALLS_KEY = "_harness_gemini_tool_calls"
+
+
+def _is_int_index(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _tool_call_field(call: Any, key: str) -> Any:
+    if isinstance(call, dict):
+        return call.get(key)
+    value = getattr(call, key, None)
+    if value is None:
+        extras = getattr(call, "model_extra", None)
+        if isinstance(extras, dict):
+            return extras.get(key)
+    return value
+
+
+def _gemini_thought_signature(call: Any) -> str | None:
+    """Extract ``extra_content.google.thought_signature`` from a raw or SDK tool call."""
+    extra = _tool_call_field(call, "extra_content")
+    if not isinstance(extra, dict):
+        return None
+    google = extra.get("google")
+    if not isinstance(google, dict):
+        return None
+    signature = google.get("thought_signature")
+    return signature if isinstance(signature, str) and signature else None
+
+
+def _gemini_tool_call_slot(call: dict[str, Any], position: int) -> int:
+    """Derive a deterministic stream slot for an index-less Gemini tool call."""
+    call_id = call.get("id")
+    if isinstance(call_id, str) and call_id:
+        return zlib.crc32(call_id.encode("utf-8")) & 0x7FFFFFFF
+    return position
+
+
+def _backfill_gemini_tool_call_indexes(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Return *chunk* with integer ``index`` filled on index-less Gemini tool calls.
+
+    ``langchain-openai`` indexes ``delta.tool_calls[*]["index"]`` inside a
+    ``try/except KeyError`` and drops the entire ``tool_calls`` list when
+    ``index`` is absent. Copying only when needed avoids mutating caller dicts.
+    """
+    container: dict[str, Any] = chunk
+    nested = False
+    choices = chunk.get("choices")
+    if not choices and isinstance(chunk.get("chunk"), dict):
+        container = chunk["chunk"]
+        choices = container.get("choices")
+        nested = True
+    if not isinstance(choices, list):
+        return chunk
+
+    changed = False
+    new_choices: list[Any] = []
+    for choice in choices:
+        delta = choice.get("delta") if isinstance(choice, dict) else None
+        if not isinstance(delta, dict):
+            new_choices.append(choice)
+            continue
+        calls = delta.get("tool_calls")
+        if not isinstance(calls, list) or not any(
+            isinstance(call, dict) and not _is_int_index(call.get("index")) for call in calls
+        ):
+            new_choices.append(choice)
+            continue
+        changed = True
+        new_calls = [
+            {**call, "index": _gemini_tool_call_slot(call, pos)}
+            if isinstance(call, dict) and not _is_int_index(call.get("index"))
+            else call
+            for pos, call in enumerate(calls)
+        ]
+        new_choices.append({**choice, "delta": {**delta, "tool_calls": new_calls}})
+    if not changed:
+        return chunk
+    updated = {**container, "choices": new_choices}
+    return {**chunk, "chunk": updated} if nested else updated
+
+
+def _copy_gemini_tool_call_metadata(message: Any, tool_calls: Any, *, keep_unsigned: bool = False) -> None:
+    """Capture Gemini tool-call IDs, stream indexes, and thought signatures on *message*."""
+    from langchain_core.messages import AIMessage, AIMessageChunk
+
+    if (
+        not isinstance(message, (AIMessage, AIMessageChunk))
+        or not isinstance(tool_calls, Sequence)
+        or isinstance(tool_calls, (str, bytes))
+        or not tool_calls
+    ):
+        return
+    entries: dict[str, dict[str, Any]] = {}
+    for position, call in enumerate(tool_calls):
+        raw_id = _tool_call_field(call, "id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        raw_index = _tool_call_field(call, "index")
+        index = raw_index if _is_int_index(raw_index) else None
+        signature = _gemini_thought_signature(call)
+        if signature is None and not (keep_unsigned and call_id is not None):
+            continue
+        if call_id is not None:
+            entry = entries.setdefault(call_id, {"id": call_id})
+            if index is not None:
+                entry["index"] = index
+        elif index is not None:
+            entry = entries.setdefault(f"index:{index}", {"index": index})
+        else:
+            entry = entries.setdefault(f"pos:{position}", {})
+        if signature is not None:
+            entry["signature"] = signature
+    if entries:
+        existing = message.additional_kwargs.get(_GEMINI_TOOL_CALLS_KEY)
+        if isinstance(existing, dict):
+            merged = dict(existing)
+            merged.update(entries)
+            message.additional_kwargs[_GEMINI_TOOL_CALLS_KEY] = merged
+        else:
+            message.additional_kwargs[_GEMINI_TOOL_CALLS_KEY] = entries
+
+
+def _restore_gemini_tool_calls(msg_dict: dict[str, Any], source: Any) -> None:
+    """Re-attach stored Gemini thought signatures onto outgoing assistant ``tool_calls``."""
+    from langchain_core.messages import AIMessage
+
+    if not isinstance(source, AIMessage):
+        return
+    metadata = source.additional_kwargs.get(_GEMINI_TOOL_CALLS_KEY)
+    calls = msg_dict.get("tool_calls")
+    if not isinstance(metadata, dict) or not metadata or not isinstance(calls, list):
+        return
+
+    id_by_index: dict[int, str] = {}
+    signatures_by_id: dict[str, str] = {}
+    signatures_by_index: dict[int, str] = {}
+    signatures_by_pos: dict[int, str] = {}
+    for key, entry in metadata.items():
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        raw_index = entry.get("index")
+        index = raw_index if _is_int_index(raw_index) else None
+        signature = entry.get("signature")
+        if call_id is not None and index is not None:
+            id_by_index[index] = call_id
+        if not isinstance(signature, str) or not signature:
+            continue
+        if call_id is not None:
+            signatures_by_id[call_id] = signature
+        if index is not None:
+            signatures_by_index[index] = signature
+        if isinstance(key, str) and key.startswith("pos:") and key[4:].isdigit():
+            signatures_by_pos[int(key[4:])] = signature
+
+    # Bridge late-arriving stream deltas that carry ``index`` + signature without ``id``.
+    for index, signature in signatures_by_index.items():
+        mapped_id = id_by_index.get(index)
+        if mapped_id is not None:
+            signatures_by_id.setdefault(mapped_id, signature)
+
+    if not signatures_by_id and not signatures_by_index and not signatures_by_pos:
+        return
+
+    for position, call in enumerate(calls):
+        if not isinstance(call, dict):
+            continue
+        raw_id = call.get("id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        signature = signatures_by_id.get(call_id) if call_id is not None else None
+        if signature is None:
+            claimed_id = id_by_index.get(position)
+            if call_id is None or claimed_id is None or claimed_id == call_id:
+                signature = signatures_by_index.get(position)
+            if signature is None and call_id is None:
+                signature = signatures_by_pos.get(position)
+        if signature is None:
+            continue
+        extra = call.get("extra_content")
+        extra_copy = dict(extra) if isinstance(extra, dict) else {}
+        google = extra_copy.get("google")
+        google_copy = dict(google) if isinstance(google, dict) else {}
+        google_copy["thought_signature"] = signature
+        call["extra_content"] = {**extra_copy, "google": google_copy}
+
+
+def _copy_reasoning_from_response(result: Any, response: Any, *, gemini: bool = False) -> Any:
     from langchain_core.messages import AIMessage
 
     if isinstance(response, dict):
@@ -537,6 +754,8 @@ def _copy_reasoning_from_response(result: Any, response: Any) -> Any:
                 continue
             reasoning = msg_dict.get("reasoning_content")
             message = getattr(gen, "message", None)
+            if gemini:
+                _copy_gemini_tool_call_metadata(message, msg_dict.get("tool_calls"))
             if reasoning and isinstance(message, AIMessage):
                 message.additional_kwargs.setdefault("reasoning_content", reasoning)
         return result
@@ -550,12 +769,14 @@ def _copy_reasoning_from_response(result: Any, response: Any) -> Any:
             extras = getattr(msg, "model_extra", None) or {}
             reasoning = extras.get("reasoning_content")
         message = getattr(gen, "message", None)
+        if gemini:
+            _copy_gemini_tool_call_metadata(message, getattr(msg, "tool_calls", None))
         if reasoning and isinstance(message, AIMessage):
             message.additional_kwargs.setdefault("reasoning_content", reasoning)
     return result
 
 
-def _copy_reasoning_from_chunk(gen_chunk: Any, chunk: dict[str, Any]) -> Any:
+def _copy_reasoning_from_chunk(gen_chunk: Any, chunk: dict[str, Any], *, gemini: bool = False) -> Any:
     from langchain_core.messages import AIMessageChunk
 
     if gen_chunk is None:
@@ -568,6 +789,8 @@ def _copy_reasoning_from_chunk(gen_chunk: Any, chunk: dict[str, Any]) -> Any:
         return gen_chunk
     reasoning = delta.get("reasoning_content")
     message = getattr(gen_chunk, "message", None)
+    if gemini:
+        _copy_gemini_tool_call_metadata(message, delta.get("tool_calls"), keep_unsigned=True)
     if reasoning and isinstance(message, AIMessageChunk):
         message.additional_kwargs.setdefault("reasoning_content", "")
         message.additional_kwargs["reasoning_content"] += reasoning
@@ -591,12 +814,13 @@ def _source_messages_for_payload(input_: Any, kwargs: dict[str, Any], convert_in
     return messages
 
 
-def _attach_reasoning_to_payload(payload: dict[str, Any], source_messages: list[Any]) -> dict[str, Any]:
+def _iter_assistant_pairs(
+    messages_out: list[Any],
+    source_messages: list[Any],
+) -> Iterator[tuple[dict[str, Any], Any]]:
+    """Pair each outgoing assistant entry with its corresponding source ``AIMessage``."""
     from langchain_core.messages import AIMessage
 
-    messages_out = payload.get("messages")
-    if not isinstance(messages_out, list):
-        return payload
     ai_index = 0
     for msg_dict in messages_out:
         if not isinstance(msg_dict, dict) or msg_dict.get("role") != "assistant":
@@ -605,11 +829,29 @@ def _attach_reasoning_to_payload(payload: dict[str, Any], source_messages: list[
             ai_index += 1
         if ai_index >= len(source_messages):
             break
-        src = source_messages[ai_index]
+        yield msg_dict, source_messages[ai_index]
         ai_index += 1
+
+
+def _attach_reasoning_to_payload(payload: dict[str, Any], source_messages: list[Any]) -> dict[str, Any]:
+    from langchain_core.messages import AIMessage
+
+    messages_out = payload.get("messages")
+    if not isinstance(messages_out, list):
+        return payload
+    for msg_dict, src in _iter_assistant_pairs(messages_out, source_messages):
         reasoning = src.additional_kwargs.get("reasoning_content") if isinstance(src, AIMessage) else None
         if reasoning:
             msg_dict["reasoning_content"] = reasoning
+    return payload
+
+
+def _attach_gemini_tool_signatures(payload: dict[str, Any], source_messages: list[Any]) -> dict[str, Any]:
+    messages_out = payload.get("messages")
+    if not isinstance(messages_out, list):
+        return payload
+    for msg_dict, src in _iter_assistant_pairs(messages_out, source_messages):
+        _restore_gemini_tool_calls(msg_dict, src)
     return payload
 
 
@@ -727,8 +969,15 @@ def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
                 async for chunk in fallback._astream(*args, **kwargs):
                     yield _mark_api_fallback_chunk(chunk)
 
+        def _needs_gemini_tool_signatures(self) -> bool:
+            return _is_gemini_base_url(getattr(self, "openai_api_base", None))
+
         def _create_chat_result(self, response: Any, generation_info: dict[str, Any] | None = None) -> Any:
-            return _copy_reasoning_from_response(super()._create_chat_result(response, generation_info), response)
+            return _copy_reasoning_from_response(
+                super()._create_chat_result(response, generation_info),
+                response,
+                gemini=self._needs_gemini_tool_signatures(),
+            )
 
         def _convert_chunk_to_generation_chunk(
             self,
@@ -736,9 +985,13 @@ def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
             default_chunk_class: type[Any],
             base_generation_info: dict[str, Any] | None,
         ) -> Any:
+            gemini = self._needs_gemini_tool_signatures()
+            if gemini and isinstance(chunk, dict):
+                chunk = _backfill_gemini_tool_call_indexes(chunk)
             return _copy_reasoning_from_chunk(
                 super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info),
                 chunk,
+                gemini=gemini,
             )
 
         def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -762,7 +1015,10 @@ def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
             source_messages = _source_messages_for_payload(input_, kwargs, self._convert_input)
             if not source_messages:
                 return payload
-            return _attach_reasoning_to_payload(payload, source_messages)
+            payload = _attach_reasoning_to_payload(payload, source_messages)
+            if self._needs_gemini_tool_signatures():
+                payload = _attach_gemini_tool_signatures(payload, source_messages)
+            return payload
 
     _REASONING_AWARE_CHAT_OPENAI[id(base_cls)] = _ReasoningAwareChatOpenAI
     return _ReasoningAwareChatOpenAI
