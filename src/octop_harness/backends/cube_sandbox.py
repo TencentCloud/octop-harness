@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import importlib
 import json
@@ -253,7 +254,7 @@ class CubeSandbox(BaseSandbox):
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Run a shell command in the guest workspace and preserve its status."""
         root = shlex.quote(self.sandbox_workspace_dir)
-        return self._run(f"cd {root} && {command}", timeout=timeout)
+        return self._run(f"cd -- {root} || exit $?\n{command}", timeout=timeout)
 
     def _run(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Run a command without changing the working directory."""
@@ -277,7 +278,7 @@ class CubeSandbox(BaseSandbox):
     def stat_file(self, path: str) -> dict[str, Any] | None:
         """Probe exact byte size, directory flag, and mtime inside the sandbox."""
         try:
-            target = str(_virtual_path(path))
+            target = self._map_path(path)
         except ValueError:
             return None
         return sandbox_stat_file(self, target)
@@ -288,7 +289,7 @@ class CubeSandbox(BaseSandbox):
     def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
         """Read at most *max_bytes* bytes starting at *offset* from a sandbox file."""
         try:
-            target = str(_virtual_path(path))
+            target = self._map_path(path)
         except ValueError:
             return None
         return sandbox_read_bytes_range(self, target, offset=offset, max_bytes=max_bytes)
@@ -299,7 +300,7 @@ class CubeSandbox(BaseSandbox):
     def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
         """Read up to *limit* UTF-8 characters from a sandbox file without full-file loads."""
         try:
-            target = str(_virtual_path(path))
+            target = self._map_path(path)
         except ValueError:
             return None
         return sandbox_read_text_bounded(self, target, limit=limit)
@@ -417,7 +418,9 @@ class CubeSandbox(BaseSandbox):
             if guest == PurePosixPath("/"):
                 return root
             return f"{root}{guest}"
-        relative = raw[2:] if raw.startswith("./") else raw
+        relative = raw
+        while relative.startswith("./"):
+            relative = relative.removeprefix("./")
         if not relative or relative == ".":
             return root
         return str(_virtual_path(f"{root}/{relative}"))
@@ -428,7 +431,15 @@ class CubeSandbox(BaseSandbox):
         raw = (container_or_any or "").strip().replace("\\", "/")
         if not raw or raw in {".", "./"}:
             return "/"
-        normalized = raw if raw.startswith("/") else f"{root}/{raw.lstrip('./')}"
+        if raw.startswith("/"):
+            normalized = raw
+        else:
+            relative = raw
+            while relative.startswith("./"):
+                relative = relative.removeprefix("./")
+            if not relative or relative == ".":
+                return "/"
+            normalized = f"{root}/{relative}"
         try:
             normalized = str(_virtual_path(normalized))
         except ValueError:
@@ -450,10 +461,16 @@ class CubeSandbox(BaseSandbox):
         if listed is None:
             return entry
         virtual = self._to_virtual_path(str(listed))
-        try:
-            entry.path = virtual
-        except AttributeError:
-            return entry
+        if (
+            dataclasses.is_dataclass(entry)
+            and not isinstance(entry, type)
+            and any(field.name == "path" and field.init for field in dataclasses.fields(entry))
+        ):
+            return dataclasses.replace(entry, path=virtual)
+        replace = getattr(entry, "_replace", None)
+        if isinstance(entry, tuple) and hasattr(entry, "_fields") and "path" in entry._fields and callable(replace):
+            return replace(path=virtual)
+        entry.path = virtual
         return entry
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> Any:
@@ -478,15 +495,22 @@ class CubeSandbox(BaseSandbox):
         from deepagents.backends.protocol import LsResult
 
         result = super().ls(self._map_path(path))
-        entries = getattr(result, "entries", None) or []
-        return LsResult(error=getattr(result, "error", None), entries=[self._rewrite_entry_path(e) for e in entries])
+        entries = getattr(result, "entries", None)
+        rewritten = None if entries is None else [self._rewrite_entry_path(e) for e in entries]
+        return LsResult(error=getattr(result, "error", None), entries=rewritten)
 
     def glob(self, pattern: str, path: str | None = None) -> Any:
         from deepagents.backends.protocol import GlobResult
 
         result = super().glob(pattern, self._map_path(path if path is not None else "/"))
-        matches = getattr(result, "matches", None) or []
-        return GlobResult(error=getattr(result, "error", None), matches=[self._rewrite_entry_path(e) for e in matches])
+        matches = getattr(result, "matches", None)
+        rewritten = None if matches is None else [self._rewrite_entry_path(e) for e in matches]
+        return GlobResult(
+            error=getattr(result, "error", None),
+            matches=rewritten,
+            truncated=bool(getattr(result, "truncated", False)),
+            truncation_reason=getattr(result, "truncation_reason", None),
+        )
 
     def grep(
         self,
@@ -496,8 +520,17 @@ class CubeSandbox(BaseSandbox):
         *,
         max_count: int | None = None,
     ) -> Any:
+        from deepagents.backends.protocol import GrepResult
+
         mapped = self._map_path(path) if path is not None else self.sandbox_workspace_dir
-        return super().grep(pattern, path=mapped, glob=glob, max_count=max_count)
+        result = super().grep(pattern, path=mapped, glob=glob, max_count=max_count)
+        matches = getattr(result, "matches", None)
+        rewritten = None if matches is None else [self._rewrite_entry_path(e) for e in matches]
+        return GrepResult(
+            error=getattr(result, "error", None),
+            matches=rewritten,
+            truncated=bool(getattr(result, "truncated", False)),
+        )
 
     async def als(self, path: str) -> Any:
         return await asyncio.to_thread(self.ls, path)
@@ -529,6 +562,9 @@ class CubeSandbox(BaseSandbox):
         replace_all: bool = False,
     ) -> Any:
         return await asyncio.to_thread(self.edit, file_path, old_string, new_string, replace_all)
+
+    async def adelete(self, file_path: str) -> Any:
+        return await asyncio.to_thread(self.delete, file_path)
 
     def close(self) -> None:
         """Release the local SDK handle and leave the remote sandbox alive."""
