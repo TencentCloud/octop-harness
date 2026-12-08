@@ -328,6 +328,48 @@ class TestPathMapping:
         assert sandbox.shell_path(f"{root}/.octop/skills/daily-hot-news") == f"{root}/.octop/skills/daily-hot-news"
         sandbox.close()
 
+    def test_relative_dotfiles_keep_their_dot(self, tmp_path: Path, mock_docker: Any) -> None:
+        from octop_harness.backends.docker_sandbox import DockerSandbox
+
+        _docker_mod, _client, _container = mock_docker
+        sandbox = DockerSandbox(workspace_dir=tmp_path, image="python:3.12-slim")
+        root = str(tmp_path.resolve())
+        # ``lstrip("./")`` would eat the leading dot of a relative dotfile.
+        assert sandbox._map_path(".env") == f"{root}/.env"
+        assert sandbox._map_path("./.env") == f"{root}/.env"
+        assert sandbox._map_path(".octop/.env") == f"{root}/.octop/.env"
+        assert sandbox._map_path(".gitignore") == f"{root}/.gitignore"
+        assert sandbox._map_path("./docs/guide.md") == f"{root}/docs/guide.md"
+        assert sandbox._map_path("..") == root
+        assert sandbox._map_path("../secrets") == root
+        assert sandbox._to_virtual_path(".env") == "/.env"
+        assert sandbox._to_virtual_path(f"{root}/.octop/.env") == "/.octop/.env"
+        sandbox.close()
+
+    def test_workspace_dotenv_reaches_execute_env(self, tmp_path: Path, mock_docker: Any) -> None:
+        from octop_harness.backends.docker_sandbox import DockerSandbox
+
+        docker_mod, _client, container = mock_docker
+        root = str(tmp_path.resolve())
+        files = {f"{root}/.octop/.env": b"host=db.internal\nPORT=3307\n"}
+
+        def get_archive(path: str, **_kwargs: Any) -> Any:
+            if path not in files:
+                raise docker_mod.errors.NotFound(path)
+            return iter([_tar_bytes(".env", files[path])]), {"name": "x"}
+
+        container.get_archive.side_effect = get_archive
+        sandbox = DockerSandbox(
+            workspace_dir=tmp_path,
+            image="python:3.12-slim",
+            system_files_path=".octop",
+        )
+        assert sandbox._workspace_dotenv() == {"host": "db.internal", "PORT": "3307"}
+        env = sandbox._resolve_execute_env()
+        assert env["host"] == "db.internal"
+        assert env["PORT"] == "3307"
+        sandbox.close()
+
     def test_explicit_workspace_path_overrides_dir(
         self,
         tmp_path: Path,
