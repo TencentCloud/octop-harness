@@ -47,6 +47,18 @@ class FakeStorage:
         return [FileUploadResponse(path=path) for path, _ in files]
 
 
+class _SdkCommands:
+    """SDK ``sandbox.commands.run`` stand-in used when a handle is attached."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+
+    def run(self, command: str, timeout: int | None = None) -> SimpleNamespace:
+        del timeout
+        self.ran.append(command)
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+
 class FakeSandbox:
     """Minimal sandbox surface used by restore/archive."""
 
@@ -56,7 +68,7 @@ class FakeSandbox:
         self.files = dict(files or {})
         self.find_output = find_output
         self.written: list[tuple[str, bytes]] = []
-        self.commands: list[str] = []
+        self.commands = _SdkCommands()
 
     def kill(self) -> None:
         self.files.clear()
@@ -78,7 +90,7 @@ class FakeSandbox:
 
     def execute(self, command: str, *, timeout: int | None = None) -> SimpleNamespace:
         del timeout
-        self.commands.append(command)
+        self.commands.ran.append(command)
         return SimpleNamespace(output=self.find_output, exit_code=0)
 
 
