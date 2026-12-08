@@ -679,7 +679,8 @@ class DockerSandbox(BaseSandbox):
             return self._clamp_to_workspace(raw)
 
         if not raw.startswith("/"):
-            rel = raw.lstrip("./")
+            # Only a leading "./" goes: lstrip("./") would also eat the dot of ".env".
+            rel = raw[2:] if raw.startswith("./") else raw
             if not rel or rel == ".":
                 return root
             return self._clamp_to_workspace(f"{root}/{rel}")
@@ -707,7 +708,8 @@ class DockerSandbox(BaseSandbox):
         if raw.startswith("/"):
             normalized = _normalize_container_path(raw)
         else:
-            normalized = _normalize_container_path(f"{root}/{raw.lstrip('./')}")
+            rel = raw[2:] if raw.startswith("./") else raw
+            normalized = _normalize_container_path(f"{root}/{rel}")
         if normalized == root:
             return "/"
         prefix = root + "/"

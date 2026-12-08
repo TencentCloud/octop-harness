@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 修复
 
 - 再次套用安全策略时保留调用方已经挂上的审批 `when`，以及策略名单之外的工具。会话级放行不会在注册智能体时被全局策略清掉。
+- 修复 Docker 沙箱对相对点文件路径的映射：此前 `.env`、`.octop/.env` 开头的点会被去掉，工作区 `.env` 在沙箱里永远读不到，其中的变量也不会注入到执行命令的环境里。
 
 ## [1.0.14] - 2026-12-02
 
