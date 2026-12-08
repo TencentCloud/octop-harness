@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- CubeSandbox 在挂载时创建访客工作区（默认 `/workspace`），并把文件读写和命令的工作目录放进该目录，使上传附件与生成文件落在同一棵可归档的树上。
+
 ## [1.0.14] - 2026-12-02
 
 ### 新增

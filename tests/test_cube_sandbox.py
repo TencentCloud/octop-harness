@@ -50,7 +50,8 @@ def test_resolve_and_run(sandbox: Mock) -> None:
     sandbox.commands.run.return_value = SimpleNamespace(stdout="out\n", stderr="err\n", exit_code=3)
     response = remote.execute("test command")
     assert (response.output, response.exit_code) == ("out\nerr", 3)
-    sandbox.commands.run.assert_called_once_with("test command", timeout=45)
+    assert sandbox.commands.run.call_args_list[0] == call("mkdir -p -- /workspace", timeout=45)
+    assert sandbox.commands.run.call_args_list[-1] == call("cd /workspace && test command", timeout=45)
 
 
 def test_binary_io_and_path_errors(sandbox: Mock) -> None:
@@ -59,11 +60,23 @@ def test_binary_io_and_path_errors(sandbox: Mock) -> None:
         None,
         INVALID_PATH,
     ]
-    sandbox.files.write.assert_called_once_with("/a/b.png", b"\x89\x00")
+    sandbox.files.write.assert_called_once_with("/workspace/a/b.png", b"\x89\x00")
     response = remote.download_files(["/a/b.png", "/a/../etc", "//a", "/a\x00z"])
     assert response[0].content == b"\x89\x00"
     assert [r.error for r in response] == [None, INVALID_PATH, INVALID_PATH, INVALID_PATH]
-    sandbox.files.read.assert_called_once_with("/a/b.png", format="bytes")
+    sandbox.files.read.assert_called_once_with("/workspace/a/b.png", format="bytes")
+
+
+def test_uploads_land_in_the_guest_workspace(sandbox: Mock) -> None:
+    remote = CubeSandbox(sandbox=sandbox)
+    uploaded = remote.upload_files([("/inbound/note.txt", b"hi"), ("/workspace/keep.txt", b"ok")])
+    assert [item.error for item in uploaded] == [None, None]
+    assert sandbox.files.write.call_args_list == [
+        call("/workspace/inbound/note.txt", b"hi"),
+        call("/workspace/keep.txt", b"ok"),
+    ]
+    assert remote.download_files(["/inbound/note.txt"])[0].content == b"\x89\x00"
+    sandbox.files.read.assert_called_with("/workspace/inbound/note.txt", format="bytes")
 
 
 def test_file_errors_and_quoted_mutations(sandbox: Mock) -> None:
@@ -80,17 +93,22 @@ def test_file_errors_and_quoted_mutations(sandbox: Mock) -> None:
     remote.move_path("/a b/x", "/new dir/y")
     remote.delete_path("/new dir")
     assert sandbox.commands.run.call_args_list[-3:] == [
-        call("mkdir -p -- '/a b'", timeout=120),
-        call("mkdir -p -- '/new dir' && mv -- '/a b/x' '/new dir/y'", timeout=120),
-        call("rm -rf -- '/new dir'", timeout=120),
+        call("cd /workspace && mkdir -p -- '/workspace/a b'", timeout=120),
+        call(
+            "cd /workspace && mkdir -p -- '/workspace/new dir' && mv -- '/workspace/a b/x' '/workspace/new dir/y'",
+            timeout=120,
+        ),
+        call("cd /workspace && rm -rf -- '/workspace/new dir'", timeout=120),
     ]
-    with pytest.raises(ValueError, match=r"sandbox root"):
+    with pytest.raises(ValueError, match=r"workspace root"):
         remote.delete_path("/")
 
 
 def test_native_missing_optional_file(sandbox: Mock) -> None:
     remote = CubeSandbox(sandbox=sandbox)
-    sandbox.files.read.side_effect = RuntimeError("Failed to read /SOUL.md: path '/SOUL.md' does not exist")
+    sandbox.files.read.side_effect = RuntimeError(
+        "Failed to read /workspace/SOUL.md: path '/workspace/SOUL.md' does not exist"
+    )
     sandbox.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=1)
     assert remote.download_files(["/SOUL.md"])[0].error == FILE_NOT_FOUND
 
@@ -216,11 +234,15 @@ def _postgres_worker(dsn: str, state: Path, barrier: Barrier) -> None:
         records = discover()
         records.append({"sandboxID": "cube-test", "metadata": kwargs["metadata"]})
         state.write_text(json.dumps(records), encoding="utf-8")
-        return Mock(sandbox_id="cube-test")
+        created = Mock(sandbox_id="cube-test")
+        created.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=0)
+        return created
 
     sdk.Sandbox.list_v2.side_effect = discover
     sdk.Sandbox.create.side_effect = create
-    sdk.Sandbox.connect.return_value = Mock(sandbox_id="cube-test")
+    connected = Mock(sandbox_id="cube-test")
+    connected.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=0)
+    sdk.Sandbox.connect.return_value = connected
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(backend, "_load_sdk", lambda _: sdk)
         barrier.wait(timeout=10)
