@@ -4,8 +4,7 @@ description: |
   Manage Apple Reminders on macOS via remindctl — list, add, edit, complete,
   delete to-dos that sync to iPhone/iPad. Trigger on "reminder", "Reminders app",
   "提醒我" with phone sync, or adding personal todos with due dates. macOS only.
-  Skip when the user wants agent-internal alerts (use memory_store or external
-  scheduling) or calendar events.
+  Skip in-chat reminders and calendar events.
 version: 1.0.0
 author: Octop
 license: MIT
@@ -27,15 +26,6 @@ prerequisites:
 ---
 
 # Apple Reminders
-
-## Harness-agent tools
-
-| Concept | Tool |
-|---------|------|
-| Shell / brew / remindctl | `execute` |
-| Memory (agent-only notes, no phone sync) | `memory_store`, `memory_recall` |
-
-Builtin skill path: `/_builtin_skills/apple-reminders/`.
 
 Use `remindctl` to manage Apple Reminders from the terminal. Tasks sync across
 all Apple devices via iCloud.
@@ -105,8 +95,7 @@ If this succeeds, proceed with the user's task.
 
 ## When NOT to Use
 
-- **Agent-only "remind me later"** without phone sync → `memory_store` or ask
-  the user to set up OS cron / an external scheduler
+- **In-chat reminders** → use an available scheduler. Tell the user if scheduling is unavailable.
 - Calendar events → Apple Calendar or Google Calendar
 - Project task management → GitHub Issues, Notion, etc.
 - If user says "remind me" but means an in-chat nudge → clarify first
@@ -200,8 +189,7 @@ Accepted by `--due` and date filters:
 
 ## Rules
 
-1. **"Remind me"** — clarify: Apple Reminders (syncs to phone) vs
-   `memory_store` / external schedule
+1. If the reminder destination is unclear, ask whether to sync to Apple Reminders or schedule an in-chat reminder.
 2. Always confirm reminder content and due date before creating
 3. Run the Bootstrap section when `remindctl` fails or on first use in a session
 4. Use `--json` for programmatic parsing

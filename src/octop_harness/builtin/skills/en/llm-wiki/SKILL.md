@@ -22,22 +22,6 @@ metadata:
 
 # Karpathy's LLM Wiki
 
-## Harness-agent tools
-
-This skill was ported from Octop. Use these harness/deepagents tools:
-
-| Concept | Tool |
-|---------|------|
-| Shell | `execute` |
-| Read / write / edit files | `read_file`, `write_file`, `edit_file` |
-| Find files / search content | `glob`, `grep` |
-| Fetch URLs | `web_fetch` |
-| Browser automation | `browser_use` |
-| Subagent work | `task` |
-| Memory | `memory_store`, `memory_recall`, `memory_search` |
-
-Builtin skill files live under `/_builtin_skills/<name>/`. User-installed skills live under `/skills/<name>/`.
-
 Build and maintain a persistent, compounding knowledge base as interlinked markdown files.
 Based on [Andrej Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f).
 
@@ -345,7 +329,7 @@ When the user asks to lint, health-check, or audit the wiki:
 
 ① **Orphan pages:** Find pages with no inbound `[[wikilinks]]` from other pages.
 ```python
-# Use execute_code for this — programmatic scan across all wiki pages
+# If execute is available, use it to run a Python script that scans all wiki pages.
 import os, re
 from collections import defaultdict
 
