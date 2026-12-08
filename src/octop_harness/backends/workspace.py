@@ -35,14 +35,17 @@ virtual command / environment paths and runs from the host workspace.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .utils import (
     BACKEND_CALL_ERRORS,
+    MAX_REMOTE_READ_BYTES,
     BackendOperationNotSupportedError,
     backend_file_exists_strict,
     backend_write_force,
@@ -51,6 +54,8 @@ from .utils import (
     mkdir_local_path,
     move_local_path,
     relative_virtual_path,
+    sandbox_read_text_bounded,
+    sandbox_stat_file,
 )
 
 if TYPE_CHECKING:
@@ -78,6 +83,22 @@ DEFAULT_AGENTS_DIR = "agents"
 DEFAULT_SESSIONS_DIR = "sessions"
 DEFAULT_ENV_FILENAME = ".env"
 DEFAULT_MEMORY_FILES: tuple[str, ...] = ("AGENTS.md", "MEMORY.md", "USER.md", "SOUL.md")
+
+
+@dataclass(frozen=True)
+class WorkspaceFileStat:
+    """Lightweight metadata returned by :meth:`BackendWorkspace.stat`.
+
+    ``size`` is the exact byte length, or ``None`` when the backing store
+    cannot report a reliable byte size without reading the file body.
+    """
+
+    size: int | None
+    is_dir: bool = False
+    local_path: Path | None = None
+    mtime: float | None = None
+
+
 SYSTEM_DIR_NAMES: frozenset[str] = frozenset(
     {
         DEFAULT_SKILLS_DIR,
@@ -326,6 +347,85 @@ def _has_backend_mount(backend: object) -> bool:
     if getattr(backend, "sandbox_fs", False):
         return False
     return materialize_storage_path("/", backend=backend, must_exist=False) is not None
+
+
+def _explicit_method(obj: object, name: str) -> Callable[..., Any] | None:
+    """Return callable *name* only when explicitly defined on *obj* or its class.
+
+    Prevents unspec'd ``MagicMock`` objects from auto-synthesizing optional
+    backend hooks.
+    """
+    obj_dict = getattr(obj, "__dict__", None)
+    if isinstance(obj_dict, dict) and name in obj_dict:
+        fn = obj_dict[name]
+        return fn if callable(fn) else None
+    if getattr(type(obj), name, None) is None:
+        return None
+    fn = getattr(obj, name, None)
+    return fn if callable(fn) else None
+
+
+def _resolve_composite_target(backend: Any, key: str) -> tuple[Any, str]:
+    """Unwrap ``CompositeBackend`` routing to the leaf backend and stripped key."""
+    from deepagents.backends import CompositeBackend
+
+    current_backend = backend
+    current_key = key
+    seen: set[int] = set()
+    while isinstance(current_backend, CompositeBackend) and id(current_backend) not in seen:
+        seen.add(id(current_backend))
+        get_target = getattr(current_backend, "_get_backend_and_key", None)
+        if not callable(get_target):
+            break
+        current_backend, current_key = get_target(current_key)
+    return current_backend, current_key
+
+
+def _coerce_remote_stat(info: Any) -> WorkspaceFileStat | None:
+    if info is None:
+        return None
+    if isinstance(info, WorkspaceFileStat):
+        return info
+    if not isinstance(info, dict):
+        return None
+    is_dir = bool(info.get("is_dir", False))
+    raw_mtime = info.get("mtime")
+    mtime = float(raw_mtime) if isinstance(raw_mtime, (int, float)) and not isinstance(raw_mtime, bool) else None
+    if is_dir:
+        return WorkspaceFileStat(size=0, is_dir=True, local_path=None, mtime=mtime)
+    raw_size = info.get("size")
+    size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+    return WorkspaceFileStat(size=size, is_dir=False, local_path=None, mtime=mtime)
+
+
+def _decode_bounded_range_reader(
+    read_range: Callable[..., Any],
+    key: str,
+    *,
+    limit: int,
+) -> str | None:
+    char_limit = max(0, limit)
+    try:
+        if char_limit == 0:
+            raw = read_range(key, offset=0, max_bytes=0)
+            return "" if isinstance(raw, (bytes, bytearray)) else None
+        probe_bytes = min(char_limit * 4, MAX_REMOTE_READ_BYTES) + 1
+        raw = read_range(key, offset=0, max_bytes=probe_bytes)
+    except BACKEND_CALL_ERRORS:
+        logger.warning("BackendWorkspace.read_text range failed for %s", key, exc_info=True)
+        return None
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    data = bytes(raw)
+    is_eof = len(data) < probe_bytes
+    payload = data if is_eof else data[: probe_bytes - 1]
+    if not payload:
+        return ""
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(payload, final=is_eof)
+    except UnicodeDecodeError:
+        return None
+    return text if len(text) <= char_limit else text[:char_limit]
 
 
 def is_cloud_storage_backend(backend: object) -> bool:
@@ -745,12 +845,180 @@ class BackendWorkspace:
             return None
         return False
 
-    def read_text(self, path: str, *, limit: int = 10_000_000) -> str | None:
+    def _resolve_local_file(self, path: str, *, map_system_paths: bool = True) -> Path | None:
+        """Resolve an existing local-mounted file without downloading from remote backends."""
+        for candidate in self._iter_materialize_candidates(path, map_system_paths=map_system_paths):
+            if candidate.is_file():
+                return candidate.resolve()
+        if not _has_backend_mount(self._backend):
+            return None
+        key = self._backend_storage_key(path, map_system_paths=map_system_paths)
+        if key is None:
+            return None
+        target_backend, _ = _resolve_composite_target(self._backend, key)
+        if not _has_backend_mount(target_backend):
+            return None
+        mounted = materialize_storage_path(key, backend=self._backend, must_exist=True)
+        if mounted is not None and mounted.is_file():
+            return mounted.resolve()
+        return None
+
+    def local_file_path(self, path: str) -> Path | None:
+        """Return a host filesystem path for *path* if locally mounted (never downloads remote files)."""
         for fragment in self._read_fragments(path):
-            local = self.materialize_local(fragment, map_system_paths=False)
+            local = self._resolve_local_file(fragment, map_system_paths=False)
+            if local is not None:
+                return local
+        return None
+
+    def _stat_remote_key_via_ls(self, target: Any, key: str) -> WorkspaceFileStat | None:
+        """Fallback remote metadata probe via parent ``ls`` without downloading bytes."""
+        ls_fn = getattr(target, "ls", None)
+        cleaned = key.strip().replace("\\", "/").rstrip("/")
+        if not callable(ls_fn) or not cleaned:
+            return None
+        parent = (cleaned.rsplit("/", 1)[0] if "/" in cleaned else "/") or "/"
+        basename = cleaned.rsplit("/", 1)[-1]
+        try:
+            result = ls_fn(parent)
+        except BACKEND_CALL_ERRORS:
+            return None
+        if getattr(result, "error", None):
+            return None
+        for entry in getattr(result, "entries", None) or []:
+            entry_path = entry.get("path") if isinstance(entry, dict) else getattr(entry, "path", None)
+            if not isinstance(entry_path, str):
+                continue
+            norm_entry = entry_path.strip().replace("\\", "/").rstrip("/")
+            if norm_entry != cleaned and norm_entry.rsplit("/", 1)[-1] != basename:
+                continue
+            is_dir = bool(entry.get("is_dir") if isinstance(entry, dict) else getattr(entry, "is_dir", False))
+            raw_size = entry.get("size") if isinstance(entry, dict) else getattr(entry, "size", None)
+            if is_dir:
+                return WorkspaceFileStat(size=0, is_dir=True, local_path=None)
+            size = (
+                int(raw_size)
+                if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+                else None
+            )
+            return WorkspaceFileStat(size=size, is_dir=False, local_path=None)
+        return None
+
+    def _stat_remote_key(self, key: str) -> WorkspaceFileStat | None:
+        """Probe remote or sandbox metadata without reading file contents."""
+        from deepagents.backends.sandbox import BaseSandbox
+
+        target, target_key = _resolve_composite_target(self._backend, key)
+
+        stat_fn = _explicit_method(target, "stat_file")
+        if stat_fn is not None:
+            try:
+                info = stat_fn(target_key)
+            except BACKEND_CALL_ERRORS:
+                return None
+            return _coerce_remote_stat(info)
+
+        if isinstance(target, BaseSandbox):
+            try:
+                info = sandbox_stat_file(target, target_key)
+            except BACKEND_CALL_ERRORS:
+                return None
+            return _coerce_remote_stat(info)
+
+        return self._stat_remote_key_via_ls(target, target_key)
+
+    def _stat_local_candidate(self, candidate: Path) -> WorkspaceFileStat | None:
+        try:
+            st = candidate.stat()
+        except OSError:
+            return None
+        is_dir = candidate.is_dir()
+        return WorkspaceFileStat(
+            size=0 if is_dir else int(st.st_size),
+            is_dir=is_dir,
+            local_path=candidate.resolve(),
+            mtime=float(st.st_mtime),
+        )
+
+    def stat(self, path: str) -> WorkspaceFileStat | None:
+        """Return lightweight file metadata (size / is_dir / local_path) without reading file contents."""
+        has_mount = _has_backend_mount(self._backend)
+        for fragment in self._read_fragments(path):
+            for candidate in self._iter_materialize_candidates(fragment, map_system_paths=False):
+                local_stat = self._stat_local_candidate(candidate)
+                if local_stat is not None:
+                    return local_stat
+            if has_mount:
+                key = self._backend_storage_key(fragment, map_system_paths=False)
+                if key is not None:
+                    target_backend, _ = _resolve_composite_target(self._backend, key)
+                    if _has_backend_mount(target_backend):
+                        mounted = materialize_storage_path(key, backend=self._backend, must_exist=True)
+                        if mounted is not None:
+                            mounted_stat = self._stat_local_candidate(mounted)
+                            if mounted_stat is not None:
+                                return mounted_stat
+            for key in self._candidate_storage_keys(fragment, map_system_paths=False):
+                remote_stat = self._stat_remote_key(key)
+                if remote_stat is not None:
+                    return remote_stat
+        return None
+
+    def _read_generic_protocol_text(self, target: Any, target_key: str, char_limit: int) -> str | None:
+        try:
+            result = target.read(target_key, offset=0, limit=char_limit if char_limit > 0 else 1)
+        except BACKEND_CALL_ERRORS:
+            logger.warning("BackendWorkspace.read_text failed for %s", target_key, exc_info=True)
+            return None
+        if result.error is not None or result.file_data is None:
+            return None
+        if str(result.file_data.get("encoding") or "utf-8").lower() == "base64":
+            return None
+        content = result.file_data.get("content", "")
+        if not isinstance(content, str):
+            return None
+        return content if len(content) <= char_limit else content[:char_limit]
+
+    def _read_remote_text_key(self, key: str, *, limit: int) -> str | None:
+        """Read up to *limit* UTF-8 characters from a remote or sandbox backend."""
+        from deepagents.backends.sandbox import BaseSandbox
+
+        char_limit = max(0, limit)
+        target, target_key = _resolve_composite_target(self._backend, key)
+
+        read_bounded = _explicit_method(target, "read_text_bounded")
+        if read_bounded is not None:
+            try:
+                text = read_bounded(target_key, limit=char_limit)
+            except BACKEND_CALL_ERRORS:
+                logger.warning("BackendWorkspace.read_text bounded failed for %s", target_key, exc_info=True)
+                return None
+            return (text if len(text) <= char_limit else text[:char_limit]) if isinstance(text, str) else None
+
+        read_range = _explicit_method(target, "read_bytes_range")
+        if read_range is not None:
+            return _decode_bounded_range_reader(read_range, target_key, limit=char_limit)
+
+        if isinstance(target, BaseSandbox):
+            try:
+                return sandbox_read_text_bounded(target, target_key, limit=char_limit)
+            except BACKEND_CALL_ERRORS:
+                logger.warning("BackendWorkspace.read_text sandbox failed for %s", target_key, exc_info=True)
+                return None
+
+        return self._read_generic_protocol_text(target, target_key, char_limit)
+
+    def read_text(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters without loading multi-GB files into memory."""
+        for fragment in self._read_fragments(path):
+            # Only read directly from local-mounted paths; never call
+            # materialize_local() here because remote/sandbox backends would
+            # download the entire file into RAM and disk before slicing.
+            local = self._resolve_local_file(fragment, map_system_paths=False)
             if local is not None:
                 try:
-                    text = local.read_text(encoding="utf-8")
+                    with local.open("r", encoding="utf-8") as handle:
+                        text = handle.read(max(0, limit))
                 except UnicodeDecodeError:
                     # Fail soft: hosts (e.g. Octop) own repair/skip policy for
                     # third-party skill packages. Never rewrite files here.
@@ -758,21 +1026,16 @@ class BackendWorkspace:
                         "BackendWorkspace.read_text local invalid UTF-8 for %s (skipped)",
                         local,
                     )
+                    return None
                 except OSError:
                     logger.warning("BackendWorkspace.read_text local failed for %s", local, exc_info=True)
                 else:
-                    return text if len(text) <= limit else text[:limit]
+                    return text
 
             for key in self._candidate_storage_keys(fragment, map_system_paths=False):
-                try:
-                    result = self._backend.read(key, offset=0, limit=limit)
-                except BACKEND_CALL_ERRORS:
-                    logger.warning("BackendWorkspace.read_text failed for %s", key, exc_info=True)
-                    continue
-                if result.error is not None or result.file_data is None:
-                    continue
-                content = result.file_data.get("content", "")
-                return content if isinstance(content, str) else None
+                remote_text = self._read_remote_text_key(key, limit=limit)
+                if remote_text is not None:
+                    return remote_text
         return None
 
     def write_text(self, path: str, content: str, *, force: bool = False) -> None:
@@ -887,6 +1150,10 @@ class BackendWorkspace:
     async def aexists(self, path: str) -> bool:
         """Async wrapper around :meth:`exists` with identical read failback."""
         return await asyncio.to_thread(self.exists, path)
+
+    async def astat(self, path: str) -> WorkspaceFileStat | None:
+        """Async wrapper around :meth:`stat`."""
+        return await asyncio.to_thread(self.stat, path)
 
     async def aread_text(self, path: str, *, limit: int = 10_000_000) -> str | None:
         # Same local failback as ``read_text`` / ``download_bytes`` so virtual
@@ -1152,11 +1419,13 @@ class BackendWorkspace:
         key = self._backend_storage_key(path, map_system_paths=map_system_paths)
         if key is None:
             return None
-        mounted = materialize_storage_path(key, backend=self._backend, must_exist=True)
-        if mounted is not None:
-            return mounted.resolve()
         if _has_backend_mount(self._backend):
-            return None
+            target_backend, _ = _resolve_composite_target(self._backend, key)
+            if _has_backend_mount(target_backend):
+                mounted = materialize_storage_path(key, backend=self._backend, must_exist=True)
+                if mounted is not None:
+                    return mounted.resolve()
+                return None
         return self._materialize_via_download(key, path)
 
     def _materialize_via_download(self, key: str, path: str) -> Path | None:
@@ -1341,6 +1610,7 @@ __all__ = [
     "PROACTIVE_FILENAME",
     "USER_FILENAME",
     "BackendWorkspace",
+    "WorkspaceFileStat",
     "apply_system_files_prefix",
     "is_cloud_storage_backend",
     "normalize_system_files_path",
