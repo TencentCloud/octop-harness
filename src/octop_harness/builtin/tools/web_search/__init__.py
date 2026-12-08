@@ -14,5 +14,14 @@ from octop_harness.builtin.tools.web_search._registry import (
     WebSearchToolName,
     load_web_search_tools,
 )
+from octop_harness.builtin.tools.web_search.kimi import (
+    KimiSearchRegion,
+    build_kimi_search_tool,
+)
 
-__all__ = ["WebSearchToolName", "load_web_search_tools"]
+__all__ = [
+    "KimiSearchRegion",
+    "WebSearchToolName",
+    "build_kimi_search_tool",
+    "load_web_search_tools",
+]

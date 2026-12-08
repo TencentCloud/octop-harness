@@ -1541,3 +1541,195 @@ def test_tool_search_still_guards_a_deferred_core_tool() -> None:
     assert loaded.content == "ran"
     assert loaded.name == "call_deferred_tool"
     assert loaded.additional_kwargs["octop_forwarded_tool"] == "read_file"
+
+
+def test_tool_search_allows_decision_relocated_deferred_long_tail_tool() -> None:
+    """DecisionMiddleware delivers full schemas for selected long-tail tools in the turn note.
+
+    When a media or MCP tool is also in ``ToolSearchMiddleware.deferred_tools``,
+    DecisionMiddleware strips it from ``request.tools`` before ToolSearchMiddleware
+    sees it. Forwarded ``call_deferred_tool`` calls for that tool must run instead
+    of failing with ``tool_not_authorized``.
+    """
+    gen_image = _structured_tool("generate_image", "生成图片")
+    tools: list[Any] = [
+        _structured_tool("read_file", "读取文件"),
+        gen_image,
+        *(_structured_tool(f"misc_{index}", "unrelated") for index in range(6)),
+    ]
+    decision = DecisionMiddleware(
+        config=_config(skills=False, team=False, tool_min_count=2),
+        scorer=_Scorer({"tool:generate_image": 0.95, **{f"tool:misc_{index}": 0.1 for index in range(6)}}),
+    )
+    search = ToolSearchMiddleware(deferred_tools=frozenset({"generate_image"}))
+    seen: list[str] = []
+
+    def tool_node(item: ToolCallRequest) -> ToolMessage:
+        seen.append(str(item.tool_call["name"]))
+        return ToolMessage(content="image-ok", name=str(item.tool_call["name"]), tool_call_id=str(item.tool_call["id"]))
+
+    def through_search(item: ToolCallRequest) -> ToolMessage | Command[Any]:
+        return search.wrap_tool_call(item, tool_node)
+
+    runtime = type("Runtime", (), {"config": {"configurable": {"thread_id": "room-media"}}})()
+    with _configurable(run_id="run-media", thread_id="room-media"):
+        narrowed = decision.wrap_model_call(_request(tools=tools, text="画一个小鸡啄米"), lambda item: item)
+        search.wrap_model_call(narrowed, lambda item: item)
+        forwarded = decision.wrap_tool_call(
+            ToolCallRequest(
+                tool_call={
+                    "name": "call_deferred_tool",
+                    "args": {"name": "generate_image", "arguments": {"prompt": "小鸡啄米"}},
+                    "id": "c-img",
+                },
+                tool=None,  # type: ignore[arg-type]
+                state={},  # type: ignore[arg-type]
+                runtime=runtime,  # type: ignore[arg-type]
+            ),
+            through_search,
+        )
+        # A direct forged call (not forwarded by DecisionMiddleware) is still blocked.
+        forged = decision.wrap_tool_call(
+            ToolCallRequest(
+                tool_call={"name": "generate_image", "args": {"prompt": "x"}, "id": "c-forge"},
+                tool=gen_image,
+                state={},  # type: ignore[arg-type]
+                runtime=runtime,  # type: ignore[arg-type]
+            ),
+            through_search,
+        )
+
+    assert seen == ["generate_image"]
+    assert isinstance(forwarded, ToolMessage)
+    assert forwarded.content == "image-ok"
+    assert forwarded.name == "call_deferred_tool"
+    assert forwarded.additional_kwargs["octop_forwarded_tool"] == "generate_image"
+    assert isinstance(forged, ToolMessage)
+    assert "tool_not_authorized" in forged.content
+
+
+def _dict_schema_tool(name: str, description: str, properties: dict[str, Any]) -> StructuredTool:
+    tool = _structured_tool(name, description)
+    return tool.model_copy(
+        update={
+            "args_schema": {
+                "type": "object",
+                "properties": properties,
+            }
+        }
+    )
+
+
+def test_mcp_server_grouping_exposes_all_member_tools_with_dict_schemas() -> None:
+    kdocs_server = "kdocs__01M8NWQQ21XJNV0Y281CM58NV6"
+    tdocs_server = "tencent-docs__01M5YJPDJN68J29R47J7JYEQZ0"
+    kdocs_names = [
+        "aippt_execute",
+        "copy_file",
+        "create_empty_file",
+        "create_file_with_content",
+        "create_folder",
+        "get_file_info",
+        "get_file_link",
+        "list_files",
+        "list_latest_items",
+        "list_my_files",
+        "move_file",
+        "read_file",
+        "rename_file",
+        "search_files",
+        "sheet_get_range_data",
+    ]
+    kdocs_tools = [
+        _dict_schema_tool(
+            f"{kdocs_server}_{short}",
+            f"[金山文档] 执行 {short}",
+            {"folder_id": {"type": "string", "description": "目录 ID"}} if short == "list_files" else {},
+        )
+        for short in kdocs_names
+    ]
+    tdocs_tools = [
+        _structured_tool(f"{tdocs_server}_manage_search_file", "[腾讯文档] 搜索云文档"),
+        _structured_tool(f"{tdocs_server}_smartcanvas_edit", "[腾讯文档] 编辑文档"),
+    ]
+    tools: list[Any] = [_structured_tool("read_file", "读取本地文件"), *kdocs_tools, *tdocs_tools]
+    mcp_names = frozenset(t.name for t in [*kdocs_tools, *tdocs_tools])
+    configs = {
+        kdocs_server: {
+            "transport": "http",
+            "display_name": "金山文档",
+            "server_description": "官方 MCP: 检索、读写与编辑金山文档/智能文档、表格、收集表与个人知识库",
+            "tool_description_prefix": "[金山文档]",
+        },
+        tdocs_server: {
+            "transport": "http",
+            "display_name": "腾讯文档",
+            "server_description": "腾讯文档 MCP 工具",
+            "tool_description_prefix": "[腾讯文档]",
+        },
+    }
+    scorer = _Scorer(
+        {
+            f"tool:mcp:{kdocs_server}": 0.94,
+            f"tool:mcp:{tdocs_server}": 0.12,
+        }
+    )
+    mw = DecisionMiddleware(
+        config=_config(skills=False, team=False, tool_min_count=2),
+        scorer=scorer,
+        mcp_server_configs=configs,
+        mcp_tool_names=mcp_names,
+    )
+    out = mw.wrap_model_call(
+        _request(tools=tools, text="列一下我的金山文档中的文档列表"),
+        lambda item: item,
+    )
+    assert [t.name for t in out.tools] == ["read_file", "call_deferred_tool"]
+    # 17 MCP tools collapsed into exactly 2 connector-level questions.
+    asked_ids = [item_id for item_id, _ in scorer.statements]
+    assert asked_ids == [f"tool:mcp:{kdocs_server}", f"tool:mcp:{tdocs_server}"]
+    assert "连接器「金山文档」" in scorer.statements[0][1]
+
+    note = _note(out)
+    for short in kdocs_names:
+        assert f"{kdocs_server}_{short}" in note
+    assert f"{tdocs_server}_smartcanvas_edit" not in note
+    assert '"folder_id"' in note
+
+    # All selected kdocs member tools are callable through call_deferred_tool.
+    seen: list[str] = []
+
+    def handler(item: ToolCallRequest) -> ToolMessage:
+        seen.append(str(item.tool_call["name"]))
+        return ToolMessage(content="ok", name=str(item.tool_call["name"]), tool_call_id=str(item.tool_call["id"]))
+
+    res = mw.wrap_tool_call(_deferred_request(f"{kdocs_server}_list_files", {"folder_id": "0"}, call_id="c1"), handler)
+    assert res.status != "error"
+    res2 = mw.wrap_tool_call(_deferred_request(f"{kdocs_server}_list_my_files", {}, call_id="c2"), handler)
+    assert res2.status != "error"
+    assert seen == [f"{kdocs_server}_list_files", f"{kdocs_server}_list_my_files"]
+
+
+def test_full_rejection_drops_overflow_unasked_tools() -> None:
+    skills = [{"name": f"sk_{i}", "description": "读取文件"} for i in range(12)]
+    tools = [_tool(f"misc_{i}", "读取文件") for i in range(12)]
+    scorer = _Scorer(
+        {
+            **{f"skill:sk_{i}": 0.1 for i in range(10)},
+            **{f"tool:misc_{i}": 0.1 for i in range(10)},
+        }
+    )
+    mw = DecisionMiddleware(config=_config(skills=True, team=False, tool_min_count=2), scorer=scorer)
+    out = mw.wrap_model_call(
+        _request(tools=tools, state={"skills_metadata": skills}, text="读取文件"),
+        lambda item: item,
+    )
+    assert [t.name for t in out.tools] == ["call_deferred_tool"]
+    assert "misc_10" not in _note(out)
+    assert "misc_11" not in _note(out)
+    dropped = mw.wrap_tool_call(
+        _deferred_request("misc_11", {}, call_id="c-overflow"),
+        lambda _item: ToolMessage(content="unused", tool_call_id="c-overflow"),
+    )
+    assert isinstance(dropped, ToolMessage)
+    assert dropped.status == "error"

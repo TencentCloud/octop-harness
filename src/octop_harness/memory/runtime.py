@@ -330,6 +330,7 @@ class MemoryRuntime:
                 thinking=cfg.memory_aux_thinking,
                 max_retries=cfg.memory_aux_max_retries,
                 retry_backoff_s=cfg.memory_aux_retry_backoff_s,
+                on_aux_usage=cfg.on_aux_usage,
             )
         except (ValueError, TypeError):  # pragma: no cover - defensive
             logger.warning(
