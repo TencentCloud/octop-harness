@@ -1019,3 +1019,468 @@ class TestRetainFinalStreamUsage:
         assert cleaned.message.response_metadata["model_name"] == "demo"
         assert cleaned.message.content == "x"
         assert chunk.message.usage_metadata is not None
+
+
+class TestGeminiToolCallThoughtSignatures:
+    """Gemini OpenAI-compatible endpoints require tool-call thought signatures on replay."""
+
+    def _build(
+        self,
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai",
+        model_id: str = "gemini-4-neon",
+    ) -> Any:
+        provider = ProviderConfig(
+            id="gemini",
+            base_url=base_url,
+            api_key="AIza-test",
+            protocol="openai",
+        )
+        return build_chat_model(provider, ModelConfig(id=model_id))
+
+    def test_create_chat_result_captures_signature_from_dict_and_sdk_response(self) -> None:
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from openai.types.chat import ChatCompletion
+
+        instance = self._build()
+        raw_response = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-4-neon",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_signed",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+                                "extra_content": {"google": {"thought_signature": "sig-alpha"}},
+                            },
+                            {
+                                "id": "call_unsigned",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "b.txt"}'},
+                            },
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+
+        for response in (raw_response, ChatCompletion.model_validate(raw_response)):
+            result = instance._create_chat_result(response)
+            msg = result.generations[0].message
+            assert isinstance(msg, AIMessage)
+            payload = instance._get_request_payload(
+                [
+                    HumanMessage(content="read both"),
+                    msg,
+                    ToolMessage(content="A", tool_call_id="call_signed"),
+                    ToolMessage(content="B", tool_call_id="call_unsigned"),
+                ]
+            )
+            assistant = next(m for m in payload["messages"] if m.get("role") == "assistant")
+            by_id = {tc["id"]: tc for tc in assistant["tool_calls"]}
+            assert by_id["call_signed"]["extra_content"] == {"google": {"thought_signature": "sig-alpha"}}
+            assert "extra_content" not in by_id["call_unsigned"]
+
+    def test_stream_chunk_backfills_missing_index_and_preserves_parallel_calls(self) -> None:
+        from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+
+        instance = self._build()
+        chunk_1 = {
+            "id": "chatcmpl-s1",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+                                "extra_content": {"google": {"thought_signature": "sig-stream-1"}},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        chunk_2 = {
+            "id": "chatcmpl-s1",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "b.txt"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+
+        gen_1 = instance._convert_chunk_to_generation_chunk(chunk_1, AIMessageChunk, None)
+        gen_2 = instance._convert_chunk_to_generation_chunk(chunk_2, AIMessageChunk, None)
+        # Input chunk dicts should not be mutated in place.
+        assert "index" not in chunk_1["choices"][0]["delta"]["tool_calls"][0]
+        assert "index" not in chunk_2["choices"][0]["delta"]["tool_calls"][0]
+
+        merged = gen_1.message + gen_2.message
+        assert [tc["id"] for tc in merged.tool_calls] == ["call_1", "call_2"]
+
+        replayed = AIMessage(
+            content=merged.content,
+            tool_calls=list(merged.tool_calls),
+            additional_kwargs=dict(merged.additional_kwargs),
+        )
+        payload = instance._get_request_payload(
+            [
+                HumanMessage(content="read both"),
+                replayed,
+                ToolMessage(content="A", tool_call_id="call_1"),
+                ToolMessage(content="B", tool_call_id="call_2"),
+            ]
+        )
+        assistant = next(m for m in payload["messages"] if m.get("role") == "assistant")
+        by_id = {tc["id"]: tc for tc in assistant["tool_calls"]}
+        assert by_id["call_1"]["extra_content"] == {"google": {"thought_signature": "sig-stream-1"}}
+        assert "extra_content" not in by_id["call_2"]
+
+    def test_stream_chunk_bridges_late_signature_by_index_across_json_and_reordering(self) -> None:
+        from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+
+        instance = self._build()
+        deltas = [
+            {
+                "id": "chatcmpl-s2",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_a",
+                                    "type": "function",
+                                    "function": {"name": "tool_a", "arguments": "{}"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "chatcmpl-s2",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 1,
+                                    "id": "call_b",
+                                    "type": "function",
+                                    "function": {"name": "tool_b", "arguments": "{}"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "chatcmpl-s2",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 1,
+                                    "function": {"arguments": ""},
+                                    "extra_content": {"google": {"thought_signature": "sig-late-b"}},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+        ]
+
+        merged: Any = None
+        for delta in deltas:
+            gen = instance._convert_chunk_to_generation_chunk(delta, AIMessageChunk, None)
+            merged = gen.message if merged is None else merged + gen.message
+
+        rebuilt = AIMessage(
+            content=merged.content,
+            tool_calls=list(reversed(merged.tool_calls)),
+            additional_kwargs=dict(merged.additional_kwargs),
+        )
+        restored = AIMessage.model_validate_json(rebuilt.model_dump_json())
+        payload = instance._get_request_payload(
+            [
+                HumanMessage(content="run both"),
+                restored,
+                ToolMessage(content="B", tool_call_id="call_b"),
+                ToolMessage(content="A", tool_call_id="call_a"),
+            ]
+        )
+        assistant = next(m for m in payload["messages"] if m.get("role") == "assistant")
+        by_id = {tc["id"]: tc for tc in assistant["tool_calls"]}
+        assert by_id["call_b"]["extra_content"] == {"google": {"thought_signature": "sig-late-b"}}
+        assert "extra_content" not in by_id["call_a"]
+
+    @pytest.mark.parametrize(
+        ("base_url", "expected"),
+        [
+            ("https://generativelanguage.googleapis.com/v1beta/openai", True),
+            ("https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi", True),
+            (
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi",
+                True,
+            ),
+            (
+                "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/p/locations/europe-west4/endpoints/openapi",
+                True,
+            ),
+            ("https://api.openai.com/v1", False),
+            ("http://generativelanguage.googleapis.com/v1beta/openai", False),
+            ("https://generativelanguage.googleapis.com.evil.invalid/v1", False),
+            ("https://evil.generativelanguage.googleapis.com/v1", False),
+            ("https://evil.us-central1-aiplatform.googleapis.com/v1", False),
+            ("https://-aiplatform.googleapis.com/v1", False),
+        ],
+    )
+    def test_endpoint_matching_and_isolation(self, base_url: str, expected: bool) -> None:
+        from langchain_core.messages import HumanMessage, ToolMessage
+
+        gemini_model = self._build()
+        target_model = self._build(base_url=base_url)
+
+        raw_response = {
+            "id": "chatcmpl-iso",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_iso",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "x"}'},
+                                "extra_content": {"google": {"thought_signature": "sig-iso"}},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+
+        # Check capture isolation on target_model itself.
+        captured = target_model._create_chat_result(raw_response).generations[0].message
+        assert ("_harness_gemini_tool_calls" in captured.additional_kwargs) is expected
+
+        # Check replay isolation when history came from Gemini (e.g. model switch).
+        gemini_msg = gemini_model._create_chat_result(raw_response).generations[0].message
+        payload = target_model._get_request_payload(
+            [
+                HumanMessage(content="read x"),
+                gemini_msg,
+                ToolMessage(content="ok", tool_call_id="call_iso"),
+            ]
+        )
+        assistant = next(m for m in payload["messages"] if m.get("role") == "assistant")
+        if expected:
+            assert assistant["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "sig-iso"}}
+        else:
+            assert "extra_content" not in assistant["tool_calls"][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["ainvoke", "astream"])
+    async def test_http_two_turn_tool_round_trip(self, mode: str) -> None:
+        import json
+
+        import httpx
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from openai import AsyncOpenAI
+
+        captured_bodies: list[dict[str, Any]] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            captured_bodies.append(body)
+            if len(captured_bodies) == 1:
+                if mode == "ainvoke":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "chatcmpl-turn1",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": "gemini-4-neon",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": None,
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_turn1",
+                                                "type": "function",
+                                                "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+                                                "extra_content": {"google": {"thought_signature": "sig-turn1"}},
+                                            },
+                                            {
+                                                "id": "call_turn1_b",
+                                                "type": "function",
+                                                "function": {"name": "read_file", "arguments": '{"path": "b.txt"}'},
+                                            },
+                                        ],
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ],
+                        },
+                    )
+                events = [
+                    {
+                        "id": "chatcmpl-turn1",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "gemini-4-neon",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_turn1",
+                                            "type": "function",
+                                            "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+                                            "extra_content": {"google": {"thought_signature": "sig-turn1"}},
+                                        }
+                                    ],
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "chatcmpl-turn1",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "gemini-4-neon",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_turn1_b",
+                                            "type": "function",
+                                            "function": {"name": "read_file", "arguments": '{"path": "b.txt"}'},
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    },
+                ]
+                sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+            if mode == "ainvoke":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-turn2",
+                        "object": "chat.completion",
+                        "created": 2,
+                        "model": "gemini-4-neon",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "done"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                )
+            sse = (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": "chatcmpl-turn2",
+                        "object": "chat.completion.chunk",
+                        "created": 2,
+                        "model": "gemini-4-neon",
+                        "choices": [
+                            {"index": 0, "delta": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}
+                        ],
+                    }
+                )
+                + "\n\ndata: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+
+        instance = self._build()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = AsyncOpenAI(
+                api_key="AIza-test",
+                base_url=instance.openai_api_base,
+                http_client=http,
+            )
+            instance.root_async_client = client
+            instance.async_client = client.chat.completions
+            turn1_input = [HumanMessage(content="read files")]
+            if mode == "ainvoke":
+                turn1_msg = await instance.ainvoke(turn1_input)
+            else:
+                acc: Any = None
+                async for chunk in instance.astream(turn1_input):
+                    acc = chunk if acc is None else acc + chunk
+                turn1_msg = AIMessage(
+                    content=acc.content,
+                    tool_calls=list(acc.tool_calls),
+                    additional_kwargs=dict(acc.additional_kwargs),
+                )
+
+            assert [tc["id"] for tc in turn1_msg.tool_calls] == ["call_turn1", "call_turn1_b"]
+
+            turn2_input = [
+                HumanMessage(content="read files"),
+                turn1_msg,
+                ToolMessage(content="A", tool_call_id="call_turn1"),
+                ToolMessage(content="B", tool_call_id="call_turn1_b"),
+            ]
+            if mode == "ainvoke":
+                turn2_msg = await instance.ainvoke(turn2_input)
+                assert turn2_msg.content == "done"
+            else:
+                text = "".join([str(chunk.content) async for chunk in instance.astream(turn2_input)])
+                assert text == "done"
+
+        assert len(captured_bodies) == 2
+        assistant_out = next(m for m in captured_bodies[1]["messages"] if m.get("role") == "assistant")
+        by_id = {tc["id"]: tc for tc in assistant_out["tool_calls"]}
+        assert by_id["call_turn1"]["extra_content"] == {"google": {"thought_signature": "sig-turn1"}}
+        assert "extra_content" not in by_id["call_turn1_b"]

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 修复调用 Google Gemini / Vertex AI OpenAI 兼容端点执行工具调用时因丢失 `extra_content.google.thought_signature` 导致的 HTTP 400 错误，并补齐流式返回中缺失的 `tool_calls[*].index` 字段。
 - 移除内置技能重复的工具对照表，修正记忆与命令执行指引，并让默认模板按当前可用能力选择工具。
 - 再次套用安全策略时保留调用方已经挂上的审批 `when`，以及策略名单之外的工具。会话级放行不会在注册智能体时被全局策略清掉。
 
