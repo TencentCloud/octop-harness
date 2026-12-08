@@ -285,9 +285,7 @@ def _prepare_connection_spec(
         for tool_name, aliases in raw_aliases.items():
             if isinstance(tool_name, str) and isinstance(aliases, dict):
                 tool_arg_aliases[tool_name] = {
-                    str(alias): str(canonical)
-                    for alias, canonical in aliases.items()
-                    if str(alias) and str(canonical)
+                    str(alias): str(canonical) for alias, canonical in aliases.items() if str(alias) and str(canonical)
                 }
     connection_spec = {k: v for k, v in spec.items() if k not in _MCP_SPEC_META_KEYS}
     transport = str(connection_spec.get("transport") or "").lower()

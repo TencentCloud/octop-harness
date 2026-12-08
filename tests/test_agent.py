@@ -2080,9 +2080,7 @@ async def test_iter_until_cancelled_bounds_uninterruptible_next_and_close() -> N
 
     # Case 1: cancel_event.set()
     cancel_event = asyncio.Event()
-    task = asyncio.create_task(
-        agent._iter_until_cancelled(_StubbornStream(), cancel_event).__anext__()
-    )
+    task = asyncio.create_task(agent._iter_until_cancelled(_StubbornStream(), cancel_event).__anext__())
     await asyncio.wait_for(entered.wait(), timeout=1.0)
     cancel_event.set()
     with pytest.raises(StopAsyncIteration):
@@ -2091,9 +2089,7 @@ async def test_iter_until_cancelled_bounds_uninterruptible_next_and_close() -> N
     # Case 2: outer task.cancel()
     entered.clear()
     cancel_event2 = asyncio.Event()
-    task2 = asyncio.create_task(
-        agent._iter_until_cancelled(_StubbornStream(), cancel_event2).__anext__()
-    )
+    task2 = asyncio.create_task(agent._iter_until_cancelled(_StubbornStream(), cancel_event2).__anext__())
     await asyncio.wait_for(entered.wait(), timeout=1.0)
     task2.cancel()
     with pytest.raises(asyncio.CancelledError):

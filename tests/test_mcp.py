@@ -208,9 +208,7 @@ class TestAloadMcpToolPostprocess:
         assert tools[1].description == "[金山文档] 读取正文"
 
     @pytest.mark.asyncio
-    async def test_diagnostics_captures_http_401_from_response_hook(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_diagnostics_captures_http_401_from_response_hook(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from types import SimpleNamespace
 
         from octop_harness.mcp import aload_mcp_tools_with_diagnostics
