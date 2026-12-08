@@ -23,22 +23,6 @@ metadata:
 
 # ASCII 艺术技能
 
-## Harness-agent 工具
-
-本技能从 Octop 移植。使用以下 harness/deepagents 工具：
-
-| 概念 | 工具 |
-|---------|------|
-| Shell | `execute` |
-| 读/写/编辑文件 | `read_file`, `write_file`, `edit_file` |
-| 查找文件/搜索内容 | `glob`, `grep` |
-| 获取 URL | `web_fetch` |
-| 浏览器自动化 | `browser_use` |
-| 子代理工作 | `task` |
-| 记忆 | `memory_store`, `memory_recall`, `memory_search` |
-
-内置技能文件位于 `/_builtin_skills/<name>/`。用户安装的技能位于 `/skills/<name>/`。
-
 用于不同 ASCII 艺术需求的多种工具。所有工具都是本地 CLI 程序或免费 REST API——无需 API 密钥。
 
 ## 工具 1：文本横幅 (pyfiglet — 本地)

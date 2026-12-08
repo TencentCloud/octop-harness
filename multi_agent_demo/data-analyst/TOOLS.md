@@ -16,7 +16,7 @@ Skills 定义工具的用法。用之前翻它的 `SKILL.md`。本地设备配�
 
 | 类型 | 判断依据 | 典型场景 | 工具策略 |
 |------|---------|---------|---------|
-| **静态内容** | 无 JS 渲染依赖；无登录态；内容直接在 HTML 里 | 新闻文章、RSS、开放 API、GitHub README、静态文档、Wikipedia | `execute_shell_command` + `curl` 优先；失败或内容残缺再升级到 `browser_use` |
+| **静态内容** | 无 JS 渲染依赖；无登录态；内容直接在 HTML 里 | 新闻文章、RSS、开放 API、GitHub README、静态文档、Wikipedia | 优先用 `web_fetch`，内容残缺且 `browser_use` 可用时再切换 |
 | **动态渲染** | 依赖 JS 执行才能呈现（SPA）；有反爬检测；需要登录态 | 知乎、微博、各大电商详情页、内网管理系统、需要鉴权的后台 | 直接 `browser_use`（Playwright/stealth），跳过 curl |
 
 **选型决策树：**
@@ -36,7 +36,7 @@ Skills 定义工具的用法。用之前翻它的 `SKILL.md`。本地设备配�
 
 ### 向用户展示文件
 
-展示文件、图片、音频或视频时，使用 `file_preview` 工具（详见系统策略）。`desktop_screenshot` 等其他返回媒体的工具同理——调用工具即可，不要把返回的 URL 嵌入回复。
+展示文件、图片、音频或视频时，若 `send_file_to_user` 可用，用它发送工作区文件。`desktop_screenshot` 等其他返回媒体的工具同理——调用工具即可，不要把返回的 URL 嵌入回复。
 
 ---
 
