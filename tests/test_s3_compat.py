@@ -179,3 +179,76 @@ def test_classifies_signature_mismatch_separately() -> None:
     )
     assert classified.message_key == "probe_signature_mismatch"
     assert "access key" not in classified.message.lower()
+
+
+def test_s3_bounded_range_read_and_head_stat_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import sys
+    import types
+    from typing import Any
+
+    class _FakeClientError(Exception):
+        def __init__(self, response: dict[str, Any], op: str = "Op") -> None:
+            super().__init__(f"{op}: {response}")
+            self.response = response
+
+    fake_exc_mod = types.ModuleType("botocore.exceptions")
+    fake_exc_mod.ClientError = _FakeClientError  # type: ignore[attr-defined]
+    fake_botocore = types.ModuleType("botocore")
+    fake_botocore.exceptions = fake_exc_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "botocore", fake_botocore)
+    monkeypatch.setitem(sys.modules, "botocore.exceptions", fake_exc_mod)
+
+    objects: dict[str, bytes] = {
+        "empty.txt": b"",
+        "big.txt": ("abc世界" * 25_000).encode("utf-8"),
+        "big.bin": b"\xff\xfe\x00" * 25_000,
+    }
+    ranges: list[str] = []
+
+    class _FakeS3Client:
+        def get_object(self, **kwargs: Any) -> dict[str, Any]:
+            key = str(kwargs["Key"])
+            rng = kwargs.get("Range")
+            assert isinstance(rng, str) and rng.startswith("bytes="), "must use Range header"
+            ranges.append(rng)
+            if key not in objects:
+                raise _FakeClientError({"Error": {"Code": "NoSuchKey"}, "ResponseMetadata": {"HTTPStatusCode": 404}})
+            raw = objects[key]
+            start_s, end_s = rng.removeprefix("bytes=").split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if len(raw) == 0 or start >= len(raw):
+                raise _FakeClientError({"Error": {"Code": "InvalidRange"}, "ResponseMetadata": {"HTTPStatusCode": 416}})
+            chunk = raw[start : end + 1]
+            return {
+                "Body": io.BytesIO(chunk),
+                "ContentRange": f"bytes {start}-{start + len(chunk) - 1}/{len(raw)}",
+                "ContentLength": len(chunk),
+                "ResponseMetadata": {"HTTPStatusCode": 206},
+            }
+
+        def head_object(self, **kwargs: Any) -> dict[str, Any]:
+            key = str(kwargs["Key"])
+            if key not in objects:
+                raise _FakeClientError({"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}})
+            return {"ContentLength": len(objects[key])}
+
+        def list_objects_v2(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"Contents": []}
+
+    backend = S3Backend.__new__(S3Backend)
+    backend._config = S3Config(
+        bucket="demo",
+        access_key_id="AKIAIOSFODNN7EXAMPLE",
+        secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    )
+    backend._client = _FakeS3Client()
+    backend._alt_client = None
+
+    assert backend.read_text_bounded("/empty.txt") == ""
+    assert backend.read_text_bounded("/big.txt", limit=5) == "abc世界"
+    assert backend.read_text_bounded("/big.bin", limit=50) is None
+    assert ranges
+
+    assert backend.stat_file("/big.txt") == {"size": len(objects["big.txt"]), "is_dir": False}
+    assert backend.stat_file("/missing.txt") is None

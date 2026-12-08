@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 import shlex
 from pathlib import Path
@@ -234,6 +236,24 @@ class _InMemorySdkCommands:
             for key in [k for k in self._store if k == target or k.startswith(f"{target}/")]:
                 del self._store[key]
             return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        b64_match = re.search(r"base64\.b64decode\('([^']+)'\)", command)
+        if b64_match and "max_bytes =" in command:
+            path = base64.b64decode(b64_match.group(1)).decode("utf-8")
+            offset_m = re.search(r"offset = (\d+)", command)
+            max_m = re.search(r"max_bytes = (\d+)", command)
+            offset = int(offset_m.group(1)) if offset_m else 0
+            max_bytes = int(max_m.group(1)) if max_m else 0
+            if path not in self._store:
+                payload: dict[str, Any] = {"error": "file_not_found"}
+            else:
+                data = self._store[path]
+                chunk = data[offset : offset + max_bytes] if max_bytes > 0 else b""
+                payload = {
+                    "b64": base64.b64encode(chunk).decode("ascii"),
+                    "eof": offset + len(chunk) >= len(data),
+                    "size": len(data),
+                }
+            return SimpleNamespace(stdout=json.dumps(payload), stderr="", exit_code=0)
         return SimpleNamespace(stdout="", stderr="", exit_code=0)
 
 
