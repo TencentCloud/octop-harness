@@ -2009,7 +2009,6 @@ class HarnessAgent:
             "tools": tools,
             "middleware": middleware,
             "backend": self._backend,
-            "name": cfg.name,
             "debug": cfg.debug,
         }
         base_prompt = cfg.system_prompt.rstrip() if cfg.system_prompt else ""
