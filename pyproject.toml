@@ -51,7 +51,7 @@ dependencies = [
     "pyyaml>=6.0",
     # zoneinfo ships no tz database: Windows and python:*-slim images have no
     # system copy, so current_time needs the tzdata wheel to resolve names.
-    "tzdata>=2024.1",
+    "tzdata>=2026.2",
 ]
 
 [project.optional-dependencies]
