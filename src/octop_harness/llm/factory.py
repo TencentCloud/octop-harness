@@ -27,9 +27,11 @@ emit the field, so it's always-on for ``protocol="openai"``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
+import os
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -291,7 +293,7 @@ def _build_openai(provider: ProviderConfig, model: ModelConfig, *, max_retries: 
             "langchain-openai is required for OpenAI-compatible providers. Install with: pip install langchain-openai",
         ) from exc
 
-    cls = _get_reasoning_aware_chat_openai(ChatOpenAI)
+    cls = _watchdog_wrap(_get_reasoning_aware_chat_openai(ChatOpenAI))
 
     kwargs: dict[str, Any] = {
         "model": model.id,
@@ -659,6 +661,143 @@ def _lift_responses_instructions(payload: dict[str, Any], source_messages: list[
         {**item, "role": "developer"} if isinstance(item, dict) and item.get("role") == "system" else item
         for item in items
     ]
+
+
+# ---------------------------------------------------------------------------
+# Stream watchdog: three-layer timeout for model streams.
+# ---------------------------------------------------------------------------
+
+
+class ModelStreamTimeoutError(Exception):
+    """A model stream exceeded its first-token, idle, or total time budget.
+
+    The message carries timing data (layer, chunks seen, last-chunk age,
+    elapsed) so retry/failover middleware can log it as actionable context.
+    """
+
+
+def _watchdog_env_int(name: str, default: int) -> int:
+    """Read an integer knob from the environment, falling back to *default*."""
+    raw = (os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _watchdog_enabled() -> bool:
+    raw = (os.environ.get("OC_MODEL_TIMEOUT_ENABLED", "1") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+async def _close_underlying_stream(stream: Any) -> None:
+    """Close the underlying async generator (merely cancelling the consumer
+    leaves the connection open). Idempotent; failures are logged at debug."""
+    closer = getattr(stream, "aclose", None)
+    if closer is None:
+        return
+    try:
+        result = closer()
+        if result is not None and hasattr(result, "__await__"):
+            await asyncio.wait_for(result, timeout=5)
+    except (TimeoutError, Exception) as exc:
+        logger.debug("watchdog close underlying stream: %s", exc)
+
+
+def _watchdog_wrap(base_cls: type[Any]) -> type[Any]:
+    """Add a three-layer stream timeout to an async streaming chat model.
+
+    Layers: first token (TTFT, default 90s), stream idle (default 120s),
+    and total per call (default 300s). The current wait cap is
+    ``min(layer limit, total remaining)``. On timeout a
+    :class:`ModelStreamTimeoutError` is raised and the underlying stream is
+    closed in ``finally``.
+
+    Idempotent (wrapping a wrapped class returns it unchanged), and disabled
+    entirely with ``OC_MODEL_TIMEOUT_ENABLED=0``. Individual layers are
+    turned off with 0 values.
+    """
+    if getattr(base_cls, "_harness_watchdog", False):
+        return base_cls
+    if not _watchdog_enabled():
+        logger.info("model stream watchdog disabled (OC_MODEL_TIMEOUT_ENABLED=0)")
+        return base_cls
+
+    class _WatchdogChatModel(base_cls):  # type: ignore[misc]
+        """ChatModel with three-layer stream timeout watchdog."""
+
+        _harness_watchdog = True
+
+        async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            ttft_s = _watchdog_env_int("OC_MODEL_TTFT_TIMEOUT_S", 90)
+            idle_s = _watchdog_env_int("OC_MODEL_STREAM_IDLE_TIMEOUT_S", 120)
+            total_s = _watchdog_env_int("OC_MODEL_TOTAL_TIMEOUT_S", 300)
+            if ttft_s <= 0 and idle_s <= 0 and total_s <= 0:
+                async for chunk in super()._astream(*args, **kwargs):
+                    yield chunk
+                return
+
+            model_desc = str(getattr(self, "model_name", "") or "?")
+            loop = asyncio.get_running_loop()
+            t_start = loop.time()
+            t_last = t_start
+            got_first = False
+            n_chunks = 0
+
+            def _describe(layer: str) -> str:
+                now = loop.time()
+                return (
+                    f"layer={layer} model={model_desc} chunks={n_chunks}"
+                    f" last_chunk_age={round(now - t_last, 1)}s"
+                    f" elapsed={round(now - t_start, 1)}s"
+                )
+
+            stream = super()._astream(*args, **kwargs)
+            try:
+                while True:
+                    elapsed_total = loop.time() - t_start
+                    if total_s > 0 and elapsed_total >= total_s:
+                        raise ModelStreamTimeoutError(
+                            f"model stream total timeout (cap={total_s}s): {_describe('total')}"
+                        )
+                    wait: float | None = None
+                    layer = ""
+                    if not got_first and ttft_s > 0:
+                        wait, layer = float(ttft_s), "ttft"
+                    elif got_first and idle_s > 0:
+                        wait, layer = float(idle_s), "idle"
+                    if wait is not None and total_s > 0:
+                        wait = min(wait, max(total_s - elapsed_total, 0.01))
+                    try:
+                        if wait is not None:
+                            chunk = await asyncio.wait_for(stream.__anext__(), timeout=wait)
+                        else:
+                            chunk = await stream.__anext__()
+                    except TimeoutError:
+                        raise ModelStreamTimeoutError(
+                            f"model stream timeout at {layer} (limit={round(wait or 0, 1)}s): {_describe(layer)}"
+                        ) from None
+                    except StopAsyncIteration:
+                        return
+                    n_chunks += 1
+                    got_first = True
+                    t_last = loop.time()
+                    yield chunk
+            finally:
+                # Closing on normal completion is an idempotent no-op; after a
+                # timeout it drops the underlying connection, since
+                # ``asyncio.wait_for`` only cancels the consumer.
+                await _close_underlying_stream(stream)
+
+    logger.info(
+        "model stream watchdog armed: ttft=%ss idle=%ss total=%ss",
+        _watchdog_env_int("OC_MODEL_TTFT_TIMEOUT_S", 90),
+        _watchdog_env_int("OC_MODEL_STREAM_IDLE_TIMEOUT_S", 120),
+        _watchdog_env_int("OC_MODEL_TOTAL_TIMEOUT_S", 300),
+    )
+    return _WatchdogChatModel
 
 
 def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
