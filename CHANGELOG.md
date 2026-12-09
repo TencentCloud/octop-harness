@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- ACP Runner 支持可选的 `session_config_options`，在 Prompt 前应用 agent 公布的 model / thought level，并在会话 load 与模式切换后重新应用；非法配置直接失败，不静默回退。
+
+### 修复
+
+- ACP 会话关闭时容忍 SDK 0.11.0 消息队列已关闭的竞争条件。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
