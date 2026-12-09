@@ -35,6 +35,29 @@ class MountedCompositeBackend(CompositeBackend):
         """Mirror the default backend so path helpers see virtual semantics."""
         return getattr(self.default, "virtual_mode", False) is True
 
+    @property
+    def sandbox_fs(self) -> bool:
+        """Mirror the default backend's sandbox filesystem flag."""
+        return getattr(self.default, "sandbox_fs", False) is True
+
+    @property
+    def sandbox_workspace_dir(self) -> str | None:
+        """Mirror the default backend's in-sandbox workspace root when set."""
+        value = getattr(self.default, "sandbox_workspace_dir", None)
+        return value if isinstance(value, str) else None
+
+    @property
+    def archives_workspace(self) -> bool:
+        """Mirror whether the default backend supports workspace archiving."""
+        return getattr(self.default, "archives_workspace", False) is True
+
+    def archive_workspace(self) -> int:
+        """Delegate workspace archiving to the default backend."""
+        archive = getattr(self.default, "archive_workspace", None)
+        if not callable(archive):
+            raise RuntimeError("Default backend does not support archive_workspace")
+        return int(archive())
+
     def _resolve_path(self, key: str) -> Path:
         resolve_fn = getattr(self.default, "_resolve_path", None)
         if callable(resolve_fn):

@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.15] - 2026-12-09
+
 ### 新增
 
-- 命令护栏新增 `is_readonly_shell_command`：只认单个只读命令的朴素形式（带管道、重定向、替换或未知程序一律不算），供宿主实现智能审批时自动放行无风险的 shell 调用。
+- 模型调用支持无状态 Responses API、动态凭证和过滤服务端不支持的参数。
+- 新增 `on_aux_usage` 回调，可统计后台模型调用用量。
+- ACP 审批卡展示命令和路径，宿主可用 `is_readonly_shell_command` 识别简单的只读命令。
 
 ### 修复
 
@@ -19,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 变更
 
 - 运行时依赖新增 `tzdata`，为无系统时区数据库的环境提供时区数据。
+- CubeSandbox 将上传文件和命令生成的文件放入同一访客工作区，归档时可一并收集。
+- 工作区支持查询文件元数据和按范围读取，读取大文件时可限制数据量。
+- 流式调用取消或关闭时限制清理等待时间，恢复人工审批后的调用也支持取消。
+- 重新应用安全策略时保留会话审批条件和额外工具，修正内置技能中过时的工具指引。
 
 ## [1.0.14] - 2026-12-02
 
