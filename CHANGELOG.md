@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 工作区支持查询文件元数据和按范围读取，读取大文件时可限制数据量。
 - 流式调用取消或关闭时限制清理等待时间，恢复人工审批后的调用也支持取消。
 - 重新应用安全策略时保留会话审批条件和额外工具，修正内置技能中过时的工具指引。
+- 内置技能按 `SKILL.md` 的 `compatibility` 字段过滤：`macos only` 的技能（apple-notes / apple-reminders / findmy / imessage）不再同步进非 macOS 工作区，`linux, macos` 的技能也不再进入 Windows 工作区。
 
 ### 变更
 
