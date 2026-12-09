@@ -83,6 +83,24 @@ def test_named_permission_keeps_its_summary() -> None:
     assert request["args"] == {"summary": "Read README.md"}
 
 
+def test_permission_card_includes_command_and_path() -> None:
+    payload = _hitl_payload(
+        SuspendedPermission(
+            payload={},
+            options=[],
+            runner="codebuddy",
+            tool_name="Bash",
+            tool_kind="execute",
+            summary="Bash",
+            command="ps aux --sort=-%cpu | head -20",
+            paths=["/workspace/Octop"],
+        )
+    )
+    args = payload["action_requests"][0]["args"]
+    assert args["command"] == "ps aux --sort=-%cpu | head -20"
+    assert args["path"] == "/workspace/Octop"
+
+
 def test_option_id_maps_approve_and_reject() -> None:
     permission = SuspendedPermission(
         payload={},

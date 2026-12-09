@@ -865,3 +865,53 @@ class TestMaterializePath:
         assert local == tmp_path / ".harness-materialize" / "deck.pptx"
         assert local.read_bytes() == b"pptx"
         sandbox.close()
+
+    def test_stat_and_bounded_read_map_virtual_path_and_never_stat_host(
+        self,
+        tmp_path: Path,
+        mock_docker: Any,
+    ) -> None:
+        import base64
+        import json
+
+        from octop_harness.backends.docker_sandbox import DockerSandbox
+        from octop_harness.backends.workspace import BackendWorkspace
+
+        _docker_mod, client, _container = mock_docker
+        # Host has a same-named file with different size/content; sandbox_fs must ignore it.
+        (tmp_path / "note.txt").write_text("HOST-CONTENT-DO-NOT-READ", encoding="utf-8")
+
+        executed: list[str] = []
+
+        def _fake_exec_create(_cid: str, cmd: list[str], **_kwargs: Any) -> dict[str, str]:
+            executed.append(cmd[-1])
+            return {"Id": f"exec-{len(executed)}"}
+
+        def _fake_exec_start(exec_id: str, **_kwargs: Any) -> bytes:
+            idx = int(exec_id.rsplit("-", maxsplit=1)[-1]) - 1
+            script = executed[idx]
+            if "st.st_mtime" in script:
+                return json.dumps({"size": 42, "is_dir": False, "mtime": 1700000000.0}).encode("utf-8")
+            return json.dumps(
+                {"b64": base64.b64encode(b"in-container").decode("ascii"), "eof": True, "size": 12}
+            ).encode("utf-8")
+
+        client.api.exec_create.side_effect = _fake_exec_create
+        client.api.exec_start.side_effect = _fake_exec_start
+
+        sandbox = DockerSandbox(workspace_dir=tmp_path, workspace_path="/workspace", agent_id="stat1")
+        ws = BackendWorkspace(sandbox, tmp_path)
+
+        assert ws.local_file_path("note.txt") is None
+        st = ws.stat("note.txt")
+        assert st is not None
+        assert st.size == 42
+        assert st.is_dir is False
+        assert st.local_path is None
+        # Mapped to in-container /workspace/note.txt, not raw /note.txt.
+        expected_b64 = base64.b64encode(b"/workspace/note.txt").decode("ascii")
+        assert expected_b64 in executed[0]
+
+        assert ws.read_text("note.txt", limit=5) == "in-co"
+        assert expected_b64 in executed[1]
+        sandbox.close()

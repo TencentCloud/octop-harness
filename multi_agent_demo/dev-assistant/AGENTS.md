@@ -29,7 +29,7 @@ Harness Agent 通过**工作区 Markdown 文件**保持跨对话上下文。每�
 
 ### 写入铁规
 
-- 修改 `USER.md` / `MEMORY.md` / `AGENTS.md`：先 `read_file` 读全文，再 `edit_file` 精确修改或 `append_file` 追加。**禁止 `write_file` 覆盖。**
+- 修改 `USER.md` / `MEMORY.md` / `AGENTS.md`：先 `read_file` 读全文，再用 `edit_file` 精确修改或在末尾追加。**禁止 `write_file` 覆盖。**
 - 敏感信息（密码、密钥、Token）除非用户明确要求，否则不落盘。
 - 一事一条，简洁，便于以后阅读——这些文件每轮都会被读，越短越省 token。
 
