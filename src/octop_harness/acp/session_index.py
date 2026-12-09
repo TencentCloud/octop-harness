@@ -12,6 +12,7 @@ from typing import Any
 
 from octop_harness.acp.models import ACPSessionError
 from octop_harness.acp.permission_mode import mode_state
+from octop_harness.acp.session_config import config_options_from_session
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,7 @@ class OpenedSession:
     current_mode_id: str | None = None
     available_modes: tuple[Any, ...] = ()
     default_mode_id: str | None = None
+    config_options: tuple[Any, ...] = ()
 
 
 def collaboration_notice(*, degraded: bool, reopened: bool, locale: str) -> str:
@@ -162,6 +164,7 @@ async def resume_or_create_session(
                 current_mode_id=current,
                 available_modes=tuple(available),
                 default_mode_id=default,
+                config_options=config_options_from_session(loaded),
             )
     degraded = False
     try:
@@ -183,4 +186,5 @@ async def resume_or_create_session(
         current_mode_id=current,
         available_modes=tuple(available),
         default_mode_id=default,
+        config_options=config_options_from_session(created),
     )

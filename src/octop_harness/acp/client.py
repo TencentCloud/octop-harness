@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, NoReturn
 
 from octop_harness.acp.models import ACPRunnerConfig, SuspendedPermission
@@ -31,9 +31,13 @@ class ACPHostedClient:
         self._permission_future: asyncio.Future[Any] | None = None
         self._permission_requested = asyncio.Event()
         self.permission_mode = "ask"
+        self.config_options: tuple[Any, ...] = ()
 
     def set_permission_mode(self, mode: str) -> None:
         self.permission_mode = parse_permission_mode(mode)
+
+    def set_config_options(self, options: Sequence[Any]) -> None:
+        self.config_options = tuple(options)
 
     @property
     def pending_permission(self) -> SuspendedPermission | None:
@@ -119,6 +123,7 @@ class ACPHostedClient:
             AgentPlanUpdate,
             AgentThoughtChunk,
             AvailableCommandsUpdate,
+            ConfigOptionUpdate,
             CurrentModeUpdate,
             ToolCallProgress,
             ToolCallStart,
@@ -142,6 +147,10 @@ class ACPHostedClient:
             event = self._tool_event_from_state(update)
             if event is not None:
                 await self._emit_message(event, True)
+            return
+
+        if isinstance(update, ConfigOptionUpdate):
+            self.set_config_options(update.config_options)
             return
 
         if isinstance(

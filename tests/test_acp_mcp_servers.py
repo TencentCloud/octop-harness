@@ -101,6 +101,14 @@ async def test_new_session_without_servers_still_raises() -> None:
         await resume_or_create_session(_Empty(), cwd="/work", session_id=None, load_supported=False)
 
 
+class _Client:
+    def __init__(self) -> None:
+        self.config_options: tuple[Any, ...] = ()
+
+    def set_config_options(self, options: Any) -> None:
+        self.config_options = tuple(options)
+
+
 def _conversation(conn: Any, *, load_supported: bool, mcp_key: str) -> _Conversation:
     return _Conversation(
         thread_id="thr",
@@ -109,7 +117,7 @@ def _conversation(conn: Any, *, load_supported: bool, mcp_key: str) -> _Conversa
         cwd="/work",
         conn=conn,
         process=SimpleNamespace(returncode=None),
-        client=SimpleNamespace(),  # type: ignore[arg-type]
+        client=_Client(),  # type: ignore[arg-type]
         exit_stack=SimpleNamespace(),  # type: ignore[arg-type]
         turn_lock=asyncio.Lock(),
         load_supported=load_supported,

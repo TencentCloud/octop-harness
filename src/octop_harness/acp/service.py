@@ -16,6 +16,12 @@ from octop_harness.acp.client import ACPHostedClient
 from octop_harness.acp.mcp_servers import acp_mcp_servers_from_specs, mcp_fingerprint
 from octop_harness.acp.models import ACPConfig, ACPConfigurationError, ACPRunnerConfig, ACPSessionError
 from octop_harness.acp.permission_mode import select_session_mode
+from octop_harness.acp.session_config import (
+    apply_session_config_options,
+    config_options_from_session,
+    desired_config_satisfied,
+    validate_desired_config,
+)
 from octop_harness.acp.session_index import (
     AcpSessionIndex,
     collaboration_notice,
@@ -65,6 +71,7 @@ class _Conversation:
     current_mode_id: str | None = None
     available_modes: tuple[Any, ...] = ()
     default_mode_id: str | None = None
+    config_options: tuple[Any, ...] = ()
 
 
 class ACPService:
@@ -98,6 +105,7 @@ class ACPService:
                 await self.close_thread_session(thread_id=thread_id, runner=runner, cwd=cwd, forget=True)
                 reopened = True
 
+        runner_config = self._get_runner_config(runner)
         conversation = await self._get_or_create_session(
             thread_id=thread_id,
             runner=runner,
@@ -117,7 +125,29 @@ class ACPService:
 
             conversation.cwd = cwd or conversation.cwd
             conversation.client.update_cwd(conversation.cwd)
-            await self._apply_permission_mode(conversation, permission_mode, session_mode=session_mode)
+            try:
+                await self._apply_session_config_options(
+                    conversation,
+                    runner_config.session_config_options,
+                )
+                mode_switched = await self._apply_permission_mode(
+                    conversation,
+                    permission_mode,
+                    session_mode=session_mode,
+                )
+                if mode_switched:
+                    await self._apply_session_config_options(
+                        conversation,
+                        runner_config.session_config_options,
+                        force=True,
+                    )
+            except Exception:
+                await self.close_thread_session(
+                    thread_id=thread_id,
+                    runner=runner,
+                    cwd=cwd,
+                )
+                raise
             conversation.client.start_prompt(on_message)
             if not conversation.mcp_notice_sent:
                 notice = collaboration_notice(
@@ -226,7 +256,7 @@ class ACPService:
             return False
         if conversation.load_supported:
             try:
-                await conversation.conn.load_session(
+                loaded = await conversation.conn.load_session(
                     cwd=conversation.cwd,
                     session_id=conversation.acp_session_id,
                     mcp_servers=list(servers),
@@ -239,6 +269,8 @@ class ACPService:
                 )
             else:
                 conversation.mcp_key = key
+                conversation.config_options = config_options_from_session(loaded)
+                conversation.client.set_config_options(conversation.config_options)
                 return False
         return True
 
@@ -314,9 +346,18 @@ class ACPService:
                     transport_kwargs={"limit": runner_config.stdio_buffer_limit_bytes},
                 ),
             )
+            client_capabilities = ClientCapabilities()
+            # ACP 0.11+ exposes the optional client capability
+            # ``session.configOptions``. Older 0.10 SDKs already provide
+            # ``session/set_config_option`` but do not have this schema field;
+            # only advertise the capability when the installed SDK supports it.
+            if runner_config.session_config_options and "session" in getattr(ClientCapabilities, "model_fields", {}):
+                client_capabilities = ClientCapabilities.model_validate(
+                    {"session": {"configOptions": {}}},
+                )
             initialized = await conn.initialize(
                 protocol_version=PROTOCOL_VERSION,
-                capabilities=ClientCapabilities(),
+                capabilities=client_capabilities,
                 client_info=Implementation(name="octop-harness-acp", version="0.1.0"),
             )
             if initialized.protocol_version != PROTOCOL_VERSION:
@@ -332,6 +373,7 @@ class ACPService:
                 mcp_servers=mcp_servers,
             )
             index.put(thread_id, runner, opened.session_id)
+            client.set_config_options(opened.config_options)
             return _Conversation(
                 thread_id=thread_id,
                 runner=runner,
@@ -348,12 +390,48 @@ class ACPService:
                 current_mode_id=opened.current_mode_id,
                 available_modes=opened.available_modes,
                 default_mode_id=opened.default_mode_id,
+                config_options=opened.config_options,
             )
         except ASYNC_DEFENSIVE_OP_ERRORS:
             await exit_stack.aclose()
             raise
 
-    async def _apply_permission_mode(self, conversation: _Conversation, mode: str, *, session_mode: str = "") -> None:
+    async def _apply_session_config_options(
+        self,
+        conversation: _Conversation,
+        desired: Mapping[str, str | bool],
+        *,
+        force: bool = False,
+    ) -> None:
+        """Apply the runner's optional session options before the first prompt.
+
+        Empty ``desired`` is a strict no-op so existing sessions keep their old
+        behavior.  Non-empty but unavailable options raise instead of falling back.
+        """
+        validate_desired_config(desired)
+        if not desired:
+            return
+        current = conversation.client.config_options or conversation.config_options
+        if not force and desired_config_satisfied(current, desired):
+            conversation.config_options = current
+            return
+        updated = await apply_session_config_options(
+            conversation.conn,
+            session_id=conversation.acp_session_id,
+            desired=desired,
+            initial_options=current,
+            runner=conversation.runner,
+        )
+        conversation.config_options = updated
+        conversation.client.set_config_options(updated)
+
+    async def _apply_permission_mode(
+        self,
+        conversation: _Conversation,
+        mode: str,
+        *,
+        session_mode: str = "",
+    ) -> bool:
         """Switch the agent to the requested session mode, then auto-allow YOLO."""
         selected, target = select_session_mode(
             list(conversation.available_modes),
@@ -363,7 +441,7 @@ class ACPService:
         )
         conversation.client.set_permission_mode(selected)
         if not target or target == conversation.current_mode_id:
-            return
+            return False
         try:
             await conversation.conn.set_session_mode(
                 session_id=conversation.acp_session_id,
@@ -376,8 +454,9 @@ class ACPService:
                 conversation.acp_session_id,
                 exc_info=True,
             )
-            return
+            return False
         conversation.current_mode_id = target
+        return True
 
     async def _wait_for_prompt_outcome(self, *, conversation: _Conversation) -> dict[str, Any]:
         prompt_task = conversation.prompt_task
@@ -438,7 +517,18 @@ class ACPService:
                 )
         finally:
             _kill_process_tree(conversation.process.pid)
-            await conversation.exit_stack.aclose()
+            try:
+                await conversation.exit_stack.aclose()
+            except RuntimeError as exc:
+                # ACP SDK 0.11.0 can close its receive queue before the
+                # spawn context manager unwinds; the process is already killed
+                # above, so this specific race is safe to ignore.
+                if "queue already closed" not in str(exc):
+                    raise
+                logger.debug(
+                    "ACP transport already closed while cleaning up session %s",
+                    conversation.acp_session_id,
+                )
 
     @staticmethod
     def _prompt_blocks_to_models(blocks: list[dict[str, Any]]) -> list[Any]:

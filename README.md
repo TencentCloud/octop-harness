@@ -254,7 +254,7 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
 - **Teams** peer inbox for agent-to-agent messaging. ``peer_invoke_mode``
   selects the ``ask_agent`` surface (``sync`` / ``async`` / ``both``);
   request-scoped overrides may tighten it but cannot add background dispatch.
-- **ACP** stdio server so external IDE / terminal AIs can invoke your agent.
+- **ACP** stdio server so external IDE / terminal AIs can invoke your agent; managed ACP runners can apply agent-advertised session config options (for example model and thought level) before a turn.
 
 #### Safety
 - `SecurityPolicy` with tool guardrails, filesystem permissions (`FilesystemPermission`), and PII redaction middleware.

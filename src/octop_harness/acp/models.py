@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 ACPToolParseMode = Literal["call_title", "update_detail", "call_detail"]
+SessionConfigValue = str | bool
 
 DEFAULT_STDIO_BUFFER_LIMIT_BYTES = 50 * 1024 * 1024
 
@@ -74,9 +75,10 @@ class ACPRunnerConfig:
     trusted: bool = False
     tool_parse_mode: ACPToolParseMode = "update_detail"
     stdio_buffer_limit_bytes: int = DEFAULT_STDIO_BUFFER_LIMIT_BYTES
+    session_config_options: dict[str, SessionConfigValue] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "enabled": self.enabled,
             "command": self.command,
             "args": list(self.args),
@@ -85,12 +87,29 @@ class ACPRunnerConfig:
             "tool_parse_mode": self.tool_parse_mode,
             "stdio_buffer_limit_bytes": self.stdio_buffer_limit_bytes,
         }
+        if self.session_config_options:
+            data["session_config_options"] = dict(self.session_config_options)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ACPRunnerConfig:
         mode = str(data.get("tool_parse_mode") or "update_detail")
         if mode not in ("call_title", "update_detail", "call_detail"):
             raise ValueError(f"invalid tool_parse_mode: {mode!r}")
+        raw_options = data.get("session_config_options") or {}
+        if not isinstance(raw_options, dict):
+            raise ValueError("session_config_options must be an object")
+        session_config_options: dict[str, SessionConfigValue] = {}
+        for raw_key, raw_value in raw_options.items():
+            key = str(raw_key).strip()
+            if not key:
+                raise ValueError("session_config_options contains an empty key")
+            if isinstance(raw_value, (bool, str)):
+                session_config_options[key] = raw_value
+            else:
+                raise ValueError(
+                    f"session_config_options[{key!r}] must be a string or boolean",
+                )
         return cls(
             enabled=bool(data.get("enabled", False)),
             command=str(data.get("command") or ""),
@@ -101,6 +120,7 @@ class ACPRunnerConfig:
             stdio_buffer_limit_bytes=int(
                 data.get("stdio_buffer_limit_bytes") or DEFAULT_STDIO_BUFFER_LIMIT_BYTES,
             ),
+            session_config_options=session_config_options,
         )
 
 
