@@ -22,22 +22,6 @@ metadata:
 
 # Karpathy's LLM Wiki
 
-## Harness-agent tools#
-
-本技能从 Octop 移植。使用以下 harness/deepagents 工具：
-
-| 概念 | 工具 |
-|---------|------|
-| Shell | `execute` |
-| 读/写/编辑文件 | `read_file`, `write_file`, `edit_file` |
-| 查找文件/搜索内容 | `glob`, `grep` |
-| 获取 URL | `web_fetch` |
-| 浏览器自动化 | `browser_use` |
-| 子代理工作 | `task` |
-| 记忆 | `memory_store`, `memory_recall`, `memory_search` |
-
-内置技能文件位于 `/_builtin_skills/<name>/`。用户安装的技能位于 `/skills/<name>/`。
-
 构建和维护一个持久的、复合的知识库，以互联的 markdown 文件形式。
 基于 [Andrej Karpathy's LLM Wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)。
 
@@ -344,7 +328,7 @@ sha256: <hex digest of the raw content below the frontmatter>
 
 ① **孤立页面：** 查找没有其他页面 `[[wikilinks]]` 的页面。
    ```python
-   # 使用 execute_code 执行此操作 — 跨所有 wiki 页面进行程序化扫描
+   # 若 execute 可用，用它运行 Python 脚本扫描所有 wiki 页面
    import os, re
    from collections import defaultdict
 

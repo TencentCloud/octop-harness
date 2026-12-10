@@ -504,6 +504,28 @@ def _optional_session_header(raw: Any) -> str | None:
     return header or None
 
 
+def _normalize_unsupported_params(raw: Any) -> tuple[str, ...]:
+    """Return unique request-field names, preserving the caller's order."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: tuple[Any, ...] | list[Any] = (raw,)
+    elif isinstance(raw, list | tuple):
+        items = raw
+    else:
+        raise ValueError("unsupported_params must be a sequence of parameter names")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"unsupported_params contains an invalid name: {item!r}")
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
+
+
 @dataclass
 class ProviderConfig:
     """Connection info for an LLM provider plus its catalog of models."""
@@ -524,6 +546,23 @@ class ProviderConfig:
     # most OpenAI-compatible vendors omit usage from streams without it.
     # Disable for relays that reject the ``stream_options`` field.
     stream_usage: bool = True
+    # openai protocol only. Requests use the Responses API as a stateless
+    # stream: ``store`` is false, ``previous_response_id`` is omitted, and the
+    # call always streams. The leading system message becomes ``instructions``;
+    # later system roles are sent as ``developer``. Encrypted reasoning is
+    # included so it can be replayed without server-side response state.
+    # Chat Completions fallback is not used. Which parameters the endpoint
+    # rejects is ``unsupported_params``, not part of this flag.
+    stateless_responses: bool = False
+    # openai protocol only. Request fields, including the same names inside
+    # ``extra_body``, that this endpoint rejects. Hosts name them; harness
+    # does not infer an endpoint or a credential type from the list.
+    unsupported_params: tuple[str, ...] = ()
+    # Optional per-request credential source. When set, the OpenAI client calls
+    # it before each request instead of reusing ``api_key``, so hosts can renew
+    # short-lived credentials without rebuilding agents. ``api_key`` stays
+    # required as the initial credential. Not serialized.
+    api_key_provider: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -534,6 +573,11 @@ class ProviderConfig:
             raise ValueError("ProviderConfig.api_key is required")
         if self.protocol not in ("openai", "anthropic", "bedrock"):
             raise ValueError(f"Unsupported provider protocol: {self.protocol!r}")
+        if not isinstance(self.stateless_responses, bool):
+            raise ValueError("stateless_responses must be a bool")
+        self.unsupported_params = _normalize_unsupported_params(self.unsupported_params)
+        if self.protocol != "openai" and (self.stateless_responses or self.unsupported_params):
+            raise ValueError("stateless_responses and unsupported_params require protocol='openai'")
         if self.protocol == "bedrock" and any(model.native_tool_search for model in self.models):
             raise ValueError("native_tool_search is only supported for openai and anthropic protocols")
         if self.session_header is not None:
@@ -575,6 +619,8 @@ class ProviderConfig:
             "session_header": self.session_header,
             "models": [m.to_dict() for m in self.models],
             "stream_usage": self.stream_usage,
+            "stateless_responses": self.stateless_responses,
+            "unsupported_params": list(self.unsupported_params),
         }
 
     @classmethod
@@ -590,6 +636,8 @@ class ProviderConfig:
             session_header=_optional_session_header(data.get("session_header")),
             models=[ModelConfig.from_dict(m) for m in data.get("models") or []],
             stream_usage=bool(data.get("stream_usage", True)),
+            stateless_responses=bool(data.get("stateless_responses", False)),
+            unsupported_params=_normalize_unsupported_params(data.get("unsupported_params")),
         )
 
 

@@ -536,6 +536,8 @@ class HarnessAgent:
     def clear_thread_model(self, thread_id: str) -> None:
         self._thread_models.pop(thread_id, None)
 
+    _CANCEL_DRAIN_TIMEOUT_S: float = 5.0
+
     async def _iter_until_cancelled(
         self,
         source: AsyncIterator[Any],
@@ -560,20 +562,16 @@ class HarnessAgent:
                 except BaseException:
                     next_task.cancel()
                     cancel_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
                     raise
 
                 if cancel_event.is_set():
                     next_task.cancel()
-                    with contextlib.suppress(
-                        asyncio.CancelledError,
-                        StopAsyncIteration,
-                        Exception,
-                    ):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     cancel_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
@@ -589,8 +587,8 @@ class HarnessAgent:
         finally:
             close = getattr(it, "aclose", None)
             if close is not None:
-                with contextlib.suppress(Exception):
-                    await close()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(close(), timeout=self._CANCEL_DRAIN_TIMEOUT_S)
 
     async def call(
         self,
@@ -662,7 +660,7 @@ class HarnessAgent:
                                 }
                             yield chunk
             finally:
-                if thread_id:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
                     self._cancel_events.pop(thread_id, None)
 
         from octop_harness.observability.logging import logging_scope
@@ -717,12 +715,24 @@ class HarnessAgent:
             if previous_scope and previous_scope != thread_id:
                 self._file_changes.rebind_scope(previous_scope, thread_id)
                 self._file_change_scope_alias[thread_id] = thread_id
-            with session_header_scope(thread_id):
-                async with contextlib.aclosing(resume_stream(thread_id, decisions, config, **options)) as chunks:
-                    async for chunk in chunks:
-                        if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
-                            paused = True
-                        yield chunk
+            cancel_event = asyncio.Event()
+            if thread_id:
+                self._cancel_events[thread_id] = cancel_event
+            try:
+                with session_header_scope(thread_id):
+                    async with contextlib.aclosing(
+                        self._iter_until_cancelled(
+                            resume_stream(thread_id, decisions, config, **options),
+                            cancel_event,
+                        )
+                    ) as chunks:
+                        async for chunk in chunks:
+                            if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
+                                paused = True
+                            yield chunk
+            finally:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
+                    self._cancel_events.pop(thread_id, None)
         if not paused:
             self._hitl_resume_configs.pop(thread_id, None)
 

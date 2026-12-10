@@ -2040,7 +2040,7 @@ wheels = [
 
 [[package]]
 name = "octop-harness"
-version = "1.0.14"
+version = "1.0.15"
 source = { editable = "." }
 dependencies = [
     { name = "deepagents" },
@@ -2057,6 +2057,7 @@ dependencies = [
     { name = "octop-browser" },
     { name = "octop-memory" },
     { name = "pyyaml" },
+    { name = "tzdata" },
 ]
 
 [package.optional-dependencies]
@@ -2201,6 +2202,7 @@ requires-dist = [
     { name = "python-dotenv", marker = "extra == 'cli'", specifier = ">=1.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.0" },
+    { name = "tzdata", specifier = ">=2026.2" },
 ]
 provides-extras = ["cli", "bedrock", "remote-backends", "docker", "opensandbox", "cubesandbox", "cubesandbox-native", "observability", "acp", "desktop", "web-search-all", "object-storage", "all"]
 

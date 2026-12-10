@@ -9,6 +9,7 @@ import logging
 import re
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -210,46 +211,109 @@ def _spec_description_prefix(spec: Any) -> str:
     return raw.strip() if isinstance(raw, str) and raw.strip() else ""
 
 
-async def aload_mcp_tools(configs: dict[str, Any]) -> list[BaseTool]:
-    """Load LangChain tools from MCP server connection specs.
+_HTTP_MCP_TRANSPORTS = frozenset({"streamable_http", "http", "sse"})
 
-    Loads each configured server independently so one unreachable or
-    misconfigured server does not prevent others from registering tools.
 
-    If a spec contains an ``allowed_tools`` list, only tools whose base name
-    (after stripping the ``{server}_`` prefix) matches an entry in that list
-    are kept.  This lets callers restrict the tool surface of remote MCP
-    servers without modifying the server itself.
+@dataclass(frozen=True, slots=True)
+class McpLoadFailure:
+    """Diagnostic summary when loading tools from an MCP server fails."""
+
+    server: str
+    status_code: int | None = None
+    message: str = ""
+
+
+@dataclass(slots=True)
+class McpLoadResult:
+    """Loaded MCP tools together with per-server failure diagnostics."""
+
+    tools: list[BaseTool] = field(default_factory=list)
+    failures: dict[str, McpLoadFailure] = field(default_factory=dict)
+
+
+def _summarize_mcp_exception(exc: BaseException) -> str:
+    """Unwrap nested BaseExceptionGroups to the first leaf error summary."""
+    curr: BaseException = exc
+    while isinstance(curr, BaseExceptionGroup) and curr.exceptions:
+        curr = curr.exceptions[0]
+    detail = str(curr).strip()
+    return f"{type(curr).__name__}: {detail}" if detail else type(curr).__name__
+
+
+def _wrap_httpx_client_factory(
+    base_factory: Callable[..., Any] | None,
+    status_box: list[int | None],
+) -> Callable[..., Any]:
+    """Attach a lightweight response hook to capture HTTP >= 400 status codes.
+
+    The upstream ``mcp`` streamable-HTTP transport often turns 401/403 responses
+    into ``McpError: Session terminated``; observing the raw HTTP status on the
+    client lets callers distinguish auth failures from generic transport errors.
     """
+    from mcp.shared._httpx_utils import create_mcp_http_client
+
+    factory = base_factory or create_mcp_http_client
+
+    async def _on_response(response: Any) -> None:
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int) and code >= 400:
+            status_box[0] = code
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        client = factory(*args, **kwargs)
+        hooks = getattr(client, "event_hooks", None)
+        if isinstance(hooks, dict):
+            existing = list(hooks.get("response") or [])
+            existing.append(_on_response)
+            hooks["response"] = existing
+        return client
+
+    return _wrapped
+
+
+def _prepare_connection_spec(
+    spec: Any,
+    status_box: list[int | None],
+) -> tuple[Any, set[str] | None, dict[str, dict[str, str]]]:
+    """Strip harness metadata and attach transport wrappers for a single spec."""
+    if not isinstance(spec, dict):
+        return spec, None, {}
+    allowed = set(spec["allowed_tools"]) if "allowed_tools" in spec else None
+    tool_arg_aliases: dict[str, dict[str, str]] = {}
+    raw_aliases = spec.get("tool_arg_aliases")
+    if isinstance(raw_aliases, dict):
+        for tool_name, aliases in raw_aliases.items():
+            if isinstance(tool_name, str) and isinstance(aliases, dict):
+                tool_arg_aliases[tool_name] = {
+                    str(alias): str(canonical) for alias, canonical in aliases.items() if str(alias) and str(canonical)
+                }
+    connection_spec = {k: v for k, v in spec.items() if k not in _MCP_SPEC_META_KEYS}
+    transport = str(connection_spec.get("transport") or "").lower()
+    if transport == "stdio":
+        extra = connection_spec.get("env")
+        connection_spec["env"] = merge_host_stdio_env(extra if isinstance(extra, dict) else {})
+    elif transport in _HTTP_MCP_TRANSPORTS:
+        base_factory = connection_spec.get("httpx_client_factory")
+        connection_spec["httpx_client_factory"] = _wrap_httpx_client_factory(
+            base_factory if callable(base_factory) else None,
+            status_box,
+        )
+    return connection_spec, allowed, tool_arg_aliases
+
+
+async def aload_mcp_tools_with_diagnostics(configs: dict[str, Any]) -> McpLoadResult:
+    """Load LangChain tools from MCP server specs and return per-server failures."""
     if not configs:
-        return []
+        return McpLoadResult()
     tools: list[BaseTool] = []
+    failures: dict[str, McpLoadFailure] = {}
     for name, spec in configs.items():
         if not _connection_spec_loadable(spec):
             continue
+        status_box: list[int | None] = [None]
         try:
-            allowed: set[str] | None = None
-            tool_arg_aliases: dict[str, dict[str, str]] = {}
             description_prefix = _spec_description_prefix(spec)
-            connection_spec = spec
-            if isinstance(spec, dict):
-                if "allowed_tools" in spec:
-                    allowed = set(spec["allowed_tools"])
-                raw_aliases = spec.get("tool_arg_aliases")
-                if isinstance(raw_aliases, dict):
-                    for tool_name, aliases in raw_aliases.items():
-                        if isinstance(tool_name, str) and isinstance(aliases, dict):
-                            tool_arg_aliases[tool_name] = {
-                                str(alias): str(canonical)
-                                for alias, canonical in aliases.items()
-                                if str(alias) and str(canonical)
-                            }
-                # Strip Octop/harness meta keys before MultiServerMCPClient sees the spec.
-                connection_spec = {k: v for k, v in spec.items() if k not in _MCP_SPEC_META_KEYS}
-                if str(connection_spec.get("transport") or "").lower() == "stdio":
-                    extra = connection_spec.get("env")
-                    spec_env = extra if isinstance(extra, dict) else {}
-                    connection_spec["env"] = merge_host_stdio_env(spec_env)
+            connection_spec, allowed, tool_arg_aliases = _prepare_connection_spec(spec, status_box)
             client = MultiServerMCPClient({name: connection_spec}, tool_name_prefix=True)
             server_tools = await client.get_tools()
             if allowed is not None:
@@ -262,20 +326,46 @@ async def aload_mcp_tools(configs: dict[str, Any]) -> list[BaseTool]:
                 description_prefix=description_prefix,
             )
             tools.extend(server_tools)
-        except DEFENSIVE_OP_ERRORS:
-            logger.warning(
-                "Failed to load MCP tools from server %r",
-                name,
-                exc_info=True,
-            )
-        except BaseExceptionGroup:
+        except DEFENSIVE_OP_ERRORS as exc:
+            _record_load_failure(failures, name, status_box[0], exc)
+        except BaseExceptionGroup as exc:
             # MCP SSE clients (anyio TaskGroup) wrap httpx errors in ExceptionGroup.
-            logger.warning(
-                "Failed to load MCP tools from server %r",
-                name,
-                exc_info=True,
-            )
-    return tools
+            _record_load_failure(failures, name, status_box[0], exc)
+    return McpLoadResult(tools=tools, failures=failures)
+
+
+def _record_load_failure(
+    failures: dict[str, McpLoadFailure],
+    name: str,
+    status_code: int | None,
+    exc: BaseException,
+) -> None:
+    summary = _summarize_mcp_exception(exc)
+    failures[name] = McpLoadFailure(
+        server=name,
+        status_code=status_code,
+        message=summary,
+    )
+    logger.warning(
+        "Failed to load MCP tools from server %r%s",
+        name,
+        f" (http_status={status_code}): {summary}" if status_code is not None else "",
+        exc_info=True,
+    )
+
+
+async def aload_mcp_tools(configs: dict[str, Any]) -> list[BaseTool]:
+    """Load LangChain tools from MCP server connection specs.
+
+    Loads each configured server independently so one unreachable or
+    misconfigured server does not prevent others from registering tools.
+
+    If a spec contains an ``allowed_tools`` list, only tools whose base name
+    (after stripping the ``{server}_`` prefix) matches an entry in that list
+    are kept.  This lets callers restrict the tool surface of remote MCP
+    servers without modifying the server itself.
+    """
+    return (await aload_mcp_tools_with_diagnostics(configs)).tools
 
 
 def load_mcp_tools(configs: dict[str, Any]) -> list[BaseTool]:
@@ -504,7 +594,10 @@ def _coerce_tool_args_schema(tool: Any) -> None:
 
 
 __all__ = [
+    "McpLoadFailure",
+    "McpLoadResult",
     "aload_mcp_tools",
+    "aload_mcp_tools_with_diagnostics",
     "filter_tools_for_mcp_servers",
     "load_mcp_tools",
     "mcp_args_model",
