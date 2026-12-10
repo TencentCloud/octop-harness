@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
-- 修复火山方舟生图在 Seedream 5.0-pro / 5.5 等不支持组图的模型上因无条件携带 `sequential_image_generation` 而返回 400 的问题；现在仅在模型支持组图且 `count>1` 时发送该参数，多图请求在不支持的模型上直接返回可自纠的校验错误。
+- 修复火山方舟生图在 Seedream 5.5 / 5.0-pro 等不支持组图的模型上因无条件携带 `sequential_image_generation` 而返回 400 的问题；单图请求不再发送该字段，多图请求对已知不支持组图的版本直接返回可自纠的校验错误，接入点 ID 与自定义模型名交由服务端判断。
 
 ## [1.0.15] - 2026-12-09
 

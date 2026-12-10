@@ -23,13 +23,11 @@ from octop_harness.media.models import (
 
 _SEEDREAM_5_MIN_PIXELS = 3_686_400
 _EXPLICIT_IMAGE_SIZE = re.compile(r"^(\d+)[xX](\d+)$")
-# Ark only accepts sequential_image_generation on Seedream 5.0-lite / 4.5 / 4.0.
-# 5.0-pro, 5.5 and newer models reject the field with 400 InvalidParameter.
-_SEQUENTIAL_IMAGE_MODEL_PREFIXES = (
-    "doubao-seedream-4-0",
-    "doubao-seedream-4-5",
-    "doubao-seedream-5-0-lite",
-)
+# Ark only accepts sequential_image_generation on Seedream 4.0 / 4.5 / 5.0-lite.
+# 5.5 and the non-lite 5.0 models reject the field with 400 InvalidParameter.
+# Endpoint IDs (ep-...) and custom model names are left to Ark: they may front
+# any Seedream version, so their capability cannot be inferred from the name.
+_SEQUENTIAL_IMAGE_UNSUPPORTED_PREFIXES = ("doubao-seedream-5-5",)
 
 
 class VolcengineMediaProvider(BearerJsonMediaProvider):
@@ -165,8 +163,8 @@ class VolcengineMediaProvider(BearerJsonMediaProvider):
 
 
 def _sequential_image_fields(model: str, count: int) -> dict[str, Any]:
-    """Build the group-image body fields, rejecting models without group support."""
-    if not _supports_sequential_images(model):
+    """Build the group-image body fields, rejecting models known to lack support."""
+    if _rejects_sequential_images(model):
         raise MediaGenerationError(
             f"{model} returns one image per request; set count=1.",
             code="unsupported_input",
@@ -181,9 +179,11 @@ def _sequential_image_fields(model: str, count: int) -> dict[str, Any]:
     }
 
 
-def _supports_sequential_images(model: str) -> bool:
-    """Return whether the Seedream model accepts sequential_image_generation."""
-    return model.startswith(_SEQUENTIAL_IMAGE_MODEL_PREFIXES)
+def _rejects_sequential_images(model: str) -> bool:
+    """Return whether the model is known to reject sequential_image_generation."""
+    if model.startswith(_SEQUENTIAL_IMAGE_UNSUPPORTED_PREFIXES):
+        return True
+    return model.startswith("doubao-seedream-5-0") and not model.startswith("doubao-seedream-5-0-lite")
 
 
 def _seedream_image_size(model: str, requested: str | None) -> str | None:

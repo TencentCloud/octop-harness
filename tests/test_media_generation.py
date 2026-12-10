@@ -356,10 +356,10 @@ async def test_seedream_5_5_single_image_omits_sequential_generation_flag() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model",
-    # 5-0-pro matches the wide doubao-seedream-5-0 prefix in _seedream_image_size,
-    # but is NOT in the group-image prefix table. Pin that asymmetry: unifying the
-    # two prefix sets would put 5-0-pro back on the 400 InvalidParameter path (#372).
-    ["doubao-seedream-5-5-261028", "doubao-seedream-5-0-pro-260128"],
+    # 5-0-pro / flash match the wide doubao-seedream-5-0 prefix in
+    # _seedream_image_size but reject group images, so the rejection list must
+    # stay narrower than that size check (#372).
+    ["doubao-seedream-5-5-261028", "doubao-seedream-5-0-pro-260128", "doubao-seedream-5-0-flash-260915"],
 )
 async def test_seedream_non_group_models_reject_multiple_images_without_calling_provider(model: str) -> None:
     calls: list[httpx.Request] = []
@@ -376,6 +376,25 @@ async def test_seedream_non_group_models_reject_multiple_images_without_calling_
     assert excinfo.value.code == "unsupported_input"
     assert excinfo.value.category == "validation"
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_seedream_endpoint_id_sends_sequential_generation() -> None:
+    # Endpoint IDs front an unknown model version, so the request goes out and
+    # Ark decides whether the underlying model supports group images.
+    seen_body: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_body.update(json.loads(request.content))
+        return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(_PNG).decode()}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = VolcengineMediaProvider(_media_config(image_model="ep-20260101-abc123"), client=client)
+        await provider.generate_image(ImageGenerationRequest(prompt="a paper crane", count=2))
+
+    assert seen_body["model"] == "ep-20260101-abc123"
+    assert seen_body["sequential_image_generation"] == "auto"
+    assert seen_body["sequential_image_generation_options"] == {"max_images": 2}
 
 
 @pytest.mark.asyncio
