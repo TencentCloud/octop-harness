@@ -2149,8 +2149,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.9.0" },
-    { name = "agent-client-protocol", marker = "extra == 'all'", specifier = ">=0.9.0" },
+    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.9.0,<1" },
+    { name = "agent-client-protocol", marker = "extra == 'all'", specifier = ">=0.9.0,<1" },
     { name = "click", marker = "extra == 'cli'", specifier = ">=8.1" },
     { name = "cos-python-sdk-v5", marker = "extra == 'all'", specifier = ">=1.9" },
     { name = "cos-python-sdk-v5", marker = "extra == 'object-storage'", specifier = ">=1.9" },
@@ -2208,7 +2208,7 @@ provides-extras = ["cli", "bedrock", "remote-backends", "docker", "opensandbox",
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "agent-client-protocol", specifier = ">=0.9.0" },
+    { name = "agent-client-protocol", specifier = ">=0.9.0,<1" },
     { name = "click", specifier = ">=8.1" },
     { name = "langfuse", specifier = ">=4.9.0" },
     { name = "mss", specifier = ">=9.0" },

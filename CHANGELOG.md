@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复新安装时可能选中不兼容的 ACP SDK 1.x，导致向外部智能体发送文本时无法导入 `text_block` 的问题。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
