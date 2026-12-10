@@ -1,6 +1,6 @@
 """cloro web search: live Google results. Requires ``CLORO_API_KEY``.
 
-cloro (https://cloro.dev) loads the live Google results page for a query
+cloro (https://cloro.com) loads the live Google results page for a query
 and country and returns the organic results
 (``POST api.cloro.dev/v1/monitor/google``). Uses ``httpx`` only.
 """
