@@ -16,9 +16,9 @@
   category: command_injection
   severity: HIGH
   patterns:
-    - "\\brm\\b"
-    - "\\bdel\\b"
-    - "\\bRemove-Item\\b"
+    - "(?<![\\w=])rm(?![\\w=]|\\s*=)"
+    - "(?<![\\w=])del(?![\\w=]|\\s*=)"
+    - "(?<![\\w=])Remove-Item(?![\\w=]|\\s*=)"
   exclude_patterns:
     - "^\\s*#"
   description: "Shell command contains 'rm' which may cause data loss"
@@ -31,7 +31,7 @@
   category: command_injection
   severity: HIGH
   patterns:
-    - "\\bmv\\b"
+    - "(?<![\\w=])mv(?![\\w=]|\\s*=)"
   description: "Shell command contains 'mv' which may move or overwrite files unexpectedly"
   remediation: "Confirm with the user before moving or renaming files"
 
