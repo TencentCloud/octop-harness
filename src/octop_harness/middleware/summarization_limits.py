@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain_core.exceptions import ContextOverflowError
+from langchain_core.messages import AIMessage, ToolMessage
 
 logger = logging.getLogger(__name__)
 
@@ -82,18 +83,7 @@ def harden_summarization_middleware(mw: Any) -> Any:
 
 
 def _install_cutoff_fallback(mw: Any) -> None:
-    """Keep the summary plus the recent tail when ``cutoff_index`` is past the list.
-
-    deepagents returns only the summary in that case. The stored index drifts
-    after compaction rewrites the message list, and every later turn then sees
-    the same summary. ``cutoff_index == len(messages)`` still means the whole
-    list was summarized and is left unchanged.
-
-    Events written by deepagents 0.7.35+ and ``/compact`` also carry
-    ``cutoff_message_id``. When that message is still in the list, deepagents
-    locates the cutoff by id and returns the exact slice, so the index-based
-    approximation below is skipped.
-    """
+    """Keep compacted history usable when a cutoff drifts or splits a tool batch."""
     original = getattr(mw, "_apply_event_to_messages", None)
     if not callable(original) or getattr(mw, "_octop_cutoff_fallback", False):
         return
@@ -103,32 +93,85 @@ def _install_cutoff_fallback(mw: Any) -> None:
         return _apply_with_cutoff_fallback(original, messages, event)
 
     mw._apply_event_to_messages = _apply_event_to_messages
+    compute = getattr(mw, "_compute_state_cutoff", None)
+    if callable(compute):
+
+        def _compute_state_cutoff(event: Any, effective_cutoff: int, messages: Any = None) -> int:
+            # The next summary must translate its effective index using the
+            # same boundary that produced the effective message list.
+            if isinstance(event, dict) and messages is not None:
+                cutoff = _resolve_cutoff(messages, event)
+                if isinstance(cutoff, int):
+                    event = _align_tool_cutoff(messages, event, cutoff)
+            return compute(event, effective_cutoff, messages)  # type: ignore[no-any-return]
+
+        mw._compute_state_cutoff = _compute_state_cutoff
+
+
+def _resolve_cutoff(messages: list[Any], event: dict[str, Any]) -> int | None:
+    cutoff_id = event.get("cutoff_message_id")
+    if cutoff_id:
+        for index, message in enumerate(messages):
+            if getattr(message, "id", None) == cutoff_id:
+                return index
+    stored_index = event.get("cutoff_index")
+    return stored_index if isinstance(stored_index, int) and not isinstance(stored_index, bool) else None
+
+
+def _align_tool_cutoff(messages: list[Any], event: dict[str, Any], cutoff: int) -> dict[str, Any]:
+    """Move a cutoff inside a tool batch to a boundary with no dangling results."""
+    if not 0 <= cutoff < len(messages) or not isinstance(messages[cutoff], ToolMessage):
+        return event
+
+    start = cutoff
+    while start > 0 and isinstance(messages[start - 1], ToolMessage):
+        start -= 1
+    end = cutoff + 1
+    while end < len(messages) and isinstance(messages[end], ToolMessage):
+        end += 1
+
+    caller = messages[start - 1] if start else None
+    results = [message.tool_call_id for message in messages[start:end]]
+    # Keep the whole exchange if all results still have their declaring call.
+    # Otherwise skip just the leading invalid batch; the stored history is untouched.
+    if isinstance(caller, AIMessage) and sorted(call["id"] or "" for call in caller.tool_calls) == sorted(results):
+        aligned = start - 1
+    else:
+        aligned = end
+
+    # Match deepagents' ID-drift correction before replacing the cutoff with
+    # an absolute index, so old reasoning is not restored and new reasoning
+    # is not stripped. A re-included caller also predates the summary.
+    created_at = event.get("created_at_index")
+    stored_cutoff = event.get("cutoff_index")
+    reasoning_boundary = created_at if isinstance(created_at, int) else cutoff
+    if isinstance(created_at, int) and isinstance(stored_cutoff, int):
+        reasoning_boundary += cutoff - stored_cutoff
+    return {
+        **event,
+        "cutoff_index": aligned,
+        "cutoff_message_id": None,
+        "created_at_index": max(cutoff, reasoning_boundary),
+    }
 
 
 def _apply_with_cutoff_fallback(original: Callable[..., list[Any]], messages: Any, event: Any) -> list[Any]:
-    if not isinstance(event, dict):
-        return original(messages, event)
-    try:
-        summary_msg = event["summary_message"]
-        cutoff_idx = event["cutoff_index"]
-    except (KeyError, TypeError):
+    if not isinstance(event, dict) or "summary_message" not in event or "cutoff_index" not in event:
         return original(messages, event)
     message_list = list(messages)
-    cutoff_id = event.get("cutoff_message_id")
-    if cutoff_id and any(getattr(message, "id", None) == cutoff_id for message in message_list):
+    cutoff = _resolve_cutoff(message_list, event)
+    if cutoff is None:
         return original(messages, event)
-    if isinstance(cutoff_idx, int) and not isinstance(cutoff_idx, bool) and cutoff_idx > len(message_list):
+    if cutoff > len(message_list):
         kept = _recent_messages(message_list, summary_fallback_keep())
         logger.warning(
             "Summarization cutoff_index %d exceeds message count %d; keeping summary plus %d recent messages",
-            cutoff_idx,
+            cutoff,
             len(message_list),
             len(kept),
         )
-        if not kept:
-            return [summary_msg]
-        return [summary_msg, *kept]
-    return original(messages, event)
+        return [event["summary_message"], *kept]
+    return original(message_list, _align_tool_cutoff(message_list, event, cutoff))
 
 
 def _recent_messages(messages: list[Any], keep: int) -> list[Any]:

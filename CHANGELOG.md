@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复上下文压缩切断工具调用与结果，导致长会话无法继续的问题（#371）。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
