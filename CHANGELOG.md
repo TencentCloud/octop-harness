@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 修复
 
 - 再次套用安全策略时保留调用方已经挂上的审批 `when`，以及策略名单之外的工具。会话级放行不会在注册智能体时被全局策略清掉。
+- 修复火山方舟生图在 Seedream 5.0-pro / 5.5 等不支持组图的模型上因无条件携带 `sequential_image_generation` 而返回 400 的问题；现在仅在模型支持组图且 `count>1` 时发送该参数，多图请求在不支持的模型上直接返回可自纠的校验错误。
 
 ## [1.0.14] - 2026-12-02
 
