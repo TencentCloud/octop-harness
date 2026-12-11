@@ -40,7 +40,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
 from .utils import (
@@ -197,6 +197,10 @@ def _is_host_root_path(path: Path) -> bool:
         return False
 
 
+def _is_fs_root(path: PurePath) -> bool:
+    return path.parent == path
+
+
 def _virtual_key_under_mount(local: Path, backend: object) -> str | None:
     """Map a workspace-local path to a virtual ``/…`` key, or ``None`` if outside mount."""
     if not _backend_virtual_mode(backend):
@@ -204,6 +208,13 @@ def _virtual_key_under_mount(local: Path, backend: object) -> str | None:
     cwd = _backend_cwd(backend)
     if cwd is None:
         return str(local)
+    if _is_fs_root(cwd):
+        from deepagents.backends import FilesystemBackend
+
+        target, _ = _resolve_composite_target(backend, "/")
+        # Local filesystems consume mount-relative keys; relays retain host anchors.
+        if not isinstance(target, FilesystemBackend):
+            return "/" + local.as_posix().lstrip("/")
     try:
         rel = local.relative_to(cwd)
     except ValueError:
