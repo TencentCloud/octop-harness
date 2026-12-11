@@ -71,6 +71,7 @@ _BUILTIN_TYPES: frozenset[str] = frozenset(
         "docker",  # agent-scoped Docker sandbox ([docker] extra)
         "cubesandbox",  # remote CubeSandbox ([cubesandbox] extra)
         "opensandbox",  # remote OpenSandbox ([opensandbox] extra)
+        "floo",  # remote Floo sandbox ([floo] extra)
     },
 )
 
@@ -195,6 +196,8 @@ def resolve_backend(
         return _build_opensandbox(kwargs)
     if backend_type == "cubesandbox":
         return _build_cubesandbox(kwargs)
+    if backend_type == "floo":
+        return _build_floo(kwargs)
     # Unreachable: ``backend_type`` was already validated against ``_BUILTIN_TYPES``.
     raise AssertionError(f"unhandled backend type {backend_type!r}")  # pragma: no cover
 
@@ -460,8 +463,9 @@ def spec_supports_execution(spec: Any) -> bool:
 
     Mirrors the deepagents rule: a ``composite`` spec delegates to its
     ``default`` sub-spec (routes are ignored, as in ``CompositeBackend``), and
-    ``local_shell`` / ``docker`` / ``opensandbox`` / ``cubesandbox`` are the shell-capable builtins. Pre-built
-    backend instances are inspected directly.
+    ``local_shell`` / ``docker`` / ``opensandbox`` / ``cubesandbox`` / ``floo``
+    are the shell-capable builtins. Pre-built backend instances are inspected
+    directly.
     """
     if spec is None:
         spec = DEFAULT_BACKEND_SPEC
@@ -477,7 +481,7 @@ def spec_supports_execution(spec: Any) -> bool:
     if spec.get("type") == "composite":
         default = spec.get("default")
         return default is not None and spec_supports_execution(default)
-    return spec.get("type") in {"local_shell", "docker", "opensandbox", "cubesandbox"}
+    return spec.get("type") in {"local_shell", "docker", "opensandbox", "cubesandbox", "floo"}
 
 
 def _looks_like_backend_instance(obj: Any) -> bool:
@@ -601,6 +605,18 @@ def _build_opensandbox(kwargs: dict[str, Any]) -> BackendProtocol:
     from octop_harness.backends.opensandbox_sandbox import OpenSandbox
 
     return OpenSandbox(**kwargs)
+
+
+def _build_floo(kwargs: dict[str, Any]) -> BackendProtocol:
+    """Remote Floo sandbox (optional ``[floo]`` extra).
+
+    Creates a sandbox on construct; ``close()`` terminates it. File tools and
+    ``execute`` run through the official ``floo-sandbox`` SDK, authenticated
+    by ``FLOO_API_KEY`` (or ``api_key`` in the spec).
+    """
+    from octop_harness.backends.floo_sandbox import FlooSandbox
+
+    return FlooSandbox(**kwargs)
 
 
 def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:

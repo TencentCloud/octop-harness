@@ -64,6 +64,7 @@ remote-backends = [
 ]
 docker = ["docker>=7.0"]
 opensandbox = ["opensandbox>=0.1.16,<1.2"]
+floo = ["floo-sandbox>=0.2"]
 cubesandbox = ["e2b>=2.64,<3"]
 cubesandbox-native = ["cubesandbox>=0.8,<0.9"]
 observability = ["langfuse>=4.9.0"]
@@ -246,6 +247,8 @@ module = [
     "docker.*",
     "opensandbox",
     "opensandbox.*",
+    "floo_sandbox",
+    "floo_sandbox.*",
     "mss.*",
     "langchain_tavily.*",
     "langchain_community.*",
