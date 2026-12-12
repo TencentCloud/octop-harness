@@ -61,6 +61,7 @@ from octop_harness.backends.utils import (
     sandbox_stat_file,
 )
 from octop_harness.runtime_env import load_dotenv_path, parse_env_text, resolve_docker_execute_env
+from octop_harness.turn_extensions import resolve_turn_extensions_env
 
 logger = logging.getLogger(__name__)
 
@@ -541,7 +542,7 @@ class DockerSandbox(BaseSandbox):
                 self._container.id,
                 cmd=["bash", "-lc", command],
                 workdir=self._workspace_root,
-                environment=self._resolve_execute_env(),
+                environment=resolve_turn_extensions_env(self._resolve_execute_env()),
             )["Id"]
         except self._docker.errors.APIError as exc:
             return ExecuteResponse(

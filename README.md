@@ -340,6 +340,52 @@ Hosts must derive the ceiling from trusted authorization data. Custom tools and
 precompiled subagents remain responsible for operations they perform internally.
 Tool permissions do not remove private memory already included in model context.
 
+### Request-scoped JSON extensions
+
+A consuming host or tool can attach any JSON value to one turn. The consumer owns the
+schema, interprets the value, and constructs the request; harness only transports the
+snapshot, without tenant authorization or automatic header mapping.
+
+```python
+from octop_harness import ChatRequest, OCTOP_EXTENSIONS_CONFIG_KEY
+
+request = ChatRequest(
+    messages="Run the reporting skill",
+    configurable={
+        OCTOP_EXTENSIONS_CONFIG_KEY: {"workflow": "demo", "nested": [1, None, True]},
+    },
+)
+```
+
+An in-process tool reads a deep copy with `current_extensions()`. Both a missing key
+and an explicit JSON `null` return `None`; mutating the returned object does not alter
+the turn snapshot.
+
+```python
+from octop_harness import current_extensions
+
+extensions = current_extensions()
+```
+
+Every local, bubblewrap, or Docker script execution receives its own compact UTF-8
+JSON snapshot in `OCTOP_EXTENSIONS_JSON`, after static environment and workspace
+`.env` merging. A script can decode it as follows:
+
+```python
+import json
+import os
+
+raw = os.environ.get("OCTOP_EXTENSIONS_JSON")
+extensions = None if raw is None else json.loads(raw)
+```
+
+A missing key removes any inherited or static variable with that name. An explicit
+`null` instead supplies the string `"null"`, which `json.loads` converts to `None`.
+Objects, arrays, strings, numbers, booleans, and empty objects are otherwise preserved.
+Concurrent executions do not share their dynamically merged environment. Do not put
+secrets in extensions: script environments are visible to the child process and may
+be exposed by process diagnostics.
+
 ### Progressive tool loading
 
 Large, low-frequency tool sets can be hidden until the model needs them. The
