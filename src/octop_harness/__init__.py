@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     )
     from octop_harness.protocols.langgraph import AgentEventType
     from octop_harness.providers import ModelPreset, ProviderPreset
+    from octop_harness.turn_extensions import OCTOP_EXTENSIONS_CONFIG_KEY, OCTOP_EXTENSIONS_ENV, current_extensions
     from octop_harness.usage import AuxUsageEvent
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -48,6 +49,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_protocol": ("octop_harness.protocols", "resolve_protocol"),
     "AgentEventType": ("octop_harness.protocols.langgraph", "AgentEventType"),
     "AuxUsageEvent": ("octop_harness.usage", "AuxUsageEvent"),
+    "OCTOP_EXTENSIONS_CONFIG_KEY": ("octop_harness.turn_extensions", "OCTOP_EXTENSIONS_CONFIG_KEY"),
+    "OCTOP_EXTENSIONS_ENV": ("octop_harness.turn_extensions", "OCTOP_EXTENSIONS_ENV"),
+    "current_extensions": ("octop_harness.turn_extensions", "current_extensions"),
     "SecurityPolicy": ("octop_harness.security.models", "SecurityPolicy"),
 }
 
@@ -61,6 +65,8 @@ def __getattr__(name: str) -> object:  # pragma: no cover - thin re-export shim
 
 
 __all__ = [
+    "OCTOP_EXTENSIONS_CONFIG_KEY",
+    "OCTOP_EXTENSIONS_ENV",
     "AgentEntry",
     "AgentEventType",
     "AuxUsageEvent",
@@ -79,6 +85,7 @@ __all__ = [
     "ProviderPreset",
     "SecurityPolicy",
     "__version__",
+    "current_extensions",
     "current_log_file",
     "default_log_dir",
     "init_workspace",
