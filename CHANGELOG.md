@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复 Docker 沙箱命令超时后 exec 启动的进程及其子进程未被终止、可能耗尽容器 PID 上限的问题；清理失败改记 warning 日志（#357）。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
