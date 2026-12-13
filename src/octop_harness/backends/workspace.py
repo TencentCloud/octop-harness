@@ -40,7 +40,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from .utils import (
@@ -1148,6 +1148,50 @@ class BackendWorkspace:
                 if data is not None:
                     return data
         return None
+
+    def download_bytes_capped(self, path: str, max_bytes: int = 50 * 1024 * 1024) -> bytes | None:
+        """Read a workspace-relative regular file. The maximum payload is 50 MiB."""
+        from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
+
+        from octop_harness.backends.bounded import download_bytes_capped, read_workspace_file
+
+        if type(max_bytes) is not int or not 0 <= max_bytes <= 50 * 1024 * 1024:
+            raise ValueError("max_bytes must be between 0 and 50 MiB")
+        path = path.strip().replace("\\", "/")
+        for candidate in self._read_fragments(path):
+            relative = PureWindowsPath(candidate)
+            if (
+                not relative.parts
+                or relative.anchor
+                or ".." in relative.parts
+                or ":" in candidate
+                or candidate.startswith("~")
+                or any(PureWindowsPath(part).is_reserved() for part in relative.parts)
+            ):
+                raise ValueError("expected a workspace-relative file path")
+            fragment = relative.as_posix()
+            backend = self._backend
+            if isinstance(backend, CompositeBackend):
+                child, key = backend._get_backend_and_key("/" + fragment)
+                if child is not backend.default or key != "/" + fragment:
+                    raise PermissionError("path belongs to a separately mounted resource")
+                backend = backend.default
+            if isinstance(backend, (FilesystemBackend, LocalShellBackend)) and not getattr(
+                backend, "sandbox_fs", False
+            ):
+                data = read_workspace_file(self._workspace_dir, fragment, max_bytes)
+            elif is_cloud_storage_backend(backend):
+                key = remote_workspace_virtual_root(self._workspace_dir) + "/" + fragment
+                data = download_bytes_capped(backend, key, max_bytes, wire_limit=max_bytes)
+            else:
+                raise NotImplementedError("backend does not support bounded workspace reads")
+            if data is not None:
+                return data
+        return None
+
+    async def adownload_bytes_capped(self, path: str, max_bytes: int = 50 * 1024 * 1024) -> bytes | None:
+        """Async version of download_bytes_capped."""
+        return await asyncio.to_thread(self.download_bytes_capped, path, max_bytes)
 
     def list_dir(self, path: str = ".") -> list[Any] | None:
         key = self._backend_storage_key(path)
