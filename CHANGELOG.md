@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 模型调用支持无状态 Responses API、动态凭证和过滤服务端不支持的参数。
 - 新增 `on_aux_usage` 回调，可统计后台模型调用用量。
 - ACP 审批卡展示命令和路径，宿主可用 `is_readonly_shell_command` 识别简单的只读命令。
+- 新增有界二进制下载：`BackendWorkspace.download_bytes_capped` / `adownload_bytes_capped` 与 `octop_harness.backends.download_bytes_capped` 覆盖本地、composite 与 S3/COS/OSS/OBS/PostgreSQL 存储，超限在缓冲完整对象前抛出 `DownloadTooLargeError`，不支持的传输直接拒绝，不回退到完整下载。
 
 ### 修复
 

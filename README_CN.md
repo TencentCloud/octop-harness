@@ -275,6 +275,12 @@ make all              # 格式化 + 类型检查 + 测试
 
 
 
+## 有界二进制下载
+
+`BackendWorkspace.download_bytes_capped(path, max_bytes)` 及异步版本 `adownload_bytes_capped` 在读取过程中限制字节数。`octop_harness.backends.download_bytes_capped` 还支持 composite、S3/COS/OSS/OBS/PostgreSQL；云端 FileData JSON 在解码前按最多六倍预算加 64 KiB 元数据限流，解码后再检查实际文件字节。超限抛出 `DownloadTooLargeError`，未支持的传输在下载前抛出 `NotImplementedError`，不会退回完整下载。
+
+桌面端传入工作区相对文件名。默认及最大预算为 50 MiB，存储表示和返回内容都必须在预算内；带编码的云端对象可能提前达到上限。文件不存在时返回 None。
+
 ## 🤝 贡献
 
 1. Fork 本仓库
