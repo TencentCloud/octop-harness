@@ -387,9 +387,12 @@ class HarnessLocalShellBackend(LocalShellBackend):
         # Decode explicitly instead of passing ``text=True``: see
         # :func:`decode_child_output` for why the locale code page is wrong.
         assert proc is not None
+        # ``communicate()`` reaps the process, so ``returncode`` is set here.
+        returncode = proc.returncode
+        assert returncode is not None
         decoded = subprocess.CompletedProcess(
             command,
-            proc.returncode,
+            returncode,
             decode_child_output(stdout),
             decode_child_output(stderr),
         )

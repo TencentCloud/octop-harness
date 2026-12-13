@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -67,5 +68,13 @@ def test_timeout_kills_grandchild_processes(tmp_path: Path) -> None:
 
     assert resp.exit_code == 124
     pid = int(marker.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    # killpg orphans the grandchild; PID 1 reaps it asynchronously, so poll
+    # briefly until the pid is gone instead of asserting a single instant.
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"grandchild {pid} still alive after timeout")
