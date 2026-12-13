@@ -126,6 +126,16 @@ def _strip_relative_prefix(fragment: str) -> str:
     return fragment
 
 
+def _is_windows_absolute_path(path: str) -> bool:
+    """Return ``True`` for a Windows drive-letter absolute path.
+
+    Recognizes both ``C:/…`` and ``C:\\…`` forms (any drive letter). These are
+    absolute on Windows hosts but do not start with ``/``, so callers that only
+    test for a POSIX leading slash would otherwise misclassify them as relative.
+    """
+    return len(path) >= 3 and path[0].isalpha() and path[1] == ":" and path[2] in ("/", "\\")
+
+
 def normalize_system_files_path(value: str | Path | None) -> str:
     """Return a workspace-relative system-files prefix, or ``\"\"`` for workspace root."""
     if value is None:
@@ -621,7 +631,7 @@ class BackendWorkspace:
         s = str(path)
         if s.startswith("~"):
             return str(Path(s).expanduser().resolve())
-        if s.startswith("/"):
+        if s.startswith("/") or _is_windows_absolute_path(s):
             mapped = apply_system_files_prefix(s.replace("\\", "/"), self._system_files_path)
             return self._resolve_absolute_path(mapped)
         fragment = self._stored_relative(s)
@@ -678,7 +688,7 @@ class BackendWorkspace:
         s = str(path).strip()
         if s.startswith("~"):
             return self._remap_remote_absolute(str(Path(s).expanduser().resolve()))
-        if s.startswith("/"):
+        if s.startswith("/") or _is_windows_absolute_path(s):
             mapped = apply_system_files_prefix(s.replace("\\", "/"), self._system_files_path)
             return self._remap_remote_absolute(mapped)
 
