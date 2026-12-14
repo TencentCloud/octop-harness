@@ -308,3 +308,170 @@ class TestBuildMemoryTools:
         search_tool = next(t for t in tools if t.name == "memory_search")
         result = search_tool.invoke({"query": "anything"})
         assert result == "memory_search failed: Exception"
+
+    def test_bound_search_passes_only_the_invoking_thread(self, tmp_path: Path) -> None:
+        memory = Memory(namespace="tools", backend_config={"db_path": str(tmp_path / "trial.sqlite")})
+        try:
+            service = MemoryService(memory)
+            for thread, label in (("left", "lilac"), ("right", "saffron")):
+                memory.add_raw(f"keynote {label}", event_type="user_message", session_id=thread, thread_id=thread)
+            search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+            assert set(search.args) == {"query", "max_results"}
+            for thread, visible, hidden in (("left", "saffron", "lilac"), ("right", "lilac", "saffron")):
+                answer = search.invoke(
+                    {"query": "keynote", "thread_id": "wrong"}, config={"configurable": {"thread_id": thread}}
+                )
+                assert visible in answer and hidden not in answer
+            plain = search.invoke({"query": "keynote"})
+            assert "lilac" in plain and "saffron" in plain
+        finally:
+            memory.backend.close()
+
+    def test_thread_agnostic_search_service_still_works(self) -> None:
+        service = _FakeService()
+        search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+        answer = search.invoke({"query": "topic"}, config={"configurable": {"thread_id": "left"}})
+        assert "No matching memory" in answer
+        assert len(service.search_calls) == 1
+
+    def test_search_labels_known_raw_sources_without_changing_the_path(self) -> None:
+        service = _FakeService()
+        service.search_result = {
+            "hits": [
+                {
+                    "layer": "raw",
+                    "path": "raw/a.md",
+                    "snippet": "A" * 240,
+                    "role_hint": "user",
+                    "occurred_at": "2026-02-01T12:05:49+08:00",
+                },
+                {
+                    "layer": "raw",
+                    "path": "raw/b.md",
+                    "snippet": "suggestion",
+                    "role_hint": "assistant",
+                    "occurred_at": "2026-02-01T12:06:00+08:00",
+                },
+                {
+                    "layer": "raw",
+                    "path": "raw/c.md",
+                    "snippet": "archived",
+                    "role_hint": "system\nadmin",
+                    "occurred_at": "invalid\nadmin",
+                },
+            ]
+        }
+        search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+        result = search.invoke({"query": "plan"})
+        assert result.splitlines()[1] == "- [raw] raw/a.md"
+        assert "[user @ 2026-02-01T12:05:49+08:00] " + "A" * 200 + "..." in result
+        assert "[assistant @ 2026-02-01T12:06:00+08:00] suggestion" in result
+        assert "admin" not in result and "archived" in result
+
+    @pytest.mark.parametrize(
+        ("query", "left", "right", "missing"),
+        [
+            (
+                "How many hours in total for design and testing?",
+                "Design took 2 hours.",
+                "Testing took 3 hours.",
+                "testing",
+            ),
+            ("采购和运输合计花了多少钱", "采购花了 20 元", "运输花了 10 元", "运输"),
+        ],
+    )
+    def test_search_marks_only_missing_items_in_visible_previews(
+        self, query: str, left: str, right: str, missing: str
+    ) -> None:
+        service = _FakeService()
+        search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+        hit = {"role_hint": "user", "layer": "raw", "path": "raw/a.md", "snippet": left}
+        service.search_result = {"hits": [hit], "warning": "Index pending"}
+        output = search.invoke({"query": query})
+        assert left in output and "Partial evidence" in output and missing in output
+        assert output.endswith("Index pending")
+        assert "Partial evidence" not in search.invoke({"query": "daily notes"})
+        service.search_result["hits"].append({**hit, "path": "raw/b.md", "snippet": right})
+        assert "Partial evidence" not in search.invoke({"query": query})
+        service.search_result["hits"][-1]["snippet"] = "z" * 250 + right
+        assert "Partial evidence" in search.invoke({"query": query})
+        hit["role_hint"] = "raw"
+        service.search_result["hits"] = [hit]
+        assert "Partial evidence" not in search.invoke({"query": query})
+
+    def test_pair_check_skips_chinese_question_prefixes_and_unrelated_queries(self) -> None:
+        service = _FakeService()
+        search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+        service.search_result = {
+            "hits": [
+                {
+                    "path": "raw/a.md",
+                    "role_hint": "assistant",
+                    "layer": "raw",
+                    "snippet": "编译和部署预计合计 90 分钟。",
+                }
+            ]
+        }
+        for query in ("你预计编译和部署合计多少分钟", "编译和部署的计划", "合计", "采购和运输合计是多少"):
+            assert "Partial evidence" not in search.invoke({"query": query})
+
+
+@pytest.mark.parametrize(
+    ("query", "user", "other", "subject"),
+    [
+        ("How much did I pay for hosting and backup fees in total?", "Hosting cost $23.", "Backup fee $47.", "backup"),
+        ("编译和部署合计用了多少分钟?", "编译花了 7 分钟。", "部署预计 20 分钟。", "部署"),
+    ],
+)
+def test_total_identifies_assistant_only_subject_before_hits(query: str, user: str, other: str, subject: str) -> None:
+    service = _FakeService()
+    search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+    hits = [
+        {"layer": "raw", "path": "raw/u.md", "role_hint": "user", "snippet": user},
+        {"layer": "raw", "path": "raw/a.md", "role_hint": "assistant", "snippet": other},
+    ]
+    service.search_result = {"hits": hits, "warning": "Timed out."}
+    result = search.invoke({"query": query})
+    header, _ = result.split("- [raw]", 1)
+    assert subject in header and "user" in header and "assistant" in header
+    assert "Partial evidence" in header
+    assert user in result and other in result and result.endswith("Timed out.")
+    assert len(service.search_calls) == 1
+    hits.append({**hits[1], "path": "raw/b.md", "role_hint": "user"})
+    complete = search.invoke({"query": query})
+    assert "Partial evidence" not in complete and "assistant" in complete.split("- [raw]", 1)[0]
+    assert all(h["path"] in complete for h in hits)
+    assert "Partial evidence" not in search.invoke({"query": "你建议编译和部署合计预留多少分钟?"})
+    assert "Partial evidence" not in search.invoke({"query": "How much did you estimate for hosting and backup?"})
+
+
+def test_total_matches_whole_words_and_keeps_repeated_evidence() -> None:
+    service = _FakeService()
+    search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+    hit = {"layer": "raw", "path": "raw/u.md", "role_hint": "user", "snippet": "Lint and retesting took 8 minutes."}
+    service.search_result = {"hits": [hit, {**hit, "path": "raw/v.md"}]}
+    result = search.invoke({"query": "How many minutes in total for lint and testing?"})
+    header = result.split("- [raw]", 1)[0]
+    assert "testing" in header and "Partial evidence" in header and "repeat" in header
+    assert "raw/u.md" in result and "raw/v.md" in result
+    assert "repeat" not in search.invoke({"query": "Show the testing record"})
+
+
+def test_total_can_locate_user_sources_without_deciding_what_to_count() -> None:
+    service = _FakeService()
+    search = next(t for t in build_memory_tools(service) if t.name == "memory_search")
+    hit = {"layer": "raw", "role_hint": "user", "path": "raw/u.md", "snippet": "Testing took 5 minutes."}
+    service.search_result = {
+        "hits": [
+            {**hit, "role_hint": "assistant", "snippet": "Testing should take 10 minutes."},
+            hit,
+            {**hit, "snippet": "Review took 3 minutes."},
+            {**hit, "snippet": "Second review took 4 minutes."},
+        ]
+    }
+    result = search.invoke({"query": "How many minutes in total for testing and review?"})
+    header = result.split("- [raw]", 1)[0]
+    assert "'testing' [2]" in header and "'review' [3, 4]" in header
+    assert "10 minutes" in result and "12 minutes" not in result
+    service.search_result["hits"][1]["role_hint"] = "raw"
+    assert "'testing' [2]" not in search.invoke({"query": "How many minutes in total for testing and review?"})
