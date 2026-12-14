@@ -27,8 +27,11 @@ import inspect
 import json
 import logging
 import re
+from collections.abc import Callable
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool, tool
 
 if TYPE_CHECKING:
@@ -112,6 +115,126 @@ def _format_memory_get(result: object, *, path: str, start: int | None) -> str:
     return content if isinstance(content, str) else str(result)
 
 
+def _preview(text: str) -> str:
+    """Keep the host preview budget separate from its source label."""
+    line = text.replace("\n", " ")
+    return line[:200] + "..." if len(line) > 200 else line
+
+
+def _raw_attribution(role: object, timestamp: object) -> str:
+    """Render only known speaker labels and a validated recording time."""
+    if not isinstance(role, str) or role not in {"user", "assistant", "tool"}:
+        return ""
+    if isinstance(timestamp, str) and "T" in timestamp:
+        try:
+            recorded = datetime.fromisoformat(timestamp)
+        except ValueError:
+            pass
+        else:
+            return f"[{role} @ {recorded.isoformat(timespec='seconds')}] "
+    return f"[{role}] "
+
+
+# Check only explicit pairs in the visible previews. A match is never
+# proof that an amount was paid, or that the history is complete.
+_TOTAL_PAIR = re.compile(
+    r"(?:how (?:many|much) |.{0,45}\btotal )[^?\n]{0,64}?\b(?:for|on|of) "
+    r"([a-z-]{2,32}) and ([a-z-]{2,32})(?: (?:fees?|costs?))?(?: in total)?[?.! ]*",
+    re.I,
+)
+_HAN_PAIR = re.compile(r"([㐀-鿿]{2,12})[和与及]([㐀-鿿]{2,12}?)(?:一共|合计|总计|总共|加起来).{0,40}")
+_PROPOSAL = re.compile(
+    r"\b(?:you|estimate[ds]?|suggest(?:ed)?|budget|plan(?:ned)?|forecast)\b|你|预计|估计|预估|建议|计划|预算|预留", re.I
+)
+
+
+def _total_note(query: str, previews: list[tuple[str, str]]) -> str:
+    """Describe gaps in displayed text without asserting that a payment or event happened."""
+    pair = _TOTAL_PAIR.fullmatch(query.strip()) or _HAN_PAIR.fullmatch(query.strip())
+    if not pair or _PROPOSAL.search(query) or not any(role for role, _ in previews):
+        return ""
+
+    first, second = pair.groups()
+    # A user reporting actuals and an assistant discussing a possible cost
+    # are separate sources. Keep unclassified facts eligible, including atoms.
+    evidence = [text for role, text in previews if role != "assistant"]
+
+    def mentions(subject: str, text: str) -> bool:
+        if pair.re is _HAN_PAIR:
+            return subject in text
+        return bool(re.search(r"\b" + re.escape(subject) + r"\b", text, re.I))
+
+    left = any(mentions(first, text) for text in evidence)
+    right = any(mentions(second, text) for text in evidence)
+    if not (left or right):
+        return ""
+    # A question prefix may be attached to the first subject.
+    if pair.re is _HAN_PAIR and not left and any(first[-2:] in text for text in evidence):
+        return ""
+
+    notes = []
+    if left != right:
+        missing = second if left else first
+        scope = " outside assistant messages" if len(evidence) < len(previews) else ""
+        notes.append(
+            f"Partial evidence. No match for '{missing}'{scope} in these previews. "
+            "Check the missing item separately. Without both values, report the total as unknown."
+        )
+    else:
+        # These are positions among displayed hits, including any preceding
+        # atoms. Only a labeled user turn can become a user reference.
+        references = []
+        for subject in (first, second):
+            positions = [i for i, (role, text) in enumerate(previews, 1) if role == "user" and mentions(subject, text)]
+            if positions:
+                references.append(f"'{subject}' {positions}")
+        if len(references) == 2:
+            notes.append("User mentions by hit number: " + ", ".join(references) + ". Check each value before adding.")
+    if len(evidence) < len(previews):
+        notes.append("Keep assistant suggestions separate from user reports. Do not add them to actuals.")
+    if len(set(evidence)) < len(evidence):
+        notes.append("Identical previews may repeat one event. Check the sources before counting twice.")
+    return " ".join(notes)
+
+
+def _format_hits(query: str, hits: list[dict[str, str]], warning: object) -> str:
+    """Keep citations and flag incomplete coverage of explicit pairs."""
+    lines: list[str] = []
+    previews: list[tuple[str, str]] = []
+    for h in hits:
+        path = h.get("path", "?")
+        layer = h.get("layer") or "?"
+        snippet = (h.get("snippet") or "").strip()
+        if layer == "raw":
+            snippet = _strip_raw_images(snippet).strip()
+            if not snippet:
+                continue
+        attribution = _raw_attribution(h.get("role_hint"), h.get("occurred_at")) if layer == "raw" else ""
+        preview = _preview(snippet)
+        previews.append((h["role_hint"] if attribution else "", preview))
+        lines.append(f"- [{layer}] {path}\n  {attribution}{preview}")
+    if not lines:
+        return str(warning or "No matching memory entries. (empty)")
+    if note := _total_note(query, previews):
+        lines.insert(0, note)
+    if warning:
+        lines.append(str(warning))
+    return "Memory hits:\n" + "\n".join(lines)
+
+
+def _accepts_keyword(method: Callable[..., object], name: str) -> bool:
+    """Check once when binding tools, including older service implementations."""
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD))
+        for p in parameters.values()
+    )
+
+
 def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
     """Build :class:`MemoryService`-backed LLM tools.
 
@@ -119,7 +242,8 @@ def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
 
     * ``memory_search(query, max_results)`` — ranked hits across
       atom / entity_page / raw. Each hit carries a virtual ``path`` you
-      can pass to ``memory_get``.
+      can pass to ``memory_get``. If supported, search receives the
+      invoking thread from the runtime, outside the model's arguments.
     * ``memory_get(path, start, lines)`` — resolve a virtual path to its
       source markdown excerpt.
 
@@ -129,26 +253,30 @@ def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
     Args:
         service: A :class:`MemoryService` to bind the tools to.
     """
-    save_parameters = inspect.signature(service.save).parameters
-    supports_kind = "kind" in save_parameters or any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in save_parameters.values()
-    )
+    supports_kind = _accepts_keyword(service.save, "kind")
+    supports_thread = _accepts_keyword(service.search, "thread_id")
 
     @tool
-    def memory_search(query: str, max_results: int = 5) -> str:
+    def memory_search(query: str, config: RunnableConfig, max_results: int = 5) -> str:
         """Search the agent's memory across atoms, entity pages, raw events.
 
         Use this when the user references something that happened in a
         previous turn or session, or asks about a fact / preference /
         decision they expect the agent to remember. Raw hits show their text;
-        image-only hits are skipped.
+        image-only hits are skipped. A raw label identifies the speaker and
+        recording time when available. Distinguish user statements from
+        suggestions. A recording time may differ from the event date.
 
         Args:
             query: Natural-language search query.
             max_results: Cap on returned hits (default 5, max ~20).
         """
         try:
-            result = service.search(query, max_results=max_results)
+            thread_id = config.get("configurable", {}).get("thread_id")
+            if supports_thread and isinstance(thread_id, str) and thread_id.strip():
+                result = service.search(query, max_results=max_results, thread_id=thread_id)
+            else:
+                result = service.search(query, max_results=max_results)
         except Exception as exc:  # pragma: no cover - storage / ranker / model fault; pylint: disable=broad-except
             logger.warning("memory_search failed: %s", exc, exc_info=True)
             return f"memory_search failed: {exc.__class__.__name__}"
@@ -159,24 +287,7 @@ def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
                 return str(warning)
             empty_reason = result.get("empty_reason") if isinstance(result, dict) else None
             return f"No matching memory entries. ({empty_reason or 'empty'})"
-        lines: list[str] = []
-        for h in hits:
-            path = h.get("path", "?")
-            layer = h.get("layer") or "?"
-            snippet = (h.get("snippet") or "").strip()
-            if layer == "raw":
-                snippet = _strip_raw_images(snippet).strip()
-                if not snippet:
-                    continue
-            snippet = snippet.replace("\n", " ")
-            if len(snippet) > 200:
-                snippet = snippet[:200] + "..."
-            lines.append(f"- [{layer}] {path}\n  {snippet}")
-        if not lines:
-            return str(warning or "No matching memory entries. (empty)")
-        if warning:
-            lines.append(str(warning))
-        return "Memory hits:\n" + "\n".join(lines)
+        return _format_hits(query, hits, warning)
 
     @tool
     def memory_get(path: str, start: int | None = None, lines: int | None = None) -> str:

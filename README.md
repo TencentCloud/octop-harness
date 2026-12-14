@@ -122,6 +122,8 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
   dependency declarations remain on the existing release until a supporting release exists.
   Historical facts are unchanged and saving a Task does not schedule a reminder.
   `memory_search` / `memory_get` retrieve additional history.
+- For follow-ups such as “What is its port?”, `memory_search` forwards the runtime thread ID to services that support it. They can resolve the reference and exclude raw messages from this thread. This adds no model argument. Standalone calls and older services still work.
+- When the memory service provides a speaker, raw previews label user statements, assistant suggestions and tool output. The timestamp shows when the turn was recorded. Use `memory_get` on the same path for the full message. For supported two-item totals, check the user mentions by their position in the hit list. A missing term, an assistant-only mention or identical previews can trigger a reminder to verify the sources. These checks depend on the query wording. Read the original messages before counting repeated costs.
   CI checks released-library compatibility separately from the classified-save
   source contract pinned to the companion memory PR revision.
 - Eligible conversation content is captured as **L0 raw events**, then distilled asynchronously into **L2 atoms** (`AtomCard`s) and **L3 entity pages**. Runtime failures are excluded; normal troubleshooting knowledge and explicit remember requests remain eligible.
