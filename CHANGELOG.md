@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复上下文压缩后，保留消息中的旧用量可能导致下一轮重复生成摘要、延迟回复的问题。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增

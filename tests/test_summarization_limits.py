@@ -258,6 +258,78 @@ def _real_summarization_middleware() -> Any:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_prefix", [False, True])
+async def test_auto_compaction_ignores_usage_from_before_the_summary(drop_prefix: bool) -> None:
+    """A retained reply can still report a full window after a successful compact."""
+    from unittest.mock import AsyncMock
+
+    from langchain.agents.middleware import ModelRequest, ModelResponse
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    mw = harden_summarization_middleware(_real_summarization_middleware())
+    model = mw._lc_helper.model
+    reply = AIMessage(
+        content="answer",
+        id="answer",
+        response_metadata={"model_provider": model._get_ls_params()["ls_provider"]},
+        usage_metadata={"input_tokens": 84_000, "output_tokens": 2_000, "total_tokens": 86_000},
+    )
+    # Above the 10% keep budget, well below the 85% trigger.
+    kept = HumanMessage(content="word" * 12_000, id="kept")
+    messages = [HumanMessage(content="old", id="old"), kept, reply, HumanMessage(content="next", id="next")]
+    event = {
+        "summary_message": HumanMessage(content="summary"),
+        "cutoff_index": 1,
+        "cutoff_message_id": kept.id,
+        "created_at_index": 3,
+    }
+    if drop_prefix:
+        messages = messages[1:]
+    state = {"messages": messages, "_summarization_event": event}
+    request = ModelRequest(model=model, messages=messages, state=state)
+    handler = AsyncMock(return_value=ModelResponse(result=[AIMessage(content="ok")]))
+    mw._aoffload_to_backend = AsyncMock(return_value="/history.md")
+    mw._acreate_summary = AsyncMock(return_value="unnecessary summary")
+
+    await mw.awrap_model_call(request, handler)
+
+    mw._acreate_summary.assert_not_awaited()
+    mw._aoffload_to_backend.assert_not_awaited()
+    handler.assert_awaited_once()
+    sent = handler.await_args.args[0].messages
+    assert [m.content for m in sent] == ["summary", kept.content, "answer", "next"]
+    assert reply.usage_metadata["total_tokens"] == 86_000
+    assert messages[-2] is reply
+    # Real growth must still trigger compaction, even immediately after a summary.
+    assert mw._should_summarize(sent, 85_000)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        # The prefix was removed. The id now anchors one retained message at index zero.
+        pytest.param({"cutoff_index": 2, "cutoff_message_id": "kept", "created_at_index": 3}, id="new-reply"),
+        pytest.param({"cutoff_index": 0, "cutoff_message_id": "kept"}, id="legacy-event"),
+        pytest.param({"cutoff_index": 0, "cutoff_message_id": "gone", "created_at_index": 2}, id="missing-anchor"),
+    ],
+)
+def test_auto_compaction_preserves_usage_unless_known_to_predate_summary(boundary: dict[str, Any]) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    mw = harden_summarization_middleware(_real_summarization_middleware())
+    reply = AIMessage(
+        content="new reply",
+        response_metadata={"model_provider": mw._lc_helper.model._get_ls_params()["ls_provider"]},
+        usage_metadata={"input_tokens": 90_000, "output_tokens": 1, "total_tokens": 90_001},
+    )
+    messages = [HumanMessage(content="kept", id="kept"), reply, HumanMessage(content="next")]
+    event = {"summary_message": HumanMessage(content="summary"), **boundary}
+    effective = mw._apply_event_to_messages(messages, event)
+    assert mw._should_summarize(effective, 100)
+    assert mw._should_summarize(messages, 100)
+
+
 def test_policy_overrides_trigger_keep_trim_and_argument_truncation(tmp_path: Path) -> None:
     config = HarnessAgentConfig(
         workspace_dir=tmp_path,
