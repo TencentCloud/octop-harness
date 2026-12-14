@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 主对话模型请求包含当前本地日期、星期和时区，不再依赖模型先调用时间工具。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
