@@ -178,9 +178,7 @@ class E2BCompatSandbox(BaseSandbox):
             identity = dict(metadata)
             if normalized_scope == "user":
                 identity.pop("octop_agent", None)
-            resolved_lock_dsn = (
-                lock_dsn or os.environ.get("OCTOP_E2B_COMPAT_LOCK_DSN") or ""
-            ).strip() or None
+            resolved_lock_dsn = (lock_dsn or os.environ.get("OCTOP_E2B_COMPAT_LOCK_DSN") or "").strip() or None
             lock_ctx = (
                 _pg_creation_lock(resolved_lock_dsn, identity)
                 if resolved_lock_dsn
@@ -192,15 +190,11 @@ class E2BCompatSandbox(BaseSandbox):
                     self._attach(existing)
                     return
                 if reuse_only:
-                    raise E2BCompatSandboxMissingError(
-                        "No E2B-compatible sandbox exists for this Octop workspace"
-                    )
+                    raise E2BCompatSandboxMissingError("No E2B-compatible sandbox exists for this Octop workspace")
                 self._attach(self._create(template, timeout, metadata, auto_pause=auto_pause))
         else:
             if reuse_only:
-                raise ValueError(
-                    "reuse_only requires persistent lifecycle with octop_user and octop_agent"
-                )
+                raise ValueError("reuse_only requires persistent lifecycle with octop_user and octop_agent")
             self._attach(self._create(template, timeout, None, auto_pause=False))
 
     @staticmethod
@@ -282,11 +276,7 @@ class E2BCompatSandbox(BaseSandbox):
                         candidates.append(str(item.sandbox_id))
         else:
             for item in listed:
-                meta = (
-                    item.get("metadata")
-                    if isinstance(item, dict)
-                    else getattr(item, "metadata", None)
-                ) or {}
+                meta = (item.get("metadata") if isinstance(item, dict) else getattr(item, "metadata", None)) or {}
                 if all(meta.get(key) == value for key, value in identity.items()):
                     sid = (
                         item.get("sandbox_id") or item.get("sandboxID")
@@ -296,9 +286,7 @@ class E2BCompatSandbox(BaseSandbox):
                     if sid:
                         candidates.append(str(sid))
         if len(candidates) > 1:
-            raise RuntimeError(
-                "Multiple E2B-compatible sandbox instances match this Octop workspace"
-            )
+            raise RuntimeError("Multiple E2B-compatible sandbox instances match this Octop workspace")
         if not candidates:
             return None
         try:
@@ -378,12 +366,8 @@ class E2BCompatSandbox(BaseSandbox):
             return None
         return sandbox_read_bytes_range(self, target, offset=offset, max_bytes=max_bytes)
 
-    async def aread_bytes_range(
-        self, path: str, *, offset: int = 0, max_bytes: int
-    ) -> bytes | None:
-        return await asyncio.to_thread(
-            lambda: self.read_bytes_range(path, offset=offset, max_bytes=max_bytes)
-        )
+    async def aread_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        return await asyncio.to_thread(lambda: self.read_bytes_range(path, offset=offset, max_bytes=max_bytes))
 
     def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
         """Read up to *limit* UTF-8 characters from a sandbox file without full-file loads."""
@@ -455,11 +439,7 @@ class E2BCompatSandbox(BaseSandbox):
             try:
                 content = bytes(fs.read(str(target), format="bytes"))
             except Exception as exc:
-                responses.append(
-                    FileDownloadResponse(
-                        path=path, content=None, error=self._file_error(target, exc)
-                    )
-                )
+                responses.append(FileDownloadResponse(path=path, content=None, error=self._file_error(target, exc)))
             else:
                 responses.append(FileDownloadResponse(path=path, content=content))
         return responses
@@ -554,12 +534,7 @@ class E2BCompatSandbox(BaseSandbox):
         ):
             return dataclasses.replace(entry, path=virtual)
         replace = getattr(entry, "_replace", None)
-        if (
-            isinstance(entry, tuple)
-            and hasattr(entry, "_fields")
-            and "path" in entry._fields
-            and callable(replace)
-        ):
+        if isinstance(entry, tuple) and hasattr(entry, "_fields") and "path" in entry._fields and callable(replace):
             return replace(path=virtual)
         entry.path = virtual
         return entry
@@ -577,9 +552,7 @@ class E2BCompatSandbox(BaseSandbox):
         new_string: str,
         replace_all: bool = False,
     ) -> Any:
-        return super().edit(
-            self._map_path(file_path), old_string, new_string, replace_all=replace_all
-        )
+        return super().edit(self._map_path(file_path), old_string, new_string, replace_all=replace_all)
 
     def delete(self, file_path: str) -> Any:
         return super().delete(self._map_path(file_path))
@@ -695,9 +668,7 @@ def e2b_compat_backend_from_spec(spec: dict[str, Any]) -> E2BCompatSandbox:
     command_timeout_raw = spec.get("command_timeout")
     return E2BCompatSandbox(
         template=cast(str | None, spec.get("template")),
-        timeout=int(timeout_raw)
-        if isinstance(timeout_raw, int) and not isinstance(timeout_raw, bool)
-        else 300,
+        timeout=int(timeout_raw) if isinstance(timeout_raw, int) and not isinstance(timeout_raw, bool) else 300,
         command_timeout=(
             int(command_timeout_raw)
             if isinstance(command_timeout_raw, int) and not isinstance(command_timeout_raw, bool)
