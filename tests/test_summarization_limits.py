@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from langchain_core.exceptions import ContextOverflowError
+from langchain_core.messages import HumanMessage
 
 from octop_harness.config import HarnessAgentConfig
 from octop_harness.middleware.summarization_limits import (
@@ -240,14 +241,14 @@ def test_stale_index_with_missing_message_id_still_keeps_recent_messages(monkeyp
     assert result[-1] is messages[-1]
 
 
-def _real_summarization_middleware() -> Any:
+def _real_summarization_middleware(max_input_tokens: int = 100_000) -> Any:
     from deepagents.backends import StateBackend
     from deepagents.middleware.summarization import SummarizationMiddleware
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
 
     model = FakeMessagesListChatModel(responses=[AIMessage(content="ok")])
-    model.profile = {"max_input_tokens": 100_000}
+    model.profile = {"max_input_tokens": max_input_tokens}
     return SummarizationMiddleware(
         model=model,
         backend=StateBackend(),
@@ -273,6 +274,46 @@ def test_policy_overrides_trigger_keep_trim_and_argument_truncation(tmp_path: Pa
     assert mw._lc_helper.trim_tokens_to_summarize == 3000
     assert mw._truncate_args_trigger == ("fraction", 0.5)
     assert mw._truncate_args_keep == ("fraction", 0.2)
+
+
+def test_default_policy_triggers_on_fraction_or_absolute_tokens(tmp_path: Path) -> None:
+    wide = _real_summarization_middleware(1_000_000)
+    apply_summarization_policy(wide, HarnessAgentConfig(workspace_dir=tmp_path))
+    clauses = wide._lc_helper._trigger_clauses
+    assert {"fraction": 0.80} in clauses
+    assert {"tokens": 200_000} in clauses
+    assert wide._truncate_args_trigger == ("fraction", 0.80)
+    probe = [HumanMessage(content="x")]
+    assert wide._lc_helper._should_summarize(probe, 120_000) is False
+    assert wide._lc_helper._should_summarize(probe, 200_000) is True
+
+    small = _real_summarization_middleware(100_000)
+    apply_summarization_policy(small, HarnessAgentConfig(workspace_dir=tmp_path))
+    assert small._lc_helper._should_summarize(probe, 80_000) is True
+
+
+def test_default_keep_caps_large_windows_and_respects_small_ones(tmp_path: Path) -> None:
+    body = "x" * 4_000
+    messages = [HumanMessage(content=body) for _ in range(40)]
+
+    wide = _real_summarization_middleware(1_000_000)
+    apply_summarization_policy(wide, HarnessAgentConfig(workspace_dir=tmp_path))
+    wide_cutoff = wide._determine_cutoff_index(messages)
+    assert wide_cutoff > 0
+    assert wide._lc_helper._partial_token_counter(messages[wide_cutoff:]) <= 15_000
+
+    narrow = _real_summarization_middleware(32_000)
+    apply_summarization_policy(narrow, HarnessAgentConfig(workspace_dir=tmp_path))
+    narrow_cutoff = narrow._determine_cutoff_index(messages)
+    assert narrow._lc_helper._partial_token_counter(messages[narrow_cutoff:]) <= 3_200
+
+    explicit = _real_summarization_middleware(1_000_000)
+    apply_summarization_policy(
+        explicit,
+        HarnessAgentConfig(workspace_dir=tmp_path, summarization_keep=("fraction", 0.10)),
+    )
+    # 40k tokens of history is under 10% of a 1M window, so an explicit keep does not cap at 15k.
+    assert explicit._determine_cutoff_index(messages) == 0
 
 
 def test_disabling_clears_the_auto_trigger_and_keeps_the_middleware(tmp_path: Path) -> None:
