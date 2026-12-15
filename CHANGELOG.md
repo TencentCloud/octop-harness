@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- Windows 根挂载虚拟工作区向 relay 生成存储 key 时保留盘符与 UNC 前缀，同时保持本地文件系统的挂载相对 key。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
