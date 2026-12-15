@@ -70,6 +70,7 @@ _BUILTIN_TYPES: frozenset[str] = frozenset(
         "obs",  # Huawei Cloud OBS (uses official esdk-obs-python)
         "docker",  # agent-scoped Docker sandbox ([docker] extra)
         "cubesandbox",  # remote CubeSandbox ([cubesandbox] extra)
+        "e2b_compat",  # remote E2B-compatible sandbox ([e2b_compat] extra)
         "opensandbox",  # remote OpenSandbox ([opensandbox] extra)
     },
 )
@@ -195,6 +196,8 @@ def resolve_backend(
         return _build_opensandbox(kwargs)
     if backend_type == "cubesandbox":
         return _build_cubesandbox(kwargs)
+    if backend_type == "e2b_compat":
+        return _build_e2b_compat(kwargs)
     # Unreachable: ``backend_type`` was already validated against ``_BUILTIN_TYPES``.
     raise AssertionError(f"unhandled backend type {backend_type!r}")  # pragma: no cover
 
@@ -460,7 +463,8 @@ def spec_supports_execution(spec: Any) -> bool:
 
     Mirrors the deepagents rule: a ``composite`` spec delegates to its
     ``default`` sub-spec (routes are ignored, as in ``CompositeBackend``), and
-    ``local_shell`` / ``docker`` / ``opensandbox`` / ``cubesandbox`` are the shell-capable builtins. Pre-built
+    ``local_shell`` / ``docker`` / ``opensandbox`` / ``cubesandbox`` / ``e2b_compat`` are the
+    shell-capable builtins. Pre-built
     backend instances are inspected directly.
     """
     if spec is None:
@@ -477,7 +481,7 @@ def spec_supports_execution(spec: Any) -> bool:
     if spec.get("type") == "composite":
         default = spec.get("default")
         return default is not None and spec_supports_execution(default)
-    return spec.get("type") in {"local_shell", "docker", "opensandbox", "cubesandbox"}
+    return spec.get("type") in {"local_shell", "docker", "opensandbox", "cubesandbox", "e2b_compat"}
 
 
 def _looks_like_backend_instance(obj: Any) -> bool:
@@ -639,11 +643,19 @@ def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:
     return CubeSandbox(**spec)
 
 
+def _build_e2b_compat(kwargs: dict[str, Any]) -> BackendProtocol:
+    """Build a remote E2B-compatible sandbox using its optional ``[e2b_compat]`` extra."""
+    from octop_harness.backends.e2b_compat_sandbox import e2b_compat_backend_from_spec
+
+    return e2b_compat_backend_from_spec(kwargs)
+
+
 __all__ = [
     "DEFAULT_BACKEND_SPEC",
     "BackendWorkspace",
     "BubbledLocalShellBackend",
     "CubeSandbox",
+    "E2BCompatSandbox",
     "HarnessLocalShellBackend",
     "MountedCompositeBackend",
     "ProbeResult",
@@ -656,6 +668,7 @@ __all__ = [
 
 from octop_harness.backends.bwrap_shell import BubbledLocalShellBackend
 from octop_harness.backends.cube_sandbox import CubeSandbox
+from octop_harness.backends.e2b_compat_sandbox import E2BCompatSandbox
 from octop_harness.backends.local_shell import HarnessLocalShellBackend
 from octop_harness.backends.probe import ProbeResult, probe_backend
 from octop_harness.backends.s3_backend import cos_spec_to_s3_compat
