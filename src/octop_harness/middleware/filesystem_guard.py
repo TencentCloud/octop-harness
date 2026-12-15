@@ -482,6 +482,8 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
     ``read_file``, …), not arbitrary tool ValueErrors.
     """
 
+    SUPPORTS_TURN_WORKSPACE_CWD = True
+
     def __init__(
         self,
         permissions: list[FilesystemPermission] | None = None,
@@ -516,10 +518,48 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             return False
         return bool(getattr(backend, "sandbox_fs", False) or getattr(backend, "virtual_tool_root", False))
 
+    def _turn_workspace_cwd(self) -> str | None:
+        """Return turn-scoped ``workspace_cwd`` from LangGraph ``configurable`` when compatible."""
+        backend = self._execution_backend()
+        if backend is not None and (
+            getattr(backend, "sandbox_fs", False)
+            or isinstance(getattr(backend, "sandbox_workspace_dir", None), str)
+        ):
+            return None
+        try:
+            from langgraph.config import get_config
+
+            cfg = get_config()
+        except Exception:
+            return None
+        configurable = cfg.get("configurable") if isinstance(cfg, dict) else None
+        raw = configurable.get("workspace_cwd") if isinstance(configurable, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        cleaned = raw.strip()
+        if not self._uses_virtual_tool_root():
+            return cleaned.replace("\\", "/")
+        return self._virtual_root_subpath(cleaned)
+
+    def _virtual_root_subpath(self, host_path: str) -> str | None:
+        if not self._root_dir:
+            return None
+        try:
+            rel = Path(host_path).expanduser().resolve().relative_to(
+                Path(self._root_dir).expanduser().resolve()
+            )
+        except (OSError, ValueError):
+            return None
+        text = rel.as_posix()
+        return "/" if text in {"", "."} else f"/{text}"
+
     def _relative_root(self) -> str:
         guest_workspace = getattr(self._execution_backend(), "sandbox_workspace_dir", None)
         if isinstance(guest_workspace, str):
             return guest_workspace
+        turn_cwd = self._turn_workspace_cwd()
+        if turn_cwd is not None:
+            return turn_cwd
         if self._uses_virtual_tool_root():
             return "/"
         return str(self._workspace_dir or ".")
@@ -597,18 +637,22 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         if base == "execute":
             cwd = args.pop("cwd", None)
             if cwd is None:
-                return request
-            if not isinstance(cwd, str) or not cwd.strip():
-                return ToolMessage(
-                    content="Error: execute cwd must be a non-empty path.",
-                    name=tool_name or "execute",
-                    tool_call_id=call_id,
-                    status="error",
-                )
-            resolved_cwd = cwd.strip()
-            if not _is_absolute_path(resolved_cwd):
-                resolved_cwd = _relative_to_base(resolved_cwd, self._relative_root())
-            resolved_cwd = self._shell_cwd(resolved_cwd)
+                turn_cwd = self._turn_workspace_cwd()
+                if turn_cwd is None:
+                    return request
+                resolved_cwd = self._shell_cwd(turn_cwd)
+            else:
+                if not isinstance(cwd, str) or not cwd.strip():
+                    return ToolMessage(
+                        content="Error: execute cwd must be a non-empty path.",
+                        name=tool_name or "execute",
+                        tool_call_id=call_id,
+                        status="error",
+                    )
+                resolved_cwd = cwd.strip()
+                if not _is_absolute_path(resolved_cwd):
+                    resolved_cwd = _relative_to_base(resolved_cwd, self._relative_root())
+                resolved_cwd = self._shell_cwd(resolved_cwd)
             command = args.get("command")
             if not isinstance(command, str):
                 return ToolMessage(
@@ -637,7 +681,11 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             if (
                 key is None
                 and base in {"glob", "grep"}
-                and (self._workspace_dir is not None or self._uses_virtual_tool_root())
+                and (
+                    self._workspace_dir is not None
+                    or self._uses_virtual_tool_root()
+                    or self._turn_workspace_cwd() is not None
+                )
             ):
                 key = "path"
                 args[key] = self._relative_root()

@@ -412,3 +412,86 @@ def test_blocks_ls_on_macos_private_etc_alias() -> None:
     )
     assert reason is not None
     assert "permission denied" in reason
+
+
+def _capture_tool(
+    mw: FilesystemGuardMiddleware, name: str, args: dict[str, object], call_id: str
+) -> dict[str, object]:
+    seen: dict[str, object] = {}
+    req = ToolCallRequest(
+        tool_call={"name": name, "args": args, "id": call_id},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
+
+    def _handler(item: ToolCallRequest) -> ToolMessage:
+        seen.update(item.tool_call["args"])
+        return ToolMessage(content="ok", tool_call_id=call_id)
+
+    mw.wrap_tool_call(req, _handler)
+    return seen
+
+
+def test_turn_workspace_cwd_overrides_relative_paths_and_execute_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "langgraph.config.get_config",
+        lambda: {"configurable": {"workspace_cwd": "/Users/dev/my-project"}},
+    )
+    mw = FilesystemGuardMiddleware(workspace_dir="/agent/home")
+    assert mw.SUPPORTS_TURN_WORKSPACE_CWD is True
+
+    # Relative read_file resolves against workspace_cwd
+    assert _capture_tool(mw, "read_file", {"file_path": "src/app.py"}, "c1") == {
+        "file_path": "/Users/dev/my-project/src/app.py"
+    }
+
+    # Absolute path to Agent Home inbound/ remains untouched
+    assert _capture_tool(mw, "read_file", {"file_path": "/agent/home/inbound/doc.pdf"}, "c2") == {
+        "file_path": "/agent/home/inbound/doc.pdf"
+    }
+
+    # Omitted glob root defaults to workspace_cwd
+    assert _capture_tool(mw, "glob", {"pattern": "**/*.ts"}, "c3") == {
+        "pattern": "**/*.ts",
+        "path": "/Users/dev/my-project",
+    }
+
+    # execute without explicit cwd runs inside workspace_cwd
+    assert _capture_tool(mw, "execute", {"command": "git status"}, "c4") == {
+        "command": "cd -- /Users/dev/my-project && git status"
+    }
+
+    # execute with explicit cwd still wins
+    assert _capture_tool(mw, "execute", {"command": "ls", "cwd": "/tmp"}, "c5") == {
+        "command": "cd -- /tmp && ls"
+    }
+
+
+def test_turn_workspace_cwd_ignored_for_sandbox_fs_and_mapped_for_bwrap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "jail"
+    proj = root / "repos" / "app"
+    proj.mkdir(parents=True)
+    monkeypatch.setattr(
+        "langgraph.config.get_config",
+        lambda: {"configurable": {"workspace_cwd": str(proj)}},
+    )
+
+    sandbox_ws = SimpleNamespace(
+        backend=SimpleNamespace(sandbox_fs=True, sandbox_workspace_dir="/workspace")
+    )
+    mw_sandbox = FilesystemGuardMiddleware(workspace_dir="/agent/home", workspace=sandbox_ws)  # type: ignore[arg-type]
+    assert mw_sandbox._relative_root() == "/workspace"
+
+    bwrap_ws = SimpleNamespace(backend=SimpleNamespace(virtual_tool_root=True))
+    mw_bwrap = FilesystemGuardMiddleware(
+        root_dir=root,
+        workspace_dir="/.octop/workspaces/agent1",
+        workspace=bwrap_ws,  # type: ignore[arg-type]
+    )
+    assert mw_bwrap._relative_root() == "/repos/app"

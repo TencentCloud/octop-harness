@@ -359,3 +359,28 @@ def test_protocol_keeps_stored_managed_tools_off_the_live_channel() -> None:
         }
     )
     assert [event["type"] for event in events] == ["state_update"]
+
+
+async def test_managed_graph_honors_turn_workspace_cwd(tmp_path: Any) -> None:
+    seen_cwds: list[str] = []
+
+    class _CwdService:
+        async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+            seen_cwds.append(str(kwargs.get("cwd")))
+            await kwargs["on_message"]({"type": "text_delta", "text": "done"}, False)
+            return {"status": "completed", "event": None}
+
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    graph = build_managed_graph(
+        runner="opencode",
+        acp_config=None,  # type: ignore[arg-type]
+        cwd=str(tmp_path),
+        checkpointer=InMemorySaver(),
+        service=_CwdService(),
+    )
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="hi")]},
+        {"configurable": {"thread_id": "t-cwd", "workspace_cwd": str(project_dir)}},
+    )
+    assert seen_cwds == [str(project_dir)]
