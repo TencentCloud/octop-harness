@@ -825,9 +825,9 @@ class HarnessAgentConfig:
     media_offload_min_bytes: int = 4 * 1024  # skip blocks below this size
     media_offload_dir: str = ".media-cache"  # root-relative fragment or complete storage path
 
-    # Automatic conversation compaction. ``None`` keeps deepagents' defaults
-    # (85% of the context window to trigger, 10% kept, when the model profile
-    # exposes ``max_input_tokens``). ``summarization_enabled=False`` turns off
+    # Automatic conversation compaction. ``None`` uses the harness default:
+    # trigger at 80% of the window or 200k tokens, whichever comes first, and
+    # keep the smaller of 10% and 15k tokens. ``summarization_enabled=False`` turns off
     # that trigger and tool-argument truncation. The middleware stays installed
     # so ``/compact`` and a real context-window overflow can still summarize,
     # and an earlier summary stays applied on later turns.
