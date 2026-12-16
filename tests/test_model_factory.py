@@ -164,7 +164,9 @@ class TestBuildChatModel:
         model = ModelConfig(id="gpt-X")
         instance = build_chat_model(provider, model)
         assert isinstance(instance, ChatOpenAI)
-        assert type(instance).__name__ == "_ReasoningAwareChatOpenAI"
+        # The stream watchdog wraps the reasoning-aware subclass, so either
+        # class name satisfies this contract (watchdog off -> base name).
+        assert type(instance).__name__ in {"_ReasoningAwareChatOpenAI", "_WatchdogChatModel"}
 
     def test_anthropic_protocol_invokes_chat_anthropic(self) -> None:
         provider = ProviderConfig(
