@@ -5,8 +5,8 @@ deepagents auto-summarizes when fraction/token thresholds are hit. Slash
 for the auto trigger and without starting a new thread.
 
 Force policy is intentionally **more aggressive** than auto-compaction:
-auto keeps ~10% of the window; ``/compact`` keeps a small recent message
-tail so users see a clear drop in model context.
+auto keeps about 10% of the window (capped at 15k tokens); ``/compact``
+keeps only the last user turn and shortens large tool results in that turn.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, cast
 
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.runnables.config import RunnableConfig, var_child_runnable_config
 
 from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
@@ -31,12 +32,16 @@ from octop_harness.middleware.memory_recall import replay_recall_snapshots
 
 logger = logging.getLogger(__name__)
 
-# Keep the last N messages after a manual /compact (auto uses ~10% fraction).
+# Historical message-count keep. Manual /compact now keeps the last user turn
+# instead. The constant stays so older callers and tests can still import it.
 FORCE_KEEP_MESSAGES = 6
-# Need enough effective history before a forced compact is worthwhile.
-MIN_EFFECTIVE_MESSAGES = FORCE_KEEP_MESSAGES + 2
+# One older exchange plus the last turn is enough to be worth a summary.
+MIN_EFFECTIVE_MESSAGES = 3
 # Avoid "summarized 1 message" no-ops that feel broken.
 MIN_SUMMARIZE_MESSAGES = 2
+# Kept tool results longer than this are replaced with a short note. The full
+# text is written into the conversation history file first.
+TOOL_RESULT_CHAR_LIMIT = 2_000
 
 
 @dataclass(frozen=True)
@@ -127,7 +132,7 @@ def _build_force_summarization_middleware(model: Any, backend: Any) -> Any:
         SummarizationMiddleware(
             model=model,
             backend=backend,
-            # Auto-trigger unused for force; keep is intentionally tighter than auto.
+            # Cutoff is computed by ``_last_turn_cutoff``; this keep is unused.
             trigger=defaults["trigger"],
             keep=("messages", FORCE_KEEP_MESSAGES),
             token_counter=count_tokens_with_recall,
@@ -159,7 +164,8 @@ def _force_policy(mw: Any, model: Any) -> Iterator[Any]:
     old_keep = helper.keep
     old_model = helper.model
     old_summary = helper._summary_model
-    helper.keep = ("messages", FORCE_KEEP_MESSAGES)
+    # Do not retune keep. Cutoff is the last user turn, and the auto keep cap
+    # keys off the default fraction still stored here.
     helper.model = model
     bind_retry = getattr(model, "with_retry", None)
     helper._summary_model = bind_retry() if callable(bind_retry) else model
@@ -196,7 +202,8 @@ def _partition_for_force(
     if len(effective) < MIN_EFFECTIVE_MESSAGES:
         return CompactResult(ok=False, reason="nothing_to_compact")
 
-    cutoff = force_mw._determine_cutoff_index(effective)
+    cutoff = _last_turn_cutoff(effective)
+    cutoff = _safe_cutoff(force_mw, effective, cutoff)
     if cutoff <= 0:
         return CompactResult(ok=False, reason="nothing_to_compact")
 
@@ -206,11 +213,68 @@ def _partition_for_force(
     return to_summarize, preserved, cutoff
 
 
+def _last_turn_cutoff(messages: list[Any]) -> int:
+    """Index of the last real user message. Everything before it is summarized."""
+    last_human = 0
+    found = False
+    for index, message in enumerate(messages):
+        if not isinstance(message, HumanMessage):
+            continue
+        source = (getattr(message, "additional_kwargs", None) or {}).get("lc_source")
+        if source == "summarization":
+            continue
+        last_human = index
+        found = True
+    if not found:
+        return 0
+    return last_human
+
+
+def _safe_cutoff(mw: Any, messages: list[Any], cutoff: int) -> int:
+    """Do not split an assistant tool call from its tool results."""
+    helper = getattr(mw, "_lc_helper", None)
+    finder = getattr(helper, "_find_safe_cutoff_point", None)
+    if not callable(finder) or cutoff <= 0 or cutoff >= len(messages):
+        return cutoff
+    return int(finder(messages, cutoff))
+
+
+def _long_kept_tools(preserved: list[Any]) -> list[Any]:
+    return [
+        message
+        for message in preserved
+        if isinstance(message, ToolMessage)
+        and len(message_content_text(getattr(message, "content", ""))) > TOOL_RESULT_CHAR_LIMIT
+    ]
+
+
+def _shorten_kept_tools(preserved: list[Any], path: str) -> tuple[list[Any], list[Any], int]:
+    """Replace oversized kept tool results with a note. Return updates for the checkpoint."""
+    note = (
+        "[compact] Tool result shortened to save context. "
+        f"Full output is in {path}. Re-read the source if you still need it."
+    )
+    updated: list[Any] = []
+    rewritten: list[Any] = []
+    removed = 0
+    for message in preserved:
+        text = message_content_text(getattr(message, "content", ""))
+        if not isinstance(message, ToolMessage) or len(text) <= TOOL_RESULT_CHAR_LIMIT:
+            updated.append(message)
+            continue
+        clone = message.model_copy(update={"content": note})
+        removed += max(0, estimate_tokens(text) - estimate_tokens(note))
+        updated.append(clone)
+        rewritten.append(clone)
+    return updated, rewritten, removed
+
+
 async def _summarize_and_offload(
     *,
     work_mw: Any,
     offload_backend: Any,
     to_summarize: list[Any],
+    extra_offload: list[Any],
     session_id: str,
     config: dict[str, Any],
     thread_id: str,
@@ -228,7 +292,11 @@ async def _summarize_and_offload(
                 offloaded, _failed = await aoffload_media(offload_backend, to_summarize)
 
             file_path, summary = await asyncio.gather(
-                work_mw._aoffload_to_backend(offload_backend, offloaded, session_id),
+                work_mw._aoffload_to_backend(
+                    offload_backend,
+                    [*offloaded, *extra_offload],
+                    session_id,
+                ),
                 work_mw._acreate_summary(offloaded),
             )
         except Exception as exc:  # offload/summary failure degrades compaction; pylint: disable=broad-except
@@ -260,12 +328,15 @@ async def _persist_compact_event(
     preserved: list[Any],
     messages: list[Any],
     thread_id: str,
+    messages_update: list[Any] | None = None,
+    extra_removed: int = 0,
 ) -> CompactResult:
     summary_msg = work_mw._build_new_messages_with_path(summary, file_path)[0]
     removed_tokens = max(
         0,
         conversation_tokens_from_messages(replay_recall_snapshots(to_summarize))
-        - estimate_tokens(message_content_text(getattr(summary_msg, "content", ""))),
+        - estimate_tokens(message_content_text(getattr(summary_msg, "content", "")))
+        + extra_removed,
     )
     state_cutoff = work_mw._compute_state_cutoff(event, cutoff, messages)
     # Same shape deepagents writes for auto-compaction (0.7.35+). Without
@@ -281,14 +352,14 @@ async def _persist_compact_event(
         "created_at_index": len(messages),
     }
     shown = display_offload_path(file_path, session_id) or None
+    update: dict[str, Any] = {
+        "_summarization_event": new_event,
+        "_summarization_session_id": session_id,
+    }
+    if messages_update:
+        update["messages"] = messages_update
     try:
-        await graph.aupdate_state(
-            config,
-            {
-                "_summarization_event": new_event,
-                "_summarization_session_id": session_id,
-            },
-        )
+        await graph.aupdate_state(config, update)
     except DEFENSIVE_OP_ERRORS as exc:
         logger.warning("acompact: aupdate_state failed for %r", thread_id, exc_info=True)
         return CompactResult(
@@ -322,8 +393,8 @@ async def force_compact_thread(
 ) -> CompactResult:
     """Summarize+offload older messages for *thread_id*; update ``_summarization_event``.
 
-    Always uses a force-specific keep policy (last
-    :data:`FORCE_KEEP_MESSAGES` messages) and *model* for summary generation.
+    Keeps the last user turn, shortens oversized tool results in that turn,
+    and uses *model* for summary generation.
     Prefers the graph middleware (same backend / session id / apply-event)
     and only builds a one-shot instance when that MW is missing.
     """
@@ -363,10 +434,12 @@ async def force_compact_thread(
             return prepared
         to_summarize, preserved, cutoff = prepared
         session_id = _resolve_offload_session_id(work_mw, values)
+        extra_offload = _long_kept_tools(preserved)
         produced = await _summarize_and_offload(
             work_mw=work_mw,
             offload_backend=offload_backend,
             to_summarize=to_summarize,
+            extra_offload=extra_offload,
             session_id=session_id,
             config=config,
             thread_id=thread_id,
@@ -374,6 +447,8 @@ async def force_compact_thread(
         if isinstance(produced, CompactResult):
             return produced
         file_path, summary = produced
+        shown = display_offload_path(file_path, session_id) or "the conversation history file"
+        preserved, rewritten, tool_removed = _shorten_kept_tools(preserved, shown)
         return await _persist_compact_event(
             graph=graph,
             config=config,
@@ -387,6 +462,8 @@ async def force_compact_thread(
             preserved=preserved,
             messages=messages,
             thread_id=thread_id,
+            messages_update=rewritten,
+            extra_removed=tool_removed,
         )
 
 

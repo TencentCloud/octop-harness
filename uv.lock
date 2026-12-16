@@ -2106,6 +2106,9 @@ desktop = [
 docker = [
     { name = "docker" },
 ]
+e2b-compat = [
+    { name = "e2b" },
+]
 object-storage = [
     { name = "cos-python-sdk-v5" },
     { name = "esdk-obs-python" },
@@ -2161,6 +2164,7 @@ requires-dist = [
     { name = "docker", marker = "extra == 'all'", specifier = ">=7.0" },
     { name = "docker", marker = "extra == 'docker'", specifier = ">=7.0" },
     { name = "e2b", marker = "extra == 'cubesandbox'", specifier = ">=2.64,<3" },
+    { name = "e2b", marker = "extra == 'e2b-compat'", specifier = ">=2.64,<3" },
     { name = "esdk-obs-python", marker = "extra == 'all'", specifier = ">=3.24" },
     { name = "esdk-obs-python", marker = "extra == 'object-storage'", specifier = ">=3.24" },
     { name = "google-api-python-client", marker = "extra == 'all'", specifier = ">=2.0" },
@@ -2204,7 +2208,7 @@ requires-dist = [
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.0" },
     { name = "tzdata", specifier = ">=2026.2" },
 ]
-provides-extras = ["cli", "bedrock", "remote-backends", "docker", "opensandbox", "cubesandbox", "cubesandbox-native", "observability", "acp", "desktop", "web-search-all", "object-storage", "all"]
+provides-extras = ["cli", "bedrock", "remote-backends", "docker", "opensandbox", "cubesandbox", "cubesandbox-native", "e2b-compat", "observability", "acp", "desktop", "web-search-all", "object-storage", "all"]
 
 [package.metadata.requires-dev]
 dev = [
