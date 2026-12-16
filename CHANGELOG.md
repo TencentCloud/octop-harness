@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- LangGraph 流支持宿主按原生 checkpoint 继续中断的模型节点，复用原取消机制和文件变更窗口。增加手动续跑校验，过滤时间戳更新导致的重复工具结果。
+
 - 新增 `e2b_compat` 远程沙箱后端，通过 E2B SDK 兼容接口执行命令和文件操作。安装 `octop-harness[e2b_compat]`，backend spec 使用 `{"type": "e2b_compat"}`。
 
 ## [1.0.15] - 2026-12-09
