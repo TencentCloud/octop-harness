@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 新增 `e2b_compat` 远程沙箱后端，通过 E2B SDK 兼容接口执行命令和文件操作。安装 `octop-harness[e2b_compat]`，backend spec 使用 `{"type": "e2b_compat"}`。
+
 ### 修复
 
 - 主对话模型请求包含当前本地日期、星期和时区，不再依赖模型先调用时间工具。
