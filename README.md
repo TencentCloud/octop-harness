@@ -62,6 +62,16 @@ Add `workspace_backup` (a nested backend spec such as `{"type": "cos", "bucket":
 to mirror the sandbox workspace into object storage: it is copied into every freshly
 created sandbox, and `archive_workspace()` pushes it back before the sandbox goes away.
 
+### E2B-compatible sandbox
+
+Install `octop-harness[e2b_compat]`. Resolve a backend with
+`{"type": "e2b_compat", "template": "...", "octop_user": "...", "octop_agent": "..."}`.
+Set at least one of `E2B_API_URL`, `E2B_API_KEY`, or `E2B_DOMAIN` on the harness host.
+The default lifecycle is `ephemeral` (destroyed on close). `persistent` reconnects by
+metadata; several processes creating those sandboxes need `OCTOP_E2B_COMPAT_LOCK_DSN`
+and `octop-harness[remote-backends]`. The default `octop_scope` of `agent` reuses a
+sandbox per agent. Use `user` to share it across that user's agents.
+
 
 ## Why Octop Harness?
 
