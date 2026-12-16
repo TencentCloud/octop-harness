@@ -727,21 +727,9 @@ def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
         async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
             yielded = False
             try:
-                # The official Chat Completions endpoint supplies a final choice
-                # even when usage is disabled. Other compatible APIs (and
-                # Responses) have different stream completion contracts.
-                strict = (
-                    str(getattr(self, "openai_api_base", "")).rstrip("/") == "https://api.openai.com/v1"
-                    and getattr(self, "use_responses_api", None) is False
-                )
-                finished = False
                 async for chunk in _aiter_final_chunk_usage(super()._astream(*args, **kwargs)):
                     yielded = True
-                    if strict and (getattr(chunk, "generation_info", None) or {}).get("finish_reason"):
-                        finished = True
                     yield chunk
-                if strict and yielded and not finished:
-                    raise ConnectionError("Chat Completions stream ended without a final choice")
             except Exception as exc:
                 fallback = None if yielded else _fallback_model_for(self, exc, kwargs)
                 if fallback is None:

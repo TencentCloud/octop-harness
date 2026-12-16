@@ -1189,33 +1189,3 @@ class TestRetainFinalStreamUsage:
         assert cleaned.message.response_metadata["model_name"] == "demo"
         assert cleaned.message.content == "x"
         assert chunk.message.usage_metadata is not None
-
-
-@pytest.mark.parametrize(
-    ("url", "reason", "raises"),
-    [
-        ("https://api.openai.com/v1", None, True),
-        ("https://api.openai.com/v1", "stop", False),
-        ("https://api.openai.com/v1", "tool_calls", False),
-        ("https://compatible.invalid/v1", None, False),
-    ],
-)
-async def test_completion_eof_contract(url, reason, raises):
-    from langchain_core.messages import AIMessageChunk, HumanMessage
-    from langchain_core.outputs import ChatGenerationChunk
-    from langchain_openai import ChatOpenAI
-
-    model = _get_reasoning_aware_chat_openai(ChatOpenAI)(api_key="test", base_url=url, use_responses_api=False)
-
-    async def events(*args, **kwargs):
-        yield ChatGenerationChunk(message=AIMessageChunk(content="partial"))
-        if reason:
-            yield ChatGenerationChunk(message=AIMessageChunk(content=""), generation_info={"finish_reason": reason})
-
-    with patch.object(ChatOpenAI, "_astream", new=events):
-        source = model._astream([HumanMessage(content="ping")])
-        if raises:
-            with pytest.raises(ConnectionError, match="without a final choice"):
-                _ = [item async for item in source]
-        else:
-            assert [item async for item in source]
