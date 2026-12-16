@@ -32,6 +32,7 @@ from octop_harness.backends.local_shell import (
     present_host_paths_in_output,
     rewrite_virtual_paths_in_command,
 )
+from octop_harness.turn_extensions import resolve_turn_extensions_env
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +205,7 @@ class BubbledLocalShellBackend(HarnessLocalShellBackend):
         command: str,
         *,
         bwrap: str,
+        env: dict[str, str],
         timeout: int | None,
     ) -> ExecuteResponse:
         effective_timeout = timeout if timeout is not None else self._default_timeout
@@ -229,7 +231,7 @@ class BubbledLocalShellBackend(HarnessLocalShellBackend):
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
                 timeout=effective_timeout,
-                env=self._env,
+                env=resolve_turn_extensions_env(env),
             )
             # Decode explicitly instead of passing ``text=True``: a non-UTF-8
             # host locale makes the pipe reader thread raise and the sandboxed
@@ -280,13 +282,13 @@ class BubbledLocalShellBackend(HarnessLocalShellBackend):
         if not command or not isinstance(command, str):
             return super().execute(command, timeout=timeout)
 
-        self._refresh_execute_env()
+        env = self._refresh_execute_env()
 
         bwrap = self._bwrap_path
         if bwrap is None:
             return super().execute(command, timeout=timeout)
 
-        return self._execute_in_bwrap(command, bwrap=bwrap, timeout=timeout)
+        return self._execute_in_bwrap(command, bwrap=bwrap, env=env, timeout=timeout)
 
 
 __all__ = [
