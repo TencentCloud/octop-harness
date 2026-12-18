@@ -13,6 +13,9 @@ from octop_harness.backends import e2b_compat_sandbox, resolve_backend, spec_sup
 from octop_harness.backends.e2b_compat_sandbox import (
     E2BCompatSandbox,
     E2BCompatSandboxMissingError,
+    destroy_e2b_compat_sandbox,
+    e2b_compat_spec_lifecycle,
+    e2b_compat_spec_scope,
 )
 
 
@@ -378,3 +381,42 @@ def test_persistent_uses_pg_advisory_lock_when_lock_dsn_env_set(
     assert executed[1][0] == "SELECT pg_advisory_xact_lock(%s)"
     assert isinstance(executed[1][1][0], int)
     sbx.close()
+
+
+def test_spec_lifecycle_and_scope_normalization() -> None:
+    assert e2b_compat_spec_lifecycle({}) == "ephemeral"
+    assert e2b_compat_spec_lifecycle({"lifecycle": "PERSISTENT"}) == "persistent"
+    assert e2b_compat_spec_lifecycle({"lifecycle": "other"}) == "ephemeral"
+
+    assert e2b_compat_spec_scope({}) == "agent"
+    assert e2b_compat_spec_scope({"sandbox_scope": "user"}) == "user"
+    assert e2b_compat_spec_scope({"octop_scope": "USER"}) == "user"
+    assert e2b_compat_spec_scope({"sandbox_scope": "fixed", "octop_scope": "user"}) == "user"
+    assert e2b_compat_spec_scope({"sandbox_scope": "fixed"}) == "agent"
+
+
+def test_destroy_e2b_compat_sandbox_reuses_or_ignores_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_e2b(monkeypatch)
+    monkeypatch.setenv("E2B_API_URL", "https://env-api.internal")
+    monkeypatch.setenv("E2B_API_KEY", "env-key")
+
+    spec = {
+        "type": "e2b_compat",
+        "lifecycle": "persistent",
+        "octop_user": "7",
+        "octop_agent": "AGT_DESTROY",
+        "octop_scope": "agent",
+    }
+    assert destroy_e2b_compat_sandbox(spec) is False
+
+    sbx = E2BCompatSandbox(
+        lifecycle="persistent",
+        octop_user="7",
+        octop_agent="AGT_DESTROY",
+        octop_scope="agent",
+    )
+    sbx.close()
+    assert destroy_e2b_compat_sandbox(spec) is True
+    assert destroy_e2b_compat_sandbox(spec) is False

@@ -178,7 +178,37 @@ def _apply_with_cutoff_fallback(original: Callable[..., list[Any]], messages: An
             len(kept),
         )
         return [event["summary_message"], *kept]
-    return original(message_list, _align_tool_cutoff(message_list, event, cutoff))
+    aligned_event = _align_tool_cutoff(message_list, event, cutoff)
+    effective = original(message_list, aligned_event)
+    cutoff_id = event.get("cutoff_message_id")
+    anchored = cutoff_id and any(getattr(message, "id", None) == cutoff_id for message in message_list)
+    if anchored or not cutoff_id:
+        stored_cutoff = event.get("cutoff_index")
+        created_at = event.get("created_at_index")
+        if type(stored_cutoff) is int and type(created_at) is int and 0 <= stored_cutoff < created_at:
+            _ignore_pre_summary_usage(effective, aligned_event["cutoff_index"], aligned_event.get("created_at_index"))
+    return effective
+
+
+def _ignore_pre_summary_usage(effective: list[Any], cutoff: Any, created: Any) -> None:
+    """Keep a retained reply's old window size from triggering another summary.
+
+    LangChain checks the last AI reply as well as the current token estimate.
+    Only mask usage on the effective copy, never on the checkpoint message.
+    """
+    if type(cutoff) is not int or type(created) is not int or not 0 <= cutoff < created:
+        return
+    # The summary occupies slot zero. The number retained stays the same
+    # when deepagents resolves the cutoff by id after a prefix was removed.
+    retained = created - cutoff
+    if retained >= len(effective):
+        return
+    for index in range(len(effective) - 1, 0, -1):
+        message = effective[index]
+        if isinstance(message, AIMessage):
+            if index <= retained and message.usage_metadata:
+                effective[index] = message.model_copy(update={"usage_metadata": None})
+            return
 
 
 def _recent_messages(messages: list[Any], keep: int) -> list[Any]:
