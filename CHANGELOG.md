@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 将 `octop-memory` 最低版本提升至 `1.0.9`。
 - 将 `agent-client-protocol` 升级至 `>=1.1.0` 并改用显式 schema 模型以适配新版 ACP 协议。
 
+- 修复 peer 工具（`ask_agent` / `agent_list`）在运行配置丢失身份时抛出 `missing configurable.agent_id` 的问题：`to_runnable_config()` 在合并请求的 `configurable` 后恢复 `agent_id` / `user`，`HarnessAgent._prepare_call()` 注入自身 agent id，`_tool_ctx()` 回退到构建时绑定的本 agent id 与属主 id；完全没有身份时仍然抛出同样的 `ValueError`。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增

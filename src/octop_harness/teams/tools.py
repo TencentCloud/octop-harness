@@ -72,10 +72,15 @@ class AskAgentAsyncInput(BaseModel):
     )
 
 
-def _tool_ctx() -> tuple[str, str | int, str | None, str | None]:
+def _tool_ctx(
+    default_agent_id: str | None = None,
+    default_user: str | int | None = None,
+) -> tuple[str, str | int, str | None, str | None]:
     cfg = get_config().get("configurable") or {}
-    agent_id = cfg.get("agent_id")
+    agent_id = cfg.get("agent_id") or default_agent_id
     user_id = coerce_user_id(cfg.get("user"))
+    if user_id is None:
+        user_id = coerce_user_id(default_user)
     if not agent_id:
         raise ValueError("missing configurable.agent_id")
     if user_id is None:
@@ -141,17 +146,24 @@ def build_team_tools(
     team: TeamManager,
     *,
     peer_invoke_mode: PeerInvokeMode = "both",
+    default_agent_id: str | None = None,
+    default_user: str | int | None = None,
 ) -> list[StructuredTool]:
     """Return ``agent_list`` and ``ask_agent`` tools bound to *team*.
 
     ``peer_invoke_mode`` selects the invoke surface:
     ``both`` keeps ``mode=sync|background``; ``sync`` / ``async`` hide the
     other path so the model cannot pick the wrong one.
+
+    ``default_agent_id`` / ``default_user`` are fallbacks used only when the
+    ambient LangGraph run config carries no identity. They are the owning
+    agent's own id and owner id, so a turn whose config lost them still
+    addresses the right seat instead of raising.
     """
 
     async def agent_list() -> str:
         try:
-            from_agent_id, user_id, _, _ = _tool_ctx()
+            from_agent_id, user_id, _, _ = _tool_ctx(default_agent_id, default_user)
             peers = team.list_peers(user_id, exclude_agent_id=from_agent_id)
             language = team.caller_language(from_agent_id)
             return _ok([_agent_list_item(team, entry, language) for entry in peers])
@@ -165,7 +177,7 @@ def build_team_tools(
         user_question: str | None = None,
     ) -> str:
         try:
-            from_agent_id, user_id, session_key, thread_id = _tool_ctx()
+            from_agent_id, user_id, session_key, thread_id = _tool_ctx(default_agent_id, default_user)
             entry = team.resolve_peer(user_id, expert, exclude_agent_id=from_agent_id)
             if entry is None:
                 return _ok({"error": f"expert not found: {expert}"})

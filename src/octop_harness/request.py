@@ -140,6 +140,13 @@ class ChatRequest:
             configurable["conversation_mode"] = parse_conversation_mode(self.conversation_mode)
         if self.configurable:
             configurable.update(self.configurable)
+        # Identity keys must survive an explicit ``None`` inside ``configurable``.
+        # Tools read them from the ambient run config (peer tools, cron, knowledge),
+        # and a ``None`` there drops the agent identity for the whole turn.
+        if not configurable.get("agent_id") and self.agent_id:
+            configurable["agent_id"] = self.agent_id
+        if configurable.get("user") is None and self.user:
+            configurable["user"] = self.user
         allowed = normalize_allowed_tools(self.allowed_tools)
         configured = normalize_allowed_tools(configurable.get("allowed_tools"))
         if allowed is not None:
