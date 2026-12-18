@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 变更
+
+- 多模态消息只用用户文字召回记忆，纯图片消息跳过文本召回，发给模型的请求保留图片块。
+
 ### 新增
 
 - LangGraph 流支持宿主按原生 checkpoint 继续中断的模型节点，复用原取消机制和文件变更窗口。增加手动续跑校验，过滤时间戳更新导致的重复工具结果。
