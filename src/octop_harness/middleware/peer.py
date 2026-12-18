@@ -180,13 +180,25 @@ class PeerAgentMiddleware(AgentMiddleware[Any, Any]):
         *,
         language: Language = "zh",
         peer_invoke_mode: PeerInvokeMode = "both",
+        agent_id: str | None = None,
+        user_id: str | int | None = None,
     ) -> None:
         super().__init__()
         self._team = team
         self._language: Language = language if language in ("en", "zh") else "zh"
         self._peer_invoke_mode: PeerInvokeMode = parse_peer_invoke_mode(peer_invoke_mode) or "both"
+        self._agent_id = agent_id
+        self._user_id = user_id
         modes: tuple[PeerInvokeMode, ...] = ("sync", "async", "both")
-        self._tools_by_mode = {mode: build_team_tools(team, peer_invoke_mode=mode) for mode in modes}
+        self._tools_by_mode = {
+            mode: build_team_tools(
+                team,
+                peer_invoke_mode=mode,
+                default_agent_id=agent_id,
+                default_user=user_id,
+            )
+            for mode in modes
+        }
         self.tools = self._tools_by_mode[self._peer_invoke_mode]
 
     def wrap_model_call(

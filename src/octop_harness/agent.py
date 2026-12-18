@@ -192,6 +192,10 @@ class HarnessAgent:
     _mcp_tool_name_set: frozenset[str]
     _checkpointer_instance: Any
 
+    #: Owning agent id. ``None`` until the host assigns one. Declared at class
+    #: level so partially constructed agents still expose it.
+    _agent_id: str | None = None
+
     def __init__(
         self,
         config: HarnessAgentConfig,
@@ -708,7 +712,15 @@ class HarnessAgent:
         if resume_stream is None:
             msg = f"Protocol {proto.name!r} does not support HITL resume"
             raise ValueError(msg)
-        config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
+        resume_config = self._hitl_resume_configs.get(thread_id)
+        if resume_config is None:
+            # No paused request scope was retained for this thread: fall back to
+            # the thread id, but keep the agent identity so tools that read it
+            # from the ambient run config still know who is running.
+            resume_config = {"configurable": {"thread_id": thread_id}}
+            if self._agent_id:
+                resume_config["configurable"]["agent_id"] = self._agent_id
+        config = dict(resume_config)
         config["configurable"] = deepcopy(config["configurable"])
         paused = False
         options = {"durability": durability} if durability is not None else {}
@@ -1828,6 +1840,8 @@ class HarnessAgent:
                     self._team_manager,
                     language=cfg.language,
                     peer_invoke_mode=cfg.peer_invoke_mode,
+                    agent_id=self._agent_id,
+                    user_id=(self._team_manager.agent_user_id(self._agent_id) if self._agent_id else None),
                 )
             )
 
@@ -2241,6 +2255,8 @@ class HarnessAgent:
         Shared by ``call`` / ``stream`` / ``stream_events``.
         """
         req = ChatRequest.coerce(request)
+        if not req.agent_id and self._agent_id:
+            req.agent_id = self._agent_id
         return req.normalize_messages(), req.to_runnable_config(), self._get_protocol(protocol)
 
     def _get_protocol(self, name: str | None) -> ChatProtocol:

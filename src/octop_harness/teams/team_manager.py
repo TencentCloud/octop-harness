@@ -215,6 +215,26 @@ class TeamManager:
             return "zh"
         return "en" if lang == "en" else "zh"
 
+    def agent_user_id(self, agent_id: str | None) -> int | None:
+        """Owner user id for *agent_id*, from the registry entry metadata.
+
+        Used as the identity fallback for peer tools when the ambient run
+        config carries no ``user``.
+        """
+        if not agent_id:
+            return None
+        try:
+            entry = self._registry.get(agent_id)
+        except KeyError:
+            return None
+        raw = (entry.metadata or {}).get("user_id")
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
     def _apply_peer_enrich(self, peers: list[AgentEntry]) -> None:
         enrich = self._peer_enrich
         if enrich is None:
