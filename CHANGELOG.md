@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 主对话模型请求包含当前本地日期、星期和时区，不再依赖模型先调用时间工具。
 - 修复上下文压缩后，保留消息中的旧用量可能导致下一轮重复生成摘要、延迟回复的问题。
 
 ## [1.0.15] - 2026-12-09

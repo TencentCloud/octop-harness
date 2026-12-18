@@ -1868,6 +1868,9 @@ class HarnessAgent:
         if cfg.task_tool_last:
             chain.append(TaskToolLastMiddleware())
 
+        from octop_harness.middleware.current_date import CurrentDateMiddleware
+
+        chain.append(CurrentDateMiddleware(default_timezone=cfg.default_timezone, language=cfg.language))
         chain.append(RefusalPassthroughMiddleware())
 
         # The refusal slot forwards the fully assembled outbound request for capture.

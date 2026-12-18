@@ -57,6 +57,26 @@ def _resolve_now(tz: str | None, default_timezone: str | None) -> datetime:
     return datetime.now().astimezone()
 
 
+def current_date_note(default_timezone: str | None, *, language: str) -> str:
+    """Render the current local date using the same clock as current_time."""
+    try:
+        now = _resolve_now(None, default_timezone)
+    except ZoneInfoNotFoundError:
+        now = _resolve_now(None, None)
+        default_timezone = None
+    zone = default_timezone or now.tzname()
+    zone_label = f"{zone}, UTC{now:%z}" if zone else f"UTC{now:%z}"
+    if language == "en":
+        return (
+            f"[turn note]\nCurrent date: {now.date().isoformat()} ({_WEEKDAY_EN[now.weekday()]}, {zone_label}). "
+            "Distinguish today's date from the publication dates of sources."
+        )
+    return (
+        f"[本轮说明]\n当前日期: {now.date().isoformat()} ({_WEEKDAY_ZH[now.weekday()]}, {zone_label})。"
+        "请区分今天的日期与资料发布日期。"
+    )
+
+
 class CurrentTimeTool:
     def __init__(self, default_timezone: str | None = None) -> None:
         self._default_timezone = default_timezone

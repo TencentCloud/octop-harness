@@ -216,3 +216,69 @@ def test_summarization_policy_reaches_every_factory_call(
         assert middleware._lc_helper.trim_tokens_to_summarize == 3000
         assert middleware._truncate_args_trigger == ("fraction", 0.5)
         assert middleware._truncate_args_keep == ("fraction", 0.2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Direct attribute assignment to ModelRequest.model is deprecated:DeprecationWarning")
+async def test_report_model_request_has_fresh_local_date(
+    sample_config: HarnessAgentConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+    from importlib import import_module
+
+    from langchain_core.tools import tool
+
+    frozen = datetime(2026, 12, 13, 15, 59, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen.astimezone(tz) if tz is not None else frozen.astimezone().replace(tzinfo=None)
+
+    time_module = import_module("octop_harness.builtin.tools.current_time")
+    monkeypatch.setattr(time_module, "datetime", FrozenDateTime)
+
+    @tool
+    def search_fixture() -> str:
+        """Return the latest available source from the test archive."""
+        return "Latest available source published 2026-12-08"
+
+    model = _Model(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "search_fixture", "args": {}, "id": "search-1"}]),
+            AIMessage(content="report ready"),
+            AIMessage(content="follow-up ready"),
+        ]
+    )
+    monkeypatch.setattr("octop_harness.llm.factory.ChatModelFactory.get_chat_model", lambda *args, **kwargs: model)
+    agent = HarnessAgent(
+        replace(
+            sample_config,
+            backend={"type": "filesystem", "root_dir": str(tmp_path), "virtual_mode": False},
+            bootstrap_enabled=False,
+            checkpointer=InMemorySaver(),
+            default_timezone="Asia/Shanghai",
+            tools=[search_fixture],
+            language="en",
+        )
+    )
+    first = await agent.call({"messages": "Research the topic and write a report.", "thread_id": "date-report"})
+    frozen = datetime(2026, 12, 13, 16, 1, tzinfo=UTC)
+    second = await agent.call({"messages": "Add a short summary.", "thread_id": "date-report"})
+
+    requests = model.seen
+    assert len(requests) == 3
+    assert any("Latest available source published 2026-12-08" in message_content_text(m.content) for m in requests[1])
+    notes = [
+        [message_content_text(m.content) for m in messages if m.additional_kwargs.get("_octop_turn_note")]
+        for messages in requests
+    ]
+    assert [len(items) for items in notes] == [1, 1, 1]
+    for note in (notes[0][0], notes[1][0]):
+        assert "2026-12-13" in note and "Sunday" in note and "Asia/Shanghai" in note
+    assert "2026-12-14" in notes[2][0] and "Monday" in notes[2][0] and "Asia/Shanghai" in notes[2][0]
+    assert "2026-12-13" not in notes[2][0]
+    assert _system_text(requests[0]) == _system_text(requests[1]) == _system_text(requests[2])
+    assert all(
+        not m.additional_kwargs.get("_octop_turn_note") for result in (first, second) for m in result["messages"]
+    )
