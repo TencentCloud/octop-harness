@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 修复上下文压缩后，保留消息中的旧用量可能导致下一轮重复生成摘要、延迟回复的问题。
 
+- 修复 peer 工具（`ask_agent` / `agent_list`）在运行配置丢失身份时抛出 `missing configurable.agent_id` 的问题：`to_runnable_config()` 在合并请求的 `configurable` 后恢复 `agent_id` / `user`，`HarnessAgent._prepare_call()` 注入自身 agent id，`_tool_ctx()` 回退到构建时绑定的本 agent id 与属主 id；完全没有身份时仍然抛出同样的 `ValueError`。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
