@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 变更
 
+- 将 `octop-memory` 最低版本提升至 `1.0.9`。
 - 多模态消息只用用户文字召回记忆，纯图片消息跳过文本召回，发给模型的请求保留图片块。
 
 ### 新增
