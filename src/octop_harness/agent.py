@@ -637,7 +637,14 @@ class HarnessAgent:
         ctx = build_runtime_ctx(self, req)
 
         async def _stream(prepared: ChatRequest) -> AsyncGenerator[Any, None]:
-            messages, config, proto = self._prepare_call(prepared, protocol)
+            if kwargs.get("resume_checkpoint") is not None:
+                proto = self._get_protocol(protocol)
+                if proto.name != "langgraph" or prepared.messages:
+                    raise ValueError("A model resume requires LangGraph and no new messages")
+                messages: list[Any] = []
+                config = prepared.to_runnable_config()
+            else:
+                messages, config, proto = self._prepare_call(prepared, protocol)
             thread_id = prepared.thread_id or ""
             cancel_event = asyncio.Event()
             if thread_id:
