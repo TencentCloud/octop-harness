@@ -23,6 +23,13 @@ logger = logging.getLogger(__name__)
 
 SUMMARY_INPUT_TOKEN_LIMIT = 8000
 SUMMARY_INPUT_RETRY_TOKEN_LIMIT = 4000
+# Auto-compact when either line is reached. 80% still protects small windows;
+# 200k stops a 1M window from waiting until ~800k.
+DEFAULT_TRIGGER_FRACTION = 0.80
+DEFAULT_TRIGGER_TOKENS = 200_000
+# After auto-compact, keep 10% of the window but never more than 15k tokens.
+DEFAULT_KEEP_FRACTION = 0.10
+DEFAULT_KEEP_TOKENS = 15_000
 SUMMARY_FALLBACK_KEEP = 20
 SUMMARY_FALLBACK_TEXT = (
     "The earlier conversation was too large to summarize. "
@@ -275,13 +282,51 @@ def apply_summarization_policy(middleware: Any, config: Any) -> None:
         _install_trigger(helper, trigger)
         if hasattr(middleware, "_truncate_args_trigger"):
             middleware._truncate_args_trigger = trigger
+    else:
+        _install_trigger(
+            helper,
+            [("fraction", DEFAULT_TRIGGER_FRACTION), ("tokens", DEFAULT_TRIGGER_TOKENS)],
+        )
+        # Argument truncation accepts one pair, not an OR list. Match the fraction line.
+        if hasattr(middleware, "_truncate_args_trigger"):
+            middleware._truncate_args_trigger = ("fraction", DEFAULT_TRIGGER_FRACTION)
     if keep is not None:
         helper.keep = helper._validate_context_size(keep, "keep")
         if hasattr(middleware, "_truncate_args_keep"):
             middleware._truncate_args_keep = keep
+    else:
+        _install_default_keep_cap(helper)
     trim = getattr(config, "summarization_trim_tokens", None)
     if isinstance(trim, int) and not isinstance(trim, bool):
         helper.trim_tokens_to_summarize = trim
+
+
+def _install_default_keep_cap(helper: Any) -> None:
+    """Keep ``min(10% of the window, 15_000 tokens)`` while the default fraction is in force.
+
+    An explicit keep, including the temporary message keep used by ``/compact``,
+    bypasses the cap because ``helper.keep`` is no longer the default fraction.
+    """
+    if getattr(helper, "_octop_keep_token_cap", False):
+        return
+    original = helper._determine_cutoff_index
+
+    def _determine_cutoff_index(messages: list[Any]) -> int:
+        if helper.keep != ("fraction", DEFAULT_KEEP_FRACTION):
+            return int(original(messages))
+        window = helper._get_profile_limits()
+        if not isinstance(window, int) or window <= 0:
+            return int(original(messages))
+        target = min(max(int(window * DEFAULT_KEEP_FRACTION), 1), DEFAULT_KEEP_TOKENS)
+        previous = helper.keep
+        helper.keep = ("tokens", target)
+        try:
+            return int(original(messages))
+        finally:
+            helper.keep = previous
+
+    helper._determine_cutoff_index = _determine_cutoff_index
+    helper._octop_keep_token_cap = True
 
 
 def _install_trigger(helper: Any, trigger: Any) -> None:

@@ -76,13 +76,13 @@ def _chunk_to_updates(
     tool_name_buf: dict[str, str],
     tool_id_buf: dict[str, str],
 ) -> list[Any]:
-    from acp import (
-        start_tool_call,
-        text_block,
-        tool_content,
-        update_agent_message,
-        update_agent_thought,
-        update_tool_call,
+    from acp.schema import (
+        AgentMessageChunk,
+        AgentThoughtChunk,
+        ContentToolCallContent,
+        TextContentBlock,
+        ToolCallProgress,
+        ToolCallStart,
     )
 
     ctype = str(chunk.get("type") or "")
@@ -92,12 +92,22 @@ def _chunk_to_updates(
         text = str(chunk.get("content") or "")
         delta = tracker.delta_text(text)
         if delta:
-            updates.append(update_agent_message(text_block(delta)))
+            updates.append(
+                AgentMessageChunk(
+                    session_update="agent_message_chunk",
+                    content=TextContentBlock(type="text", text=delta),
+                )
+            )
     elif ctype == "reasoning":
         text = str(chunk.get("content") or "")
         delta = tracker.delta_thinking(text)
         if delta:
-            updates.append(update_agent_thought(text_block(delta)))
+            updates.append(
+                AgentThoughtChunk(
+                    session_update="agent_thought_chunk",
+                    content=TextContentBlock(type="text", text=delta),
+                )
+            )
     elif ctype == "tool_call_chunk":
         idx_key = f"_idx_{chunk.get('index', 0)}"
         name_frag = str(chunk.get("name") or "")
@@ -111,26 +121,39 @@ def _chunk_to_updates(
         resolved_name = tool_name_buf.get(idx_key, "tool")
         if name_frag and tracker.is_new_tool_call(resolved_id):
             updates.append(
-                start_tool_call(
-                    resolved_id,
-                    resolved_name,
+                ToolCallStart(
+                    session_update="tool_call",
+                    tool_call_id=resolved_id,
+                    title=resolved_name,
                     status="in_progress",
                     raw_input=args_frag or None,
-                ),
+                )
             )
             tracker.tool_input_changed(resolved_id, args_frag)
         elif args_frag and tracker.tool_input_changed(resolved_id, args_frag):
-            updates.append(update_tool_call(resolved_id, raw_input=args_frag))
+            updates.append(
+                ToolCallProgress(
+                    session_update="tool_call_update",
+                    tool_call_id=resolved_id,
+                    raw_input=args_frag,
+                )
+            )
     elif ctype == "tool_result":
         messages = chunk.get("messages") or []
         output = _tool_output_text(messages)
         tool_id = next(iter(tool_id_buf.values()), uuid4().hex[:8])
         updates.append(
-            update_tool_call(
-                tool_id,
+            ToolCallProgress(
+                session_update="tool_call_update",
+                tool_call_id=tool_id,
                 status="completed",
-                content=[tool_content(text_block(output or "(no output)"))],
-            ),
+                content=[
+                    ContentToolCallContent(
+                        type="content",
+                        content=TextContentBlock(type="text", text=output or "(no output)"),
+                    )
+                ],
+            )
         )
     return updates
 
@@ -240,15 +263,14 @@ class HarnessACPAgent:
             event.set()
 
     async def _report_prompt_error(self, session_id: str, exc: BaseException) -> None:
-        from acp import text_block
-        from acp.schema import AgentMessageChunk
+        from acp.schema import AgentMessageChunk, TextContentBlock
 
         try:
             await self._conn.session_update(
                 session_id=session_id,
                 update=AgentMessageChunk(
                     session_update="agent_message_chunk",
-                    content=text_block(f"Error: {exc}"),
+                    content=TextContentBlock(type="text", text=f"Error: {exc}"),
                     field_meta={ACP_ERROR_META_KEY: True},
                 ),
             )
