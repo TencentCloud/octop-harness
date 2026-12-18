@@ -62,6 +62,16 @@ Add `workspace_backup` (a nested backend spec such as `{"type": "cos", "bucket":
 to mirror the sandbox workspace into object storage: it is copied into every freshly
 created sandbox, and `archive_workspace()` pushes it back before the sandbox goes away.
 
+### E2B-compatible sandbox
+
+Install `octop-harness[e2b_compat]`. Resolve a backend with
+`{"type": "e2b_compat", "template": "...", "octop_user": "...", "octop_agent": "..."}`.
+Set at least one of `E2B_API_URL`, `E2B_API_KEY`, or `E2B_DOMAIN` on the harness host.
+The default lifecycle is `ephemeral` (destroyed on close). `persistent` reconnects by
+metadata; several processes creating those sandboxes need `OCTOP_E2B_COMPAT_LOCK_DSN`
+and `octop-harness[remote-backends]`. The default `octop_scope` of `agent` reuses a
+sandbox per agent. Use `user` to share it across that user's agents.
+
 
 ## Why Octop Harness?
 
@@ -265,7 +275,7 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
 
 ## How to Use
 
-Current release: **1.0.15**. See the [release notes](CHANGELOG.md).
+Current release: **1.0.16**. See the [release notes](CHANGELOG.md).
 
 ### Prerequisites
 - **Python 3.12+**
@@ -393,6 +403,22 @@ HITL `resume_hitl(thread_id, decisions)` retains the paused stream's user, tool
 selections and other request configuration across nested approvals. The host must
 authorize the resume caller. This context is process-local, isolated by thread,
 and released when the resumed stream finishes or the agent closes.
+
+### Continue a failed model call
+
+Hosts using the LangGraph protocol can set a unique server-generated
+`request.metadata["octop_turn_id"]` and pass `on_model_failure` to
+`agent.stream`. The synchronous callback receives the exception and a
+checkpoint descriptor. Return a delay in seconds to retry a transient
+failure or `None` to propagate it. Bound retries per logical turn in the
+host. The protocol checks the pending model task again after waiting and
+continues with no new graph input. The host receives `turn.retrying` frames.
+
+For a separate, user-initiated continuation, validate ownership and tool
+permissions again. Use the same thread with a fresh turn ID, an empty
+message list and the saved descriptor as `resume_checkpoint`. Never accept
+a descriptor directly from the client. Approval decisions still use
+`resume_hitl`. This feature requires a checkpointer and a single writer per thread.
 
 ### Scheduled SQLite checkpoint backups
 

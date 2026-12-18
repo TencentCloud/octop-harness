@@ -622,4 +622,23 @@ def _native_timeout(exc: Exception) -> bool:
     return isinstance(exc, httpx.TimeoutException)
 
 
-__all__ = ["CubeSandbox", "CubeSandboxMissingError"]
+def destroy_cube_sandbox(spec: dict[str, Any]) -> bool:
+    """Reconnect to a managed CubeSandbox and destroy it.
+
+    Returns ``True`` when an existing sandbox was found and destroyed, or
+    ``False`` when no matching sandbox exists.
+    """
+    kwargs = {key: value for key, value in spec.items() if key != "type"}
+    kwargs["reuse_only"] = True
+    try:
+        sandbox = CubeSandbox(**kwargs)
+    except CubeSandboxMissingError:
+        return False
+    try:
+        sandbox.destroy()
+    finally:
+        sandbox.close()
+    return True
+
+
+__all__ = ["CubeSandbox", "CubeSandboxMissingError", "destroy_cube_sandbox"]

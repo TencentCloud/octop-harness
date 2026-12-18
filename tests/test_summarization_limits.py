@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from langchain_core.exceptions import ContextOverflowError
+from langchain_core.messages import HumanMessage
 
 from octop_harness.config import HarnessAgentConfig
 from octop_harness.middleware.summarization_limits import (
@@ -240,14 +241,14 @@ def test_stale_index_with_missing_message_id_still_keeps_recent_messages(monkeyp
     assert result[-1] is messages[-1]
 
 
-def _real_summarization_middleware() -> Any:
+def _real_summarization_middleware(max_input_tokens: int = 100_000) -> Any:
     from deepagents.backends import StateBackend
     from deepagents.middleware.summarization import SummarizationMiddleware
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
 
     model = FakeMessagesListChatModel(responses=[AIMessage(content="ok")])
-    model.profile = {"max_input_tokens": 100_000}
+    model.profile = {"max_input_tokens": max_input_tokens}
     return SummarizationMiddleware(
         model=model,
         backend=StateBackend(),
@@ -256,6 +257,78 @@ def _real_summarization_middleware() -> Any:
         trim_tokens_to_summarize=SUMMARY_INPUT_TOKEN_LIMIT,
         truncate_args_settings={"trigger": ("fraction", 0.85), "keep": ("fraction", 0.10)},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_prefix", [False, True])
+async def test_auto_compaction_ignores_usage_from_before_the_summary(drop_prefix: bool) -> None:
+    """A retained reply can still report a full window after a successful compact."""
+    from unittest.mock import AsyncMock
+
+    from langchain.agents.middleware import ModelRequest, ModelResponse
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    mw = harden_summarization_middleware(_real_summarization_middleware())
+    model = mw._lc_helper.model
+    reply = AIMessage(
+        content="answer",
+        id="answer",
+        response_metadata={"model_provider": model._get_ls_params()["ls_provider"]},
+        usage_metadata={"input_tokens": 84_000, "output_tokens": 2_000, "total_tokens": 86_000},
+    )
+    # Above the 10% keep budget, well below the 85% trigger.
+    kept = HumanMessage(content="word" * 12_000, id="kept")
+    messages = [HumanMessage(content="old", id="old"), kept, reply, HumanMessage(content="next", id="next")]
+    event = {
+        "summary_message": HumanMessage(content="summary"),
+        "cutoff_index": 1,
+        "cutoff_message_id": kept.id,
+        "created_at_index": 3,
+    }
+    if drop_prefix:
+        messages = messages[1:]
+    state = {"messages": messages, "_summarization_event": event}
+    request = ModelRequest(model=model, messages=messages, state=state)
+    handler = AsyncMock(return_value=ModelResponse(result=[AIMessage(content="ok")]))
+    mw._aoffload_to_backend = AsyncMock(return_value="/history.md")
+    mw._acreate_summary = AsyncMock(return_value="unnecessary summary")
+
+    await mw.awrap_model_call(request, handler)
+
+    mw._acreate_summary.assert_not_awaited()
+    mw._aoffload_to_backend.assert_not_awaited()
+    handler.assert_awaited_once()
+    sent = handler.await_args.args[0].messages
+    assert [m.content for m in sent] == ["summary", kept.content, "answer", "next"]
+    assert reply.usage_metadata["total_tokens"] == 86_000
+    assert messages[-2] is reply
+    # Real growth must still trigger compaction, even immediately after a summary.
+    assert mw._should_summarize(sent, 85_000)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        # The prefix was removed. The id now anchors one retained message at index zero.
+        pytest.param({"cutoff_index": 2, "cutoff_message_id": "kept", "created_at_index": 3}, id="new-reply"),
+        pytest.param({"cutoff_index": 0, "cutoff_message_id": "kept"}, id="legacy-event"),
+        pytest.param({"cutoff_index": 0, "cutoff_message_id": "gone", "created_at_index": 2}, id="missing-anchor"),
+    ],
+)
+def test_auto_compaction_preserves_usage_unless_known_to_predate_summary(boundary: dict[str, Any]) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    mw = harden_summarization_middleware(_real_summarization_middleware())
+    reply = AIMessage(
+        content="new reply",
+        response_metadata={"model_provider": mw._lc_helper.model._get_ls_params()["ls_provider"]},
+        usage_metadata={"input_tokens": 90_000, "output_tokens": 1, "total_tokens": 90_001},
+    )
+    messages = [HumanMessage(content="kept", id="kept"), reply, HumanMessage(content="next")]
+    event = {"summary_message": HumanMessage(content="summary"), **boundary}
+    effective = mw._apply_event_to_messages(messages, event)
+    assert mw._should_summarize(effective, 100)
+    assert mw._should_summarize(messages, 100)
 
 
 def test_policy_overrides_trigger_keep_trim_and_argument_truncation(tmp_path: Path) -> None:
@@ -273,6 +346,46 @@ def test_policy_overrides_trigger_keep_trim_and_argument_truncation(tmp_path: Pa
     assert mw._lc_helper.trim_tokens_to_summarize == 3000
     assert mw._truncate_args_trigger == ("fraction", 0.5)
     assert mw._truncate_args_keep == ("fraction", 0.2)
+
+
+def test_default_policy_triggers_on_fraction_or_absolute_tokens(tmp_path: Path) -> None:
+    wide = _real_summarization_middleware(1_000_000)
+    apply_summarization_policy(wide, HarnessAgentConfig(workspace_dir=tmp_path))
+    clauses = wide._lc_helper._trigger_clauses
+    assert {"fraction": 0.80} in clauses
+    assert {"tokens": 200_000} in clauses
+    assert wide._truncate_args_trigger == ("fraction", 0.80)
+    probe = [HumanMessage(content="x")]
+    assert wide._lc_helper._should_summarize(probe, 120_000) is False
+    assert wide._lc_helper._should_summarize(probe, 200_000) is True
+
+    small = _real_summarization_middleware(100_000)
+    apply_summarization_policy(small, HarnessAgentConfig(workspace_dir=tmp_path))
+    assert small._lc_helper._should_summarize(probe, 80_000) is True
+
+
+def test_default_keep_caps_large_windows_and_respects_small_ones(tmp_path: Path) -> None:
+    body = "x" * 4_000
+    messages = [HumanMessage(content=body) for _ in range(40)]
+
+    wide = _real_summarization_middleware(1_000_000)
+    apply_summarization_policy(wide, HarnessAgentConfig(workspace_dir=tmp_path))
+    wide_cutoff = wide._determine_cutoff_index(messages)
+    assert wide_cutoff > 0
+    assert wide._lc_helper._partial_token_counter(messages[wide_cutoff:]) <= 15_000
+
+    narrow = _real_summarization_middleware(32_000)
+    apply_summarization_policy(narrow, HarnessAgentConfig(workspace_dir=tmp_path))
+    narrow_cutoff = narrow._determine_cutoff_index(messages)
+    assert narrow._lc_helper._partial_token_counter(messages[narrow_cutoff:]) <= 3_200
+
+    explicit = _real_summarization_middleware(1_000_000)
+    apply_summarization_policy(
+        explicit,
+        HarnessAgentConfig(workspace_dir=tmp_path, summarization_keep=("fraction", 0.10)),
+    )
+    # 40k tokens of history is under 10% of a 1M window, so an explicit keep does not cap at 15k.
+    assert explicit._determine_cutoff_index(messages) == 0
 
 
 def test_disabling_clears_the_auto_trigger_and_keeps_the_middleware(tmp_path: Path) -> None:

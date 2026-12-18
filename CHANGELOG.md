@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.16] - 2026-12-18
+
+### 新增
+
+- 新增 `e2b_compat` 远程沙箱后端（安装 `octop-harness[e2b_compat]`，backend spec 使用 `{"type": "e2b_compat"}`），并提供沙箱探测、销毁与配置辅助接口。
+- LangGraph 流支持宿主按原生 checkpoint 续跑中断的模型节点，复用原取消机制和文件变更窗口；增加手动续跑校验并过滤时间戳更新导致的重复工具结果。
+- 优化上下文压缩默认策略（达到 80% 或 200k tokens 时触发，最多保留 15k）；手动 `/compact` 仅保留最近一轮用户对话，并在保存后缩略过大的工具返回结果（显式专家配置优先）。
+
+### 修复
+
+- 修复上下文压缩后，保留消息中的旧用量可能导致下一轮重复生成摘要、延迟回复的问题。
+- 多模态消息仅用用户文字召回记忆，纯图片消息跳过文本召回，发给模型的请求保留结构化图片块。
+- 补充 `tzdata`（`>=2026.2`）运行时依赖，修复无系统时区库环境下 `current_time` 报 `Unknown timezone` 的问题。
+
+### 变更
+
+- 将 `octop-memory` 最低版本提升至 `1.0.9`。
+- 将 `agent-client-protocol` 升级至 `>=1.1.0` 并改用显式 schema 模型以适配新版 ACP 协议。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增

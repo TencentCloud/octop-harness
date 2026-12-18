@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import AsyncGenerator
@@ -11,6 +12,7 @@ from functools import lru_cache
 from typing import Any
 
 from langchain_core.messages import BaseMessage
+from langgraph.errors import GraphBubbleUp, GraphRecursionError
 from langgraph.types import Command, Durability, Overwrite
 
 from octop_harness.memory.checkpoint_activity import _guarded_checkpoint_stream, checkpoint_activity
@@ -201,31 +203,126 @@ class LangGraphProtocol(ChatProtocol):
             result: dict[str, Any] = await self._graph.ainvoke({"messages": messages}, config=config, **options)
             return result
 
+    supports_model_resume = True
+
+    async def _latest(self, config: dict[str, Any]) -> Any:
+        opts = config.get("configurable") or {}
+        saver = getattr(self._graph, "checkpointer", None)
+        thread = opts.get("thread_id")
+        if not saver or not thread or opts.get("checkpoint_id") or opts.get("checkpoint_ns"):
+            return None
+        try:
+            async with checkpoint_activity(saver, thread):
+                return await self._graph.aget_state(config)
+        except Exception:
+            logger.warning("Cannot qualify latest model checkpoint", exc_info=True)
+            return None
+
+    @staticmethod
+    def _pending_model(state: Any, turn_id: str, *, limit: bool = False) -> dict[str, Any] | None:
+        if not turn_id or not state or state.next != ("model",) or len(state.tasks) != 1:
+            return None
+        task = state.tasks[0]
+        if task.name != "model" or task.interrupts or getattr(state, "interrupts", ()) or getattr(task, "state", None):
+            return None
+        meta = state.metadata or {}
+        checkpoint_id = state.config.get("configurable", {}).get("checkpoint_id")
+        if not checkpoint_id or meta.get("octop_turn_id") != turn_id or not isinstance(meta.get("step"), int):
+            return None
+        if not task.error and not limit:
+            return None
+        return {"id": checkpoint_id, "turn_id": turn_id, "task": task.id, "step": meta["step"], "limit": limit}
+
+    async def _start_input(
+        self, messages: list[Any], config: dict[str, Any], expected: dict[str, Any] | None, decide: bool
+    ) -> tuple[dict[str, Any] | None, int | None]:
+        graph_input: dict[str, Any] | None = {"messages": messages}
+        initial = await self._latest(config) if expected or decide else None
+        if expected is not None:
+            if (
+                messages
+                or not expected
+                or self._pending_model(initial, expected["turn_id"], limit=expected["limit"]) != expected
+            ):
+                raise ValueError("The model checkpoint is no longer resumable")
+            graph_input = None
+        # LangGraph starts an invocation at the preceding checkpoint step + 1.
+        # A new thread starts with metadata.step == -2 (before the input step).
+        first_step = (initial.metadata or {}).get("step", -2) if initial is not None else None
+        return graph_input, first_step
+
     async def stream(
         self,
         messages: list[Any],
         config: dict[str, Any],
         **kwargs: Any,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        splitter = ThinkSplitter()
-        async with aclosing(
-            _guarded_checkpoint_stream(
-                self._graph.astream(
-                    {"messages": messages},
-                    config=config,
-                    stream_mode=["values", "updates", "messages", "custom"],
-                    version="v2",
-                    **self._durability_options(kwargs),
-                ),
-                getattr(self._graph, "checkpointer", None),
-                str((config.get("configurable") or {}).get("thread_id") or ""),
-            )
-        ) as graph_chunks:
-            async for chunk in graph_chunks:
-                for event in self._project_chunk(chunk, splitter):
+        """Resume only a verified failed model, using LangGraph's latest-state input."""
+        decide = kwargs.pop("on_model_failure", None)
+        expected = kwargs.pop("resume_checkpoint", None)
+        turn_id = (config.get("metadata") or {}).get("octop_turn_id", "")
+        graph_input, first_step = await self._start_input(messages, config, expected, decide is not None)
+        limit = config.get("recursion_limit") or (getattr(self._graph, "config", None) or {}).get("recursion_limit")
+        options = self._durability_options(kwargs)
+        while True:
+            splitter = ThinkSplitter()
+            failed: Exception | None = None
+            async with aclosing(
+                _guarded_checkpoint_stream(
+                    self._graph.astream(
+                        graph_input,
+                        config=config,
+                        stream_mode=["values", "updates", "messages", "custom"],
+                        version="v2",
+                        **options,
+                    ),
+                    getattr(self._graph, "checkpointer", None),
+                    str((config.get("configurable") or {}).get("thread_id") or ""),
+                )
+            ) as graph_chunks:
+                while True:
+                    try:
+                        chunk = await anext(graph_chunks)
+                    except StopAsyncIteration:
+                        break
+                    except GraphBubbleUp:
+                        raise
+                    except Exception as exc:
+                        if not decide:
+                            raise
+                        failed = exc
+                        break
+                    for event in self._project_chunk(chunk, splitter):
+                        yield event
+            if failed is None:
+                for event in self._drain_splitter(splitter):
                     yield event
-        for event in self._drain_splitter(splitter):
-            yield event
+                return
+            reached = isinstance(failed, GraphRecursionError)
+            point = self._pending_model(await self._latest(config), turn_id, limit=reached)
+            if not point:
+                raise failed
+            delay = decide(failed, point)
+            if reached or delay is None or first_step is None or not isinstance(limit, int):
+                raise failed
+            spent = point["step"] - first_step
+            if spent < 0:
+                raise failed
+            remaining = limit - spent
+            if remaining < 1:
+                raise GraphRecursionError("Recursion limit reached during recovery") from failed
+            yield {"type": "turn.retrying", "phase": "waiting", "delay": delay}
+            await asyncio.sleep(delay)
+            if self._pending_model(await self._latest(config), turn_id) != point:
+                raise failed
+            # Omit checkpoint_id. Passing snapshot.config would replay history.
+            graph_input = None
+            config = {
+                **config,
+                "recursion_limit": remaining,
+                "metadata": {**config.get("metadata", {}), "resume_model_step": point["step"] + 1},
+            }
+            yield {"type": "turn.retrying", "phase": "resuming"}
 
     async def resume_stream(
         self,
@@ -338,6 +435,11 @@ class LangGraphProtocol(ChatProtocol):
             if node_name == "__interrupt__":
                 continue
             node_messages = _channel_messages(node_data.get("messages")) if isinstance(node_data, dict) else []
+            # The timestamp middleware writes copies of completed messages.
+            # They are checkpoint updates, never a second tool execution.
+            if node_name == "CheckpointTsMiddleware.before_model" and any(_live_tool_message(m) for m in node_messages):
+                out.append({"type": AgentEventType.STATE_UPDATE, "node": node_name, "data": node_data})
+                continue
             is_tool_result = any(_live_tool_message(m) for m in node_messages)
             if is_tool_result:
                 out.append({"type": AgentEventType.TOOL_RESULT, "node": node_name, "messages": node_messages})
