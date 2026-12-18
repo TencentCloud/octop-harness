@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 修复上下文压缩切断工具调用与结果，导致长会话无法继续的问题（#371）。
 - 修复上下文压缩后，保留消息中的旧用量可能导致下一轮重复生成摘要、延迟回复的问题。
 
 ## [1.0.15] - 2026-12-09

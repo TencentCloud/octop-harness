@@ -259,6 +259,59 @@ def _real_summarization_middleware(max_input_tokens: int = 100_000) -> Any:
     )
 
 
+@pytest.mark.parametrize("use_message_id", [True, False])
+def test_compaction_cutoff_keeps_parallel_tool_batch_intact(use_message_id: bool) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    mw = harden_summarization_middleware(_real_summarization_middleware())
+    calls = AIMessage(
+        content=[{"type": "thinking", "thinking": "old", "signature": "old-signature"}],
+        id="calls",
+        usage_metadata={"input_tokens": 84_000, "output_tokens": 2_000, "total_tokens": 86_000},
+        tool_calls=[
+            {"name": "lookup", "args": {"key": "one"}, "id": "call-1"},
+            {"name": "lookup", "args": {"key": "two"}, "id": "call-2"},
+        ],
+    )
+    first = ToolMessage(content="first result", id="result-1", tool_call_id="call-1")
+    second = ToolMessage(content="second result", id="result-2", tool_call_id="call-2")
+    recent = HumanMessage(content="continue", id="recent")
+    messages = [HumanMessage(content="older question", id="older"), calls, first, second, recent]
+    summary = HumanMessage(content="summary")
+    event = {
+        "summary_message": summary,
+        # Simulate a shifted index when the result ID can still be resolved.
+        "cutoff_index": 8 if use_message_id else 3,
+        "cutoff_message_id": second.id if use_message_id else None,
+        "created_at_index": 10 if use_message_id else 5,
+    }
+    recorded_event = event.copy()
+
+    result = mw._apply_event_to_messages(messages, event)
+
+    assert [message.id for message in result] == [summary.id, calls.id, first.id, second.id, recent.id]
+    assert [call["id"] for call in result[1].tool_calls] == [first.tool_call_id, second.tool_call_id]
+    assert result[1].content == []  # Don't replay the older, conversation-bound signature.
+    assert result[1].usage_metadata is None
+    assert calls.usage_metadata["total_tokens"] == 86_000
+    assert calls.content  # The persisted history and compaction event are not modified.
+    assert event == recorded_event
+    # A subsequent compaction must map the effective cutoff back to the same raw message.
+    assert mw._compute_state_cutoff(event, result.index(recent), messages) == messages.index(recent)
+
+
+def test_compaction_cutoff_skips_tool_results_when_the_parent_is_missing() -> None:
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    mw = harden_summarization_middleware(_real_summarization_middleware())
+    result = ToolMessage(content="orphaned result", id="result", tool_call_id="gone")
+    recent = HumanMessage(content="continue", id="recent")
+    summary = HumanMessage(content="summary")
+    event = {"summary_message": summary, "cutoff_index": 0, "cutoff_message_id": result.id}
+
+    assert mw._apply_event_to_messages([result, recent], event) == [summary, recent]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drop_prefix", [False, True])
 async def test_auto_compaction_ignores_usage_from_before_the_summary(drop_prefix: bool) -> None:
