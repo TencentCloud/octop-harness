@@ -48,7 +48,6 @@ in the conversation, not in a memory file.
 1. **`read_file`** the target memory file first. You're amending, not
    recreating.
 2. **`edit_file`** for small additions: add a bullet under the right section.
-   Use **`append_file`** when you only need to add a new line at the end.
 3. Keep entries terse: 1-2 lines per fact. Use bullets, not paragraphs.
 4. Group by section (e.g. `## Coding style`, `## User preferences`). Create
    a section before adding to it if one doesn't already exist.

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -65,6 +69,42 @@ class TestCurrentTime:
         match = _TS_RE.match(result)
         assert match is not None, result
         assert match["offset"] == "+0800"
+
+    def test_works_without_system_tz_database(self, tmp_path: Path) -> None:
+        """Resolve tz names through the tzdata wheel when no system DB exists.
+
+        A fresh interpreter runs with ``PYTHONTZPATH`` pointed at an empty
+        directory, so the system zoneinfo copy is invisible. The child first
+        asserts ``zoneinfo.TZPATH`` actually points at that directory — if the
+        env var were silently filtered the test would pass vacuously through
+        the system DB. This passes only when the ``tzdata`` runtime dependency
+        is installed, which is the regression it guards against: Windows and
+        ``python:*-slim`` images ship no system tz database.
+        """
+        empty_tz = tmp_path / "empty-tz"
+        empty_tz.mkdir()
+        script = (
+            "import sys\n"
+            "from zoneinfo import TZPATH\n"
+            "if TZPATH != (sys.argv[1],):\n"
+            "    sys.exit(f'PYTHONTZPATH not honored: TZPATH={TZPATH!r}')\n"
+            "from octop_harness.builtin.tools.current_time import current_time\n"
+            "print(current_time.invoke({'tz': 'Asia/Shanghai'}))\n"
+        )
+        env = {**os.environ, "PYTHONTZPATH": str(empty_tz), "PYTHONIOENCODING": "utf-8"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(empty_tz)],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        output = proc.stdout.strip()
+        assert not output.startswith("Error:"), output
+        assert "UTC+0800" in output
 
 
 class TestWebFetch:

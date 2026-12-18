@@ -442,13 +442,13 @@ class ACPService:
 
     @staticmethod
     def _prompt_blocks_to_models(blocks: list[dict[str, Any]]) -> list[Any]:
-        from acp import text_block
+        from acp.schema import TextContentBlock
 
         out: list[Any] = []
         for block in blocks:
             if block.get("type") != "text":
                 raise ACPConfigurationError("Only text prompt blocks are currently supported")
-            out.append(text_block(str(block.get("text", ""))))
+            out.append(TextContentBlock(type="text", text=str(block.get("text", ""))))
         return out
 
 

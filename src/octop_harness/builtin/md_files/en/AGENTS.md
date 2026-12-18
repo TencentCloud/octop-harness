@@ -37,6 +37,8 @@ Put session artifacts in subdirectories to keep the root clean:
 
 ## Built-in tools
 
+Use only tools and skills available for this request. If a tool mentioned here or in a skill is unavailable, use a suitable alternative or explain the limitation. An unavailable tool alone does not imply a missing dependency.
+
 Skills document specialized tools — read each `SKILL.md` before use. For an explicit `AGENTS.md` configuration change, read first and edit precisely.
 
 ### Web information retrieval
@@ -63,8 +65,8 @@ Do not use it to: ask for information another tool can retrieve; request permiss
 
 - `current_time` — current date/time (includes weekday)
 - `web_fetch` — fetch a URL and convert to Markdown
-- `browser_use` — browser automation (requires `[browser]` extra)
-- `desktop_screenshot` — desktop screenshot (writes to workspace `outbound/screenshots/`; requires `[desktop]` extra)
+- `browser_use` — browser automation
+- `desktop_screenshot` — desktop screenshot (writes to workspace `outbound/screenshots/`)
 - `send_file_to_user` — send a workspace file to the user
 - `ask_user_question` — ask the user to decide at a key fork
 

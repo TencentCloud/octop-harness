@@ -38,7 +38,13 @@ from typing import TYPE_CHECKING, Any
 
 from deepagents.backends.protocol import FileData, FileInfo
 
-from octop_harness.backends.cloud_storage_base import CloudStorageBackend
+from octop_harness.backends.cloud_storage_base import (
+    _HEAD_UNSUPPORTED,
+    CloudStorageBackend,
+    _UnsupportedSentinel,
+    parse_content_range_total,
+    read_stream_bounded,
+)
 
 if TYPE_CHECKING:
     from qcloud_cos import CosS3Client
@@ -134,6 +140,52 @@ class CosBackend(CloudStorageBackend):
     # ------------------------------------------------------------------
     # SDK primitives
     # ------------------------------------------------------------------
+
+    def _get_object_range(self, key: str, start: int, end: int) -> tuple[bytes, int | None] | None:
+        from qcloud_cos.cos_exception import CosServiceError
+
+        max_bytes = max(0, end - start + 1)
+        try:
+            resp = self._client.get_object(
+                Bucket=self._config.bucket,
+                Key=key,
+                Range=f"bytes={start}-{end}",
+            )
+        except CosServiceError as exc:
+            if exc.get_status_code() == 404 or exc.get_error_code() in {"NoSuchKey", "NoSuchObject"}:
+                return None
+            if exc.get_status_code() == 416 or exc.get_error_code() == "InvalidRange":
+                return (b"", 0)
+            raise
+
+        data = read_stream_bounded(resp["Body"].get_raw_stream(), max_bytes)
+        total = parse_content_range_total(resp.get("Content-Range") or resp.get("content-range"))
+        return (data, total)
+
+    def _head_object_size(self, key: str) -> int | None | _UnsupportedSentinel:
+        head_fn = getattr(self._client, "head_object", None)
+        if not callable(head_fn):
+            return _HEAD_UNSUPPORTED
+        from qcloud_cos.cos_exception import CosServiceError
+
+        try:
+            resp = head_fn(Bucket=self._config.bucket, Key=key)
+        except CosServiceError as exc:
+            if exc.get_status_code() == 404 or exc.get_error_code() in {"NoSuchKey", "NoSuchObject"}:
+                return None
+            raise
+        if not isinstance(resp, dict):
+            return None
+        raw_len = resp.get("Content-Length")
+        if raw_len is None:
+            raw_len = resp.get("content-length")
+        if raw_len is None:
+            return None
+        try:
+            size = int(raw_len)
+        except (TypeError, ValueError):
+            return None
+        return size if size >= 0 else None
 
     def _get_file_data(self, path: str) -> FileData | None:
         key = self._key(path)

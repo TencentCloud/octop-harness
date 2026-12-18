@@ -7,7 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Use only user text for multimodal memory recall while retaining image blocks in model requests.
+### 变更
+
+- 多模态消息只用用户文字召回记忆，纯图片消息跳过文本召回，发给模型的请求保留图片块。
+
+### 新增
+
+- LangGraph 流支持宿主按原生 checkpoint 继续中断的模型节点，复用原取消机制和文件变更窗口。增加手动续跑校验，过滤时间戳更新导致的重复工具结果。
+
+- 新增 `e2b_compat` 远程沙箱后端，通过 E2B SDK 兼容接口执行命令和文件操作。安装 `octop-harness[e2b_compat]`，backend spec 使用 `{"type": "e2b_compat"}`。
+
+## [1.0.15] - 2026-12-09
+
+### 新增
+
+- 模型调用支持无状态 Responses API、动态凭证和过滤服务端不支持的参数。
+- 新增 `on_aux_usage` 回调，可统计后台模型调用用量。
+- ACP 审批卡展示命令和路径，宿主可用 `is_readonly_shell_command` 识别简单的只读命令。
+
+### 修复
+
+- CubeSandbox 将上传文件和命令生成的文件放入同一访客工作区，归档时可一并收集。
+- 工作区支持查询文件元数据和按范围读取，读取大文件时可限制数据量。
+- 流式调用取消或关闭时限制清理等待时间，恢复人工审批后的调用也支持取消。
+- 重新应用安全策略时保留会话审批条件和额外工具，修正内置技能中过时的工具指引。
+
+### 变更
+
+- `octop-browser` 最低版本升至 `1.0.1`。
+
+## [1.0.14] - 2026-12-02
+
+### 新增
+
+- 新增腾讯云 TokenHub 媒体生成服务，支持 3D 生成。
+- MCP 工具可按连接器分组，并支持通过连接器元数据设置工具描述前缀。
+
+### 修复
+
+- 修复 OpenAI SDK 3.x 下创建 OpenAI 兼容模型时出现的 `Invalid timeout` 错误，保留既有连接、读取、写入和连接池超时设置（#336）。
+- 更新 Kimi 搜索接口，支持显式选择服务区域。
+- 插件重载、卸载或加载失败时清理子模块缓存，避免继续使用旧代码。
+
 ### 变更
 
 - 将 `octop-memory` 最低版本提升至 `1.0.8`。

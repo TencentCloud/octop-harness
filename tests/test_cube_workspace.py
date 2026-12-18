@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import re
+import shlex
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from deepagents.backends.protocol import FileDownloadResponse, FileUploadResponse
+from deepagents.backends.protocol import FileDownloadResponse, FileUploadResponse, LsResult
 
-from octop_harness.backends import CubeSandbox, resolve_backend
+from octop_harness.backends import CubeSandbox, MountedCompositeBackend, resolve_backend
 from octop_harness.backends import cube_workspace as module
 from octop_harness.backends.cube_workspace import CubeWorkspaceBackup, CubeWorkspaceError, default_workspace_prefix
+from octop_harness.backends.workspace import BackendWorkspace
 
 
 class FakeStorage:
@@ -41,6 +47,18 @@ class FakeStorage:
         return [FileUploadResponse(path=path) for path, _ in files]
 
 
+class _SdkCommands:
+    """SDK ``sandbox.commands.run`` stand-in used when a handle is attached."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+
+    def run(self, command: str, timeout: int | None = None) -> SimpleNamespace:
+        del timeout
+        self.ran.append(command)
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+
 class FakeSandbox:
     """Minimal sandbox surface used by restore/archive."""
 
@@ -50,7 +68,7 @@ class FakeSandbox:
         self.files = dict(files or {})
         self.find_output = find_output
         self.written: list[tuple[str, bytes]] = []
-        self.commands: list[str] = []
+        self.commands = _SdkCommands()
 
     def kill(self) -> None:
         self.files.clear()
@@ -72,7 +90,7 @@ class FakeSandbox:
 
     def execute(self, command: str, *, timeout: int | None = None) -> SimpleNamespace:
         del timeout
-        self.commands.append(command)
+        self.commands.ran.append(command)
         return SimpleNamespace(output=self.find_output, exit_code=0)
 
 
@@ -188,3 +206,176 @@ def test_archive_requires_a_configured_backup() -> None:
         workspace_backup=CubeWorkspaceBackup(storage=FakeStorage(), prefix="/p"),
     )
     assert backed.archives_workspace is True
+
+
+class _InMemorySdkFiles:
+    def __init__(self, store: dict[str, bytes]) -> None:
+        self._store = store
+
+    def write(self, path: str, content: bytes) -> None:
+        self._store[path] = bytes(content)
+
+    def read(self, path: str, *, format: str = "bytes") -> bytes:
+        del format
+        if path not in self._store:
+            raise FileNotFoundError(path)
+        return self._store[path]
+
+
+class _InMemorySdkCommands:
+    def __init__(self, store: dict[str, bytes]) -> None:
+        self._store = store
+
+    def run(self, command: str, *, timeout: int = 120) -> SimpleNamespace:
+        del timeout
+        tokens = shlex.split(command)
+        if "find" in tokens:
+            idx = tokens.index("find")
+            root = tokens[idx + 1].rstrip("/")
+            prefix = f"{root}/"
+            matches = sorted(k for k in self._store if k.startswith(prefix))
+            return SimpleNamespace(stdout="\n".join(matches), stderr="", exit_code=0)
+        mv_match = re.search(r"mv -- (.+?) (.+)$", command)
+        if mv_match:
+            src = shlex.split(mv_match.group(1))[0]
+            dest = shlex.split(mv_match.group(2))[0]
+            if src in self._store:
+                self._store[dest] = self._store.pop(src)
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        rm_match = re.search(r"rm -rf -- (.+)$", command)
+        if rm_match:
+            target = shlex.split(rm_match.group(1))[0].rstrip("/")
+            for key in [k for k in self._store if k == target or k.startswith(f"{target}/")]:
+                del self._store[key]
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        b64_match = re.search(r"base64\.b64decode\('([^']+)'\)", command)
+        if b64_match and "max_bytes =" in command:
+            path = base64.b64decode(b64_match.group(1)).decode("utf-8")
+            offset_m = re.search(r"offset = (\d+)", command)
+            max_m = re.search(r"max_bytes = (\d+)", command)
+            offset = int(offset_m.group(1)) if offset_m else 0
+            max_bytes = int(max_m.group(1)) if max_m else 0
+            if path not in self._store:
+                payload: dict[str, Any] = {"error": "file_not_found"}
+            else:
+                data = self._store[path]
+                chunk = data[offset : offset + max_bytes] if max_bytes > 0 else b""
+                payload = {
+                    "b64": base64.b64encode(chunk).decode("ascii"),
+                    "eof": offset + len(chunk) >= len(data),
+                    "size": len(data),
+                }
+            return SimpleNamespace(stdout=json.dumps(payload), stderr="", exit_code=0)
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+
+class _InMemorySdkSandbox:
+    sandbox_id = "cube-in-memory"
+
+    def __init__(self) -> None:
+        self.store: dict[str, bytes] = {}
+        self.files = _InMemorySdkFiles(self.store)
+        self.commands = _InMemorySdkCommands(self.store)
+
+    def kill(self) -> None:
+        self.store.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox_dir", ["/workspace", "/data/ws"])
+async def test_backend_workspace_writes_inbound_under_sandbox_dir_and_archives(
+    tmp_path: Path, sandbox_dir: str
+) -> None:
+    sdk_sandbox = _InMemorySdkSandbox()
+    storage = FakeStorage()
+    backup = CubeWorkspaceBackup(
+        storage=storage,
+        prefix="/cube-workspaces/alice/bot-1",
+        sandbox_dir=sandbox_dir,
+    )
+    remote = CubeSandbox(
+        sandbox=sdk_sandbox,
+        octop_user="alice",
+        octop_agent="bot-1",
+        workspace_backup=backup,
+    )
+    ws = BackendWorkspace(remote, tmp_path / "host-ws")
+
+    await ws.aupload_bytes("inbound/1783510288_report.pdf", b"%PDF-1.4")
+    ws.write_text("SOUL.md", "hello", force=True)
+    ws.mkdir("drafts")
+    await ws.aupload_bytes("drafts/a.txt", b"draft")
+    ws.move("drafts/a.txt", "drafts/b.txt")
+
+    assert sdk_sandbox.store == {
+        f"{sandbox_dir}/inbound/1783510288_report.pdf": b"%PDF-1.4",
+        f"{sandbox_dir}/SOUL.md": b"hello",
+        f"{sandbox_dir}/drafts/b.txt": b"draft",
+    }
+    assert await ws.adownload_bytes("inbound/1783510288_report.pdf") == b"%PDF-1.4"
+    assert ws.read_text("SOUL.md") == "hello"
+
+    async def fake_als(_p: str) -> LsResult:
+        return LsResult(entries=[{"path": f"{sandbox_dir}/inbound/1783510288_report.pdf", "is_dir": False}])
+
+    remote.als = fake_als  # type: ignore[method-assign]
+    remote.ls = lambda _p: LsResult(  # type: ignore[method-assign]
+        entries=[{"path": f"{sandbox_dir}/inbound/1783510288_report.pdf", "is_dir": False}]
+    )
+    listed = await ws.als("inbound")
+    assert listed is not None and listed.entries is not None
+    assert [entry["path"] for entry in listed.entries] == ["inbound/1783510288_report.pdf"]
+    assert ws.list_dir("inbound") == [{"path": "inbound/1783510288_report.pdf", "is_dir": False}]
+
+    assert remote.archive_workspace() == 3
+    assert storage.files == {
+        "/cube-workspaces/alice/bot-1/inbound/1783510288_report.pdf": b"%PDF-1.4",
+        "/cube-workspaces/alice/bot-1/SOUL.md": b"hello",
+        "/cube-workspaces/alice/bot-1/drafts/b.txt": b"draft",
+    }
+
+    ws.delete("drafts/b.txt")
+    assert f"{sandbox_dir}/drafts/b.txt" not in sdk_sandbox.store
+
+
+def test_composite_cubesandbox_preserves_sandbox_workspace_dir_and_archive(tmp_path: Path) -> None:
+    sdk_sandbox = _InMemorySdkSandbox()
+    storage = FakeStorage()
+    backup = CubeWorkspaceBackup(storage=storage, prefix="/cube-workspaces/alice/bot-1")
+    remote = CubeSandbox(
+        sandbox=sdk_sandbox,
+        octop_user="alice",
+        octop_agent="bot-1",
+        workspace_backup=backup,
+    )
+    composite = MountedCompositeBackend(default=remote, routes={})
+    assert composite.sandbox_fs is True
+    assert composite.sandbox_workspace_dir == "/workspace"
+    assert composite.archives_workspace is True
+
+    ws = BackendWorkspace(composite, tmp_path / "host-ws")
+    ws.upload_bytes("inbound/photo.png", b"png")
+    assert sdk_sandbox.store == {"/workspace/inbound/photo.png": b"png"}
+    assert composite.archive_workspace() == 1
+    assert storage.files == {"/cube-workspaces/alice/bot-1/inbound/photo.png": b"png"}
+
+
+def test_host_workspace_prefix_remaps_to_sandbox_dir_but_external_abs_paths_stay_unchanged(
+    tmp_path: Path,
+) -> None:
+    host_ws = (tmp_path / "host-ws").resolve()
+    host_ws.mkdir()
+    sdk_sandbox = _InMemorySdkSandbox()
+    remote = CubeSandbox(
+        sandbox=sdk_sandbox,
+        octop_user="alice",
+        octop_agent="bot-1",
+        workspace_backup=CubeWorkspaceBackup(storage=FakeStorage(), prefix="/cube-workspaces/alice/bot-1"),
+    )
+    ws = BackendWorkspace(remote, host_ws)
+
+    assert ws.resolve_path(str(host_ws / "inbound" / "doc.pdf")) == "/workspace/inbound/doc.pdf"
+    assert ws.resolve_path("/workspace/inbound/doc.pdf") == "/workspace/inbound/doc.pdf"
+    assert ws.resolve_path("/tmp/outside.txt") == "/tmp/outside.txt"
+    ws.upload_bytes(str(host_ws / "inbound" / "doc.pdf"), b"pdf")
+    assert sdk_sandbox.store == {"/workspace/inbound/doc.pdf": b"pdf"}
