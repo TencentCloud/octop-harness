@@ -48,6 +48,7 @@ from octop_harness.middleware.checkpoint_ts import CheckpointTsMiddleware
 from octop_harness.middleware.context_usage import ContextUsageMiddleware
 from octop_harness.middleware.file_capture import FileCaptureMiddleware
 from octop_harness.middleware.file_changes import FileChangeTracker
+from octop_harness.middleware.mcp_scope import _RESUME_ACTOR, MCPAuthorizer, MCPPreparer, MCPToolScopeMiddleware
 from octop_harness.middleware.mcp_tool_error import McpToolErrorMiddleware
 from octop_harness.middleware.mcp_tools import MCPToolMiddleware
 from octop_harness.middleware.media_offload import MediaOffloadMiddleware
@@ -203,6 +204,7 @@ class HarnessAgent:
         self._config = config
         self._team_manager = team_manager
         self._agent_id = agent_id
+        self._mcp_tool_scope: MCPToolScopeMiddleware | None = None
 
         self._init_paths()
         # Map agent-facing workspace → host path before backend resolve so
@@ -417,23 +419,62 @@ class HarnessAgent:
             bootstrap_marker=self._config.bootstrap_marker,
         )
 
+    def enable_mcp_tool_scope(
+        self,
+        *,
+        authorize: MCPAuthorizer,
+        prepare: MCPPreparer | None = None,
+    ) -> MCPToolScopeMiddleware:
+        """Opt into actor- and version-scoped MCP tools before sharing the graph.
+
+        Existing MCP tools are removed from the graph. Register the authorized
+        catalogs through the returned scope, and pass the authenticated actor
+        in `ChatRequest.user` and `resume_hitl(mcp_actor=...)`. A host may provide
+        `prepare` to refresh an invalidated catalog for a paused invocation.
+        """
+        with self._lifecycle_lock:
+            if self._in_flight:
+                raise RuntimeError("Enable MCP tool scope before starting invocations")
+            if self._mcp_tool_scope is not None:
+                raise RuntimeError("MCP tool scope is already enabled")
+            if (self.config.managed_runner or "").strip():
+                raise ValueError("MCP tool scope requires a local harness graph")
+            scope = MCPToolScopeMiddleware(self, authorize=authorize, prepare=prepare)
+            self._mcp_tool_scope = scope
+            try:
+                self._replace_mcp_tools([])
+            except Exception:
+                self._mcp_tool_scope = None
+                raise
+            return scope
+
     def append_mcp_tools(self, extra_tools: list[Any]) -> None:
         """Append in-process MCP tools (deduped by name) and recompile the agent graph."""
+        if self._mcp_tool_scope is not None:
+            raise RuntimeError("Register MCP tools through the enabled scope")
         if not extra_tools:
             return
         existing = mcp_tool_names(self._mcp_tools)
         new_tools = [tool for tool in extra_tools if getattr(tool, "name", None) not in existing]
-        if not new_tools:
-            return
-        self._mcp_tools = list(new_tools) + list(self._mcp_tools)
-        self._mcp_tool_name_set = mcp_tool_names(self._mcp_tools)
-        self._init_graph()
+        if new_tools:
+            self._replace_mcp_tools([*new_tools, *self._mcp_tools])
 
     def replace_mcp_tools(self, tools: list[Any]) -> None:
         """Replace in-process MCP tools and recompile the agent graph."""
+        if self._mcp_tool_scope is not None:
+            raise RuntimeError("Register MCP tools through the enabled scope")
+        self._replace_mcp_tools(tools)
+
+    def _replace_mcp_tools(self, tools: list[Any]) -> None:
+        previous = self._mcp_tools
         self._mcp_tools = list(tools)
         self._mcp_tool_name_set = mcp_tool_names(self._mcp_tools)
-        self._init_graph()
+        try:
+            self._init_graph()
+        except Exception:
+            self._mcp_tools = previous
+            self._mcp_tool_name_set = mcp_tool_names(previous)
+            raise
 
     def inject_mcp_tools(self, extra_tools: list[Any]) -> None:
         """Alias for :meth:`append_mcp_tools` (Orca gateway in-process MCP injection)."""
@@ -643,6 +684,9 @@ class HarnessAgent:
                     raise ValueError("A model resume requires LangGraph and no new messages")
                 messages: list[Any] = []
                 config = prepared.to_runnable_config()
+                if self._mcp_tool_scope is not None:
+                    config["configurable"].pop(_RESUME_ACTOR, None)
+                    config["configurable"]["user"] = prepared.user
             else:
                 messages, config, proto = self._prepare_call(prepared, protocol)
             thread_id = prepared.thread_id or ""
@@ -695,13 +739,16 @@ class HarnessAgent:
         *,
         protocol: str | None = None,
         durability: Durability | None = None,
+        mcp_actor: str | None = None,
     ) -> AsyncGenerator[Any, None]:
         """Resume a paused interrupt, retaining its process-local request scope.
 
         The host must authorize the caller before resuming. User identity, tool
         selections and other config belong to the paused request, not a different
         thread's most recent invocation. A new stream replaces that thread's scope.
-        Pass ``durability`` to override the default for this resume.
+        Pass ``durability`` to override the default for this resume. For an
+        agent using MCP tool scope, pass the authenticated caller as
+        ``mcp_actor``; omitting it denies scoped tool execution.
         """
         proto = self._get_protocol(protocol)
         resume_stream = getattr(proto, "resume_stream", None)
@@ -710,6 +757,8 @@ class HarnessAgent:
             raise ValueError(msg)
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
+        if getattr(self, "_mcp_tool_scope", None) is not None:
+            config["configurable"][_RESUME_ACTOR] = mcp_actor
         paused = False
         options = {"durability": durability} if durability is not None else {}
         async with self._invocation():
@@ -1767,14 +1816,7 @@ class HarnessAgent:
         # rewrites (relative-path resolution, legacy Windows paths).
         chain.append(self._file_capture)
 
-        if cfg.mcp_server_configs or self._mcp_tool_name_set:
-            chain.append(
-                MCPToolMiddleware(
-                    server_names=cfg.mcp_server_configs,
-                    mcp_tool_names=self._mcp_tool_name_set,
-                    default_servers=cfg.mcp_default_servers,
-                )
-            )
+        chain.extend(self._build_mcp_middleware())
 
         if cfg.model_retry_enabled:
             chain.append(
@@ -1883,6 +1925,20 @@ class HarnessAgent:
 
         return chain
 
+    def _build_mcp_middleware(self) -> list[Any]:
+        if self._mcp_tool_scope is not None:
+            return [self._mcp_tool_scope]
+        cfg = self._config
+        if cfg.mcp_server_configs or self._mcp_tool_name_set:
+            return [
+                MCPToolMiddleware(
+                    server_names=cfg.mcp_server_configs,
+                    mcp_tool_names=self._mcp_tool_name_set,
+                    default_servers=cfg.mcp_default_servers,
+                )
+            ]
+        return []
+
     def _build_tool_search_middleware(self) -> Any | None:
         cfg = self._config
         deferred_tools = cfg.deferred_tools
@@ -1945,14 +2001,18 @@ class HarnessAgent:
 
         cfg = self._config
         config_specs = list(cfg.subagents or ())
+        specs: list[Any]
         if not cfg.subagents_auto_load:
-            return self._attach_subagent_file_capture(config_specs)
-        loaded = load_subagents_from_workspace(
-            self._workspace,
-            subagents_path=cfg.subagents_path,
-            parent_tools=parent_tools,
-        )
-        specs = merge_subagents(loaded, config_specs)
+            if self._mcp_tool_scope is None:
+                return self._attach_subagent_file_capture(config_specs)
+            specs = [dict(spec) for spec in config_specs]
+        else:
+            loaded = load_subagents_from_workspace(
+                self._workspace,
+                subagents_path=cfg.subagents_path,
+                parent_tools=parent_tools,
+            )
+            specs = merge_subagents(loaded, config_specs)
         # Subagents do not inherit the parent's middleware chain, so the
         # MCPToolMiddleware that hides MCP tools on the main agent never runs for
         # them. Strip every MCP tool here at compile time so subagents match the
@@ -2241,7 +2301,11 @@ class HarnessAgent:
         Shared by ``call`` / ``stream`` / ``stream_events``.
         """
         req = ChatRequest.coerce(request)
-        return req.normalize_messages(), req.to_runnable_config(), self._get_protocol(protocol)
+        config = req.to_runnable_config()
+        if getattr(self, "_mcp_tool_scope", None) is not None:
+            config["configurable"].pop(_RESUME_ACTOR, None)
+            config["configurable"]["user"] = req.user
+        return req.normalize_messages(), config, self._get_protocol(protocol)
 
     def _get_protocol(self, name: str | None) -> ChatProtocol:
         """Resolve a protocol by name (cached). ``None`` → config default."""
