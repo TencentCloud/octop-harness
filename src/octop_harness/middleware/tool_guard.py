@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
@@ -20,6 +20,8 @@ from octop_harness.security.tool_guard.engine import (
     format_block_message,
 )
 
+OnNoApproverAction = Literal["interrupt", "reject"]
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,12 +34,27 @@ class ToolGuardMiddleware(AgentMiddleware[Any, Any]):
         enabled: bool = True,
         mode: ToolGuardMode = "block",
         rules_dir: Path | str | None = None,
+        on_no_approver: OnNoApproverAction = "interrupt",
     ) -> None:
         super().__init__()
         self._engine = ToolGuardEngine(enabled=enabled, mode=mode, rules_dir=rules_dir)
+        self._on_no_approver = on_no_approver
 
-    def configure(self, *, enabled: bool | None = None, mode: ToolGuardMode | None = None) -> None:
+    @property
+    def on_no_approver(self) -> OnNoApproverAction:
+        """What to do in ``require_approval`` mode when the host has no approver."""
+        return self._on_no_approver
+
+    def configure(
+        self,
+        *,
+        enabled: bool | None = None,
+        mode: ToolGuardMode | None = None,
+        on_no_approver: OnNoApproverAction | None = None,
+    ) -> None:
         self._engine.configure(enabled=enabled, mode=mode)
+        if on_no_approver is not None:
+            self._on_no_approver = on_no_approver
 
     async def awrap_tool_call(
         self,
@@ -54,6 +71,22 @@ class ToolGuardMiddleware(AgentMiddleware[Any, Any]):
             return await handler(request)
 
         if self._engine.mode == "require_approval" and self._engine.should_block(result):
+            if self._on_no_approver == "reject":
+                logger.warning(
+                    "Tool guard auto-rejected %s (%d finding(s)): no approver",
+                    tool_name,
+                    len(result.findings),
+                )
+                message = (
+                    "Tool call rejected by security policy: no approver is available in this channel. "
+                    "Rewrite the call to avoid the findings below and retry.\n"
+                    + format_block_message(result, mode="require_approval")
+                )
+                return ToolMessage(
+                    content=message,
+                    tool_call_id=str(tool_call.get("id", "")),
+                    status="error",
+                )
             return await self._await_approval(request, handler, result)
 
         if self._engine.should_block(result):
@@ -119,4 +152,4 @@ class ToolGuardMiddleware(AgentMiddleware[Any, Any]):
         )
 
 
-__all__ = ["ToolGuardMiddleware"]
+__all__ = ["OnNoApproverAction", "ToolGuardMiddleware"]

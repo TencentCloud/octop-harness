@@ -105,3 +105,31 @@ def test_list_guard_rule_catalog_nonempty() -> None:
     assert "id" in first
     assert "patterns" in first
     assert "severity" in first
+
+
+def test_tool_guard_on_no_approver_round_trip() -> None:
+    policy = SecurityPolicy.from_dict(
+        {"tool_guard": {"enabled": True, "mode": "require_approval", "on_no_approver": "reject"}}
+    )
+    assert policy.tool_guard.on_no_approver == "reject"
+    assert policy.to_dict()["tool_guard"]["on_no_approver"] == "reject"
+
+    restored = SecurityPolicy.from_dict(policy.to_dict())
+    assert restored.tool_guard.mode == "require_approval"
+    assert restored.tool_guard.on_no_approver == "reject"
+
+    default = SecurityPolicy.from_dict({"tool_guard": {"enabled": False, "mode": "warn"}})
+    assert default.tool_guard.on_no_approver == "interrupt"
+
+    invalid = SecurityPolicy.from_dict({"tool_guard": {"on_no_approver": "approve"}})
+    assert invalid.tool_guard.on_no_approver == "interrupt"
+
+
+def test_security_policy_applies_on_no_approver() -> None:
+    from octop_harness.config import HarnessAgentConfig
+
+    policy = SecurityPolicy.from_dict({"tool_guard": {"on_no_approver": "reject"}})
+    cfg = HarnessAgentConfig(name="demo", workspace_dir="/tmp/demo")
+    applied = policy.apply_to_config(cfg)
+    assert applied.tool_guard_on_no_approver == "reject"
+    assert HarnessAgentConfig.from_dict(applied.to_dict()).tool_guard_on_no_approver == "reject"

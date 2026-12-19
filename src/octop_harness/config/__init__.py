@@ -769,6 +769,10 @@ class HarnessAgentConfig:
     tool_guard_enabled: bool = True
     tool_guard_mode: Literal["block", "warn", "require_approval"] = "block"
     tool_guard_rules_dir: str | Path | None = None
+    # "interrupt" keeps the interactive approval flow; hosts that cannot supply
+    # an approver (headless / one-shot CLI) set "reject" to get an actionable
+    # denial instead of a turn that never advances.
+    tool_guard_on_no_approver: Literal["interrupt", "reject"] = "interrupt"
 
     # —— Ask user (agent-initiated question) ——
     # Mounts the ``ask_user_question`` tool and pauses the graph on it via a
@@ -1213,6 +1217,7 @@ class HarnessAgentConfig:
             "tool_guard_rules_dir": _path_to_str(self.tool_guard_rules_dir)
             if self.tool_guard_rules_dir is not None
             else None,
+            "tool_guard_on_no_approver": self.tool_guard_on_no_approver,
             "ask_user_enabled": self.ask_user_enabled,
             "team_enabled": self.team_enabled,
             "team_peers": list(self.team_peers) if self.team_peers is not None else None,
@@ -1442,6 +1447,10 @@ def _validate_enum_choices(config: HarnessAgentConfig) -> None:
         )
     if config.language not in ("en", "zh"):
         raise ValueError(f"language must be 'en' or 'zh', got {config.language!r}")
+    if config.tool_guard_on_no_approver not in ("interrupt", "reject"):
+        raise ValueError(
+            f"tool_guard_on_no_approver must be 'interrupt' or 'reject', got {config.tool_guard_on_no_approver!r}",
+        )
 
 
 def _validate_summarization_settings(config: HarnessAgentConfig) -> None:
