@@ -65,7 +65,7 @@ remote-backends = [
 docker = ["docker>=7.0"]
 opensandbox = ["opensandbox>=0.1.16,<1.2"]
 cubesandbox = ["e2b>=2.64,<3"]
-cubesandbox-native = ["cubesandbox>=0.8,<0.9"]
+cubesandbox-native = ["cubesandbox>=0.8,<0.10"]
 e2b_compat = ["e2b>=2.64,<3"]
 observability = ["langfuse>=4.9.0"]
 acp = ["agent-client-protocol>=1.1.0,<2", "psutil>=5.9"]
