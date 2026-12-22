@@ -48,7 +48,7 @@ else:
 
 ProtocolName = Literal["openai", "anthropic", "bedrock"]
 InputModality = Literal["text", "image", "audio", "video"]
-MediaProviderName = Literal["volcengine", "dashscope", "minimax", "tencent-tokenhub"]
+MediaProviderName = Literal["volcengine", "dashscope", "minimax", "tencent-tokenhub", "openai-compatible"]
 
 DEFAULT_CONFIG_FILENAME = "octop-harness.json"
 
@@ -80,6 +80,13 @@ _MEDIA_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str, str, str]] = {
         "hy-image-v3.5-preview",
         "hy-video-v1.5",
         "hy-3d-3.6",
+    ),
+    "openai-compatible": (
+        "OPENAI_COMPATIBLE_MEDIA_API_KEY",
+        "https://api.openai.com/v1",
+        "gpt-image-1",
+        "",
+        "",
     ),
 }
 
