@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 新增图片专用 `openai-compatible` 生成服务商，支持自定义 OpenAI 兼容网关（例如 New API）的 API URL、API Key 和模型 ID。
+
 ## [1.0.16] - 2026-12-18
 
 ### 新增
