@@ -226,6 +226,23 @@ def test_reuse_only_never_creates_a_sandbox(managed_sdk: Mock) -> None:
     managed_sdk.Sandbox.create.assert_not_called()
 
 
+def test_destroy_managed_sandbox_accepts_workspace_backup_spec(managed_sdk: Mock, sandbox: Mock) -> None:
+    _open_managed().close()
+    spec = {
+        "type": "cubesandbox",
+        "octop_user": "user",
+        "octop_agent": "agent",
+        "octop_scope": "agent",
+        "lock_dsn": "fixture",
+        "workspace_backup": {"type": "cos", "bucket": "artifacts"},
+        "workspace_backup_path": "/data",
+        "workspace_backup_prefix": "/cube-workspaces/user/agent",
+        "workspace_backup_max_files": 100,
+    }
+    assert backend.destroy_cube_sandbox(spec) is True
+    sandbox.kill.assert_called_once()
+
+
 def _postgres_worker(dsn: str, state: Path, barrier: Barrier) -> None:
     sdk = Mock(__name__="cubesandbox")
 

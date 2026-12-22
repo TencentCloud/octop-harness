@@ -628,7 +628,10 @@ def destroy_cube_sandbox(spec: dict[str, Any]) -> bool:
     Returns ``True`` when an existing sandbox was found and destroyed, or
     ``False`` when no matching sandbox exists.
     """
-    kwargs = {key: value for key, value in spec.items() if key != "type"}
+    # workspace_backup* are build-only mirror options: destroying a sandbox
+    # neither restores nor archives its workspace, and CubeSandbox accepts a
+    # resolved backup object rather than the raw nested spec dict.
+    kwargs = {key: value for key, value in spec.items() if key != "type" and not key.startswith("workspace_backup")}
     kwargs["reuse_only"] = True
     try:
         sandbox = CubeSandbox(**kwargs)
