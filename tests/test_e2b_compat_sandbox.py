@@ -51,6 +51,12 @@ class _FakeSandboxNotRunningError(_FakeTimeoutError):
     pass
 
 
+class _FakeSandboxError(Exception):
+    def __init__(self, message: str = "", *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class _FakeSandboxUnreachableError(_FakeTimeoutError):
     pass
 
@@ -184,6 +190,7 @@ def _install_fake_e2b(
     mod.FileNotFoundException = _FakeFileNotFoundError  # type: ignore[attr-defined]
     mod.AuthenticationException = _FakeAuthError  # type: ignore[attr-defined]
     mod.SandboxNotRunningException = _FakeSandboxNotRunningError  # type: ignore[attr-defined]
+    mod.SandboxException = _FakeSandboxError  # type: ignore[attr-defined]
     mod.SandboxUnreachableException = _FakeSandboxUnreachableError  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "e2b", mod)
     monkeypatch.setattr(e2b_compat_sandbox, "e2b", mod)
@@ -727,3 +734,54 @@ def test_persistent_reconnect_cleans_up_handle_on_concurrent_close(
 
     assert len(created_during_close) == 1
     assert created_during_close[0].closed is True
+
+
+def test_persistent_reconnect_retries_on_409_conflict_for_concurrent_burst(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import concurrent.futures
+    import threading
+
+    _created_calls, registry = _install_fake_e2b(monkeypatch)
+    monkeypatch.setattr(e2b_compat_sandbox, "_CONNECT_RETRY_INITIAL_DELAY_SECONDS", 0.01)
+    monkeypatch.setattr(e2b_compat_sandbox, "_CONNECT_RETRY_MAX_DELAY_SECONDS", 0.02)
+
+    attempts = 0
+    attempts_lock = threading.Lock()
+    barrier = threading.Barrier(3)
+
+    def _connect_after_409(sandbox_id: str, **kwargs: Any) -> _FakeRemoteSandbox:
+        nonlocal attempts
+        with attempts_lock:
+            attempts += 1
+            current_attempt = attempts
+        if current_attempt <= 2:
+            raise _FakeSandboxError("409: conflict", status_code=409)
+        fresh = _FakeRemoteSandbox(sandbox_id, metadata=dict(registry[sandbox_id].metadata), token="tok-ready")
+        fresh.next_stdout = "ok"
+        registry[sandbox_id] = fresh
+        return fresh
+
+    monkeypatch.setattr(e2b_compat_sandbox.e2b.Sandbox, "connect", staticmethod(_connect_after_409))
+
+    sbx = E2BCompatSandbox(
+        api_url="https://shared.internal",
+        api_key="key-1",
+        lifecycle="persistent",
+        octop_user="42",
+        octop_agent="XHWWHF",
+    )
+    stale = registry["sbx-1"]
+
+    def _fail_unreachable(command: str, *, timeout: int | None = None) -> _FakeCmdResult:
+        barrier.wait(timeout=5)
+        raise _FakeSandboxUnreachableError("unreachable")
+
+    stale.commands.run = _fail_unreachable  # type: ignore[method-assign]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda i: sbx.execute(f"echo {i}"), range(3)))
+
+    assert all(r.exit_code == 0 and r.output == "ok" for r in results)
+    assert attempts == 3
+    sbx.close()

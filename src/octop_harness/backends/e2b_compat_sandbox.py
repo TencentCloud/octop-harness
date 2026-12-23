@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import PurePosixPath
@@ -41,6 +42,31 @@ _CREATION_LOCKS_GUARD = threading.Lock()
 _CREATION_LOCKS: dict[tuple[str, str, tuple[tuple[str, str], ...]], threading.Lock] = {}
 _RECONNECT_LOCKS_GUARD = threading.Lock()
 _RECONNECT_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+_CONNECT_RETRY_TIMEOUT_SECONDS = 15.0
+_CONNECT_RETRY_INITIAL_DELAY_SECONDS = 0.5
+_CONNECT_RETRY_MAX_DELAY_SECONDS = 2.0
+
+
+def _retry_with_backoff[T](
+    operation: Callable[[], T],
+    *,
+    should_retry: Callable[[Exception], bool],
+    timeout: float,
+    initial_delay: float,
+    max_delay: float,
+) -> T:
+    """Retry *operation* with bounded exponential backoff while *should_retry* holds."""
+    deadline = time.monotonic() + timeout
+    delay = initial_delay
+    while True:
+        try:
+            return operation()
+        except Exception as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not should_retry(exc):
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, max_delay)
 
 
 def _load_sdk() -> Any:
@@ -389,6 +415,24 @@ class E2BCompatSandbox(BaseSandbox):
             else:
                 yield
 
+    def _is_transient_connect_error(self, exc: Exception) -> bool:
+        if self._sdk_error(exc, "ServiceBusyException", "RateLimitException"):
+            return True
+        return self._sdk_error(exc, "SandboxException") and getattr(exc, "status_code", None) == 409
+
+    def _connect_with_retry(self) -> Any:
+        # Retry transient 409/429/503 responses so bursts of concurrent calls
+        # wait out an in-flight resume instead of surfacing "resume in progress".
+        assert self._sdk is not None
+        sdk = self._sdk
+        return _retry_with_backoff(
+            lambda: sdk.Sandbox.connect(self._id, timeout=self._timeout, **self._connection),
+            should_retry=self._is_transient_connect_error,
+            timeout=_CONNECT_RETRY_TIMEOUT_SECONDS,
+            initial_delay=_CONNECT_RETRY_INITIAL_DELAY_SECONDS,
+            max_delay=_CONNECT_RETRY_MAX_DELAY_SECONDS,
+        )
+
     def _reconnect(self, failed_handle: Any) -> Any:
         """Reconnect to a paused persistent sandbox and swap in the fresh handle."""
         with self._handle_lock:
@@ -403,8 +447,7 @@ class E2BCompatSandbox(BaseSandbox):
                     raise RuntimeError("E2BCompatSandbox handle is closed")
                 if self._sandbox is not failed_handle:
                     return self._sandbox
-            assert self._sdk is not None
-            new_handle = self._sdk.Sandbox.connect(self._id, timeout=self._timeout, **self._connection)
+            new_handle = self._connect_with_retry()
             with self._handle_lock:
                 if self._sandbox is None:
                     closer = getattr(new_handle, "close", None)
