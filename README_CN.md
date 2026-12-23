@@ -142,7 +142,7 @@
 
 ## 如何使用
 
-当前版本：**1.0.15**。更新内容见[发布说明](CHANGELOG.md)。
+当前版本：**1.0.16**。更新内容见[发布说明](CHANGELOG.md)。
 
 
 
@@ -219,6 +219,12 @@ async for chunk in agent.stream(request):
 ```
 
 
+
+### 模型中断后继续执行
+
+使用 LangGraph 协议时，宿主可在 `request.metadata["octop_turn_id"]` 中设置服务端生成的轮次 ID，并给 `agent.stream` 传入同步回调 `on_model_failure`。回调接收异常和断点摘要。对于可恢复的异常，返回等待秒数，超过本轮预算时返回 `None` 让原异常继续抛出。等待结束后，协议再次核对唯一待执行的模型节点，使用空输入续图，向宿主发送 `turn.retrying` 进度事件。
+
+用户事后手动继续时，宿主重新校验身份与工具权限，沿用原线程，分配新轮次 ID，消息列表传空，`resume_checkpoint` 只能使用服务端保存的断点摘要。审批仍走 `resume_hitl`。本功能需要启用 checkpointer 并保证每个线程同时只有一个执行者。
 
 ## 文档
 

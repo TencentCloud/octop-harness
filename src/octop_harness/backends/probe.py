@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import shlex
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -48,7 +49,9 @@ def probe_backend(
 
     Returns a JSON-friendly dict: ``{ok, message?}`` or ``{ok, message_key?}``.
     """
-    backend_type = str(spec.get("type") or "")
+    backend_type = str(spec.get("type") or "").strip().lower()
+    if backend_type in {"e2b_compat", "cubesandbox"}:
+        return _probe_disposable_sandbox(spec, backend_type).as_dict()
     workspace = tempfile.mkdtemp(prefix="harness-probe-")
     test_name = f"{_PROBE_PREFIX}{uuid.uuid4().hex}.txt"
     test_path = f"/{test_name}"
@@ -71,6 +74,73 @@ def probe_backend(
         _cleanup_probe_workspace(workspace, test_name)
 
     return result.as_dict()
+
+
+def _probe_disposable_sandbox(spec: dict[str, Any], backend_type: str) -> ProbeResult:
+    """Verify command and file APIs inside a disposable remote sandbox."""
+    sandbox: Any = None
+    label = "CubeSandbox" if backend_type == "cubesandbox" else "E2B-compatible sandbox"
+    try:
+        if backend_type == "cubesandbox":
+            template = str(spec.get("template") or "").strip()
+            if not template:
+                return ProbeResult(
+                    ok=False,
+                    message="CubeSandbox template ID is required",
+                    message_key="probe_config_incomplete",
+                )
+            from octop_harness.backends.cube_sandbox import CubeSandbox
+
+            sandbox = CubeSandbox(template=template, timeout=120, command_timeout=15)
+        else:
+            from octop_harness.backends.e2b_compat_sandbox import E2BCompatSandbox
+
+            sandbox = E2BCompatSandbox(
+                template=spec.get("template"),
+                workspace_dir=str(spec.get("workspace_dir") or "/workspace"),
+                lifecycle="ephemeral",
+                timeout=120,
+                command_timeout=15,
+            )
+
+        raw_ws = getattr(sandbox, "sandbox_workspace_dir", None)
+        workspace_root = raw_ws.strip().rstrip("/") if isinstance(raw_ws, str) and raw_ws.strip() else "/workspace"
+        if not workspace_root:
+            workspace_root = "/workspace"
+        probe_path = f"{workspace_root}/{_PROBE_PREFIX}{uuid.uuid4().hex}.txt"
+        content = _PROBE_CONTENT.encode()
+
+        uploaded = sandbox.upload_files([(probe_path, content)])[0]
+        if uploaded.error:
+            return ProbeResult(
+                ok=False,
+                message=f"{label} upload failed: {uploaded.error}",
+                message_key="probe_write_failed",
+            )
+        exec_result = sandbox.execute(f"test -s {shlex.quote(probe_path)}")
+        if exec_result.exit_code:
+            return ProbeResult(ok=False, message=f"{label} command probe failed")
+        downloaded = sandbox.download_files([probe_path])[0]
+        if downloaded.error or downloaded.content != content:
+            return ProbeResult(
+                ok=False,
+                message=f"{label} read-back failed",
+                message_key="probe_read_failed",
+            )
+        return ProbeResult(ok=True, message_key="probe_roundtrip_ok")
+    except Exception as exc:
+        logger.info("%s probe failed: %s", label, exc)
+        classified = classify_probe_exception(exc)
+        return ProbeResult(ok=False, message=classified.message, message_key=classified.message_key)
+    finally:
+        if sandbox is not None:
+            try:
+                sandbox.destroy()
+            except Exception:
+                logger.warning("Could not destroy %s probe sandbox", label, exc_info=True)
+            finally:
+                with contextlib.suppress(Exception):
+                    sandbox.close()
 
 
 def _run_probe_roundtrip(
@@ -145,7 +215,7 @@ def _delete_probe_object(
         # When the native COS SDK is unavailable, _resolve_probe_backend already
         # falls back to S3Backend, so backend is always one of these concrete types.
         return _delete_via_backend(backend, test_path)
-    if backend_type in {"docker", "opensandbox"}:
+    if backend_type in {"docker", "opensandbox", "cubesandbox", "e2b_compat"}:
         execute = getattr(backend, "execute", None)
         if callable(execute):
             with contextlib.suppress(Exception):

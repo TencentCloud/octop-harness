@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain_core.exceptions import ContextOverflowError
+from langchain_core.messages import AIMessage
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,8 @@ def _install_cutoff_fallback(mw: Any) -> None:
     Events written by deepagents 0.7.35+ and ``/compact`` also carry
     ``cutoff_message_id``. When that message is still in the list, deepagents
     locates the cutoff by id and returns the exact slice, so the index-based
-    approximation below is skipped.
+    approximation below is skipped. Only discount pre-summary usage when
+    we have a reliable boundary between retained and new messages.
     """
     original = getattr(mw, "_apply_event_to_messages", None)
     if not callable(original) or getattr(mw, "_octop_cutoff_fallback", False):
@@ -122,9 +124,8 @@ def _apply_with_cutoff_fallback(original: Callable[..., list[Any]], messages: An
         return original(messages, event)
     message_list = list(messages)
     cutoff_id = event.get("cutoff_message_id")
-    if cutoff_id and any(getattr(message, "id", None) == cutoff_id for message in message_list):
-        return original(messages, event)
-    if isinstance(cutoff_idx, int) and not isinstance(cutoff_idx, bool) and cutoff_idx > len(message_list):
+    anchored = cutoff_id and any(getattr(message, "id", None) == cutoff_id for message in message_list)
+    if not anchored and type(cutoff_idx) is int and cutoff_idx > len(message_list):
         kept = _recent_messages(message_list, summary_fallback_keep())
         logger.warning(
             "Summarization cutoff_index %d exceeds message count %d; keeping summary plus %d recent messages",
@@ -135,7 +136,31 @@ def _apply_with_cutoff_fallback(original: Callable[..., list[Any]], messages: An
         if not kept:
             return [summary_msg]
         return [summary_msg, *kept]
-    return original(messages, event)
+    effective = original(message_list, event)
+    if anchored or not cutoff_id:
+        _ignore_pre_summary_usage(effective, cutoff_idx, event.get("created_at_index"))
+    return effective
+
+
+def _ignore_pre_summary_usage(effective: list[Any], cutoff: Any, created: Any) -> None:
+    """Keep a retained reply's old window size from triggering another summary.
+
+    LangChain checks the last AI reply as well as the current token estimate.
+    Only mask usage on the effective copy, never on the checkpoint message.
+    """
+    if type(cutoff) is not int or type(created) is not int or not 0 <= cutoff < created:
+        return
+    # The summary occupies slot zero. The number retained stays the same
+    # when deepagents resolves the cutoff by id after a prefix was removed.
+    retained = created - cutoff
+    if retained >= len(effective):
+        return
+    for index in range(len(effective) - 1, 0, -1):
+        message = effective[index]
+        if isinstance(message, AIMessage):
+            if index <= retained and message.usage_metadata:
+                effective[index] = message.model_copy(update={"usage_metadata": None})
+            return
 
 
 def _recent_messages(messages: list[Any], keep: int) -> list[Any]:

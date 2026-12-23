@@ -10,7 +10,7 @@ import json
 import os
 import shlex
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import PurePosixPath
 from typing import Any, cast
@@ -106,8 +106,11 @@ class E2BCompatSandbox(BaseSandbox):
 
     Supports both ``ephemeral`` (create on attach, destroy on ``close()``) and
     ``persistent`` (keep alive on ``close()``, reconnect by metadata) lifecycles.
-    Each instance carries its own connection options so multiple named backends
-    can point to different endpoints, API keys, domains, and templates.
+    Spec-resolved backends read connection settings (``E2B_API_URL``,
+    ``E2B_API_KEY``, ``E2B_DOMAIN``) and optional multi-process PostgreSQL
+    advisory locking (``OCTOP_E2B_COMPAT_LOCK_DSN``, requiring ``psycopg`` from
+    ``[remote-backends]``) from environment variables; direct constructor kwargs
+    remain available for programmatic callers and tests.
     """
 
     sandbox_fs = True
@@ -659,11 +662,24 @@ class E2BCompatSandbox(BaseSandbox):
         self._release_local_handle()
 
 
+def e2b_compat_spec_lifecycle(spec: Mapping[str, Any]) -> str:
+    """Effective e2b_compat lifecycle: ``persistent`` when configured, else ``ephemeral``."""
+    raw = str(spec.get("lifecycle") or "").strip().lower()
+    return "persistent" if raw == "persistent" else "ephemeral"
+
+
+def e2b_compat_spec_scope(spec: Mapping[str, Any]) -> str:
+    """Effective e2b_compat persistent scope: ``agent`` unless ``user`` is set."""
+    for key in ("sandbox_scope", "octop_scope"):
+        scope = str(spec.get(key) or "").strip().lower()
+        if scope in _SCOPES:
+            return scope
+    return "agent"
+
+
 def e2b_compat_backend_from_spec(spec: dict[str, Any]) -> E2BCompatSandbox:
     """Build an :class:`E2BCompatSandbox` instance from a resolved spec dict."""
-    scope = str(spec.get("octop_scope") or spec.get("sandbox_scope") or "agent").strip().lower()
-    if scope not in _SCOPES:
-        scope = "agent"
+    scope = e2b_compat_spec_scope(spec)
     timeout_raw = spec.get("timeout")
     command_timeout_raw = spec.get("command_timeout")
     return E2BCompatSandbox(
@@ -674,7 +690,7 @@ def e2b_compat_backend_from_spec(spec: dict[str, Any]) -> E2BCompatSandbox:
             if isinstance(command_timeout_raw, int) and not isinstance(command_timeout_raw, bool)
             else 120
         ),
-        lifecycle=str(spec.get("lifecycle") or "ephemeral"),
+        lifecycle=e2b_compat_spec_lifecycle(spec),
         auto_pause=bool(spec.get("auto_pause", False)),
         octop_backend=cast(str | None, spec.get("octop_backend")),
         octop_user=cast(str | None, spec.get("octop_user")),
@@ -685,8 +701,28 @@ def e2b_compat_backend_from_spec(spec: dict[str, Any]) -> E2BCompatSandbox:
     )
 
 
+def destroy_e2b_compat_sandbox(spec: dict[str, Any]) -> bool:
+    """Reconnect to a persistent e2b_compat sandbox and destroy it.
+
+    Returns ``True`` when an existing sandbox was found and destroyed, or
+    ``False`` when no matching sandbox exists.
+    """
+    try:
+        sandbox = e2b_compat_backend_from_spec({**spec, "reuse_only": True})
+    except E2BCompatSandboxMissingError:
+        return False
+    try:
+        sandbox.destroy()
+    finally:
+        sandbox.close()
+    return True
+
+
 __all__ = [
     "E2BCompatSandbox",
     "E2BCompatSandboxMissingError",
+    "destroy_e2b_compat_sandbox",
     "e2b_compat_backend_from_spec",
+    "e2b_compat_spec_lifecycle",
+    "e2b_compat_spec_scope",
 ]

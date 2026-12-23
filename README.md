@@ -275,7 +275,7 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
 
 ## How to Use
 
-Current release: **1.0.15**. See the [release notes](CHANGELOG.md).
+Current release: **1.0.16**. See the [release notes](CHANGELOG.md).
 
 ### Prerequisites
 - **Python 3.12+**
@@ -449,6 +449,22 @@ HITL `resume_hitl(thread_id, decisions)` retains the paused stream's user, tool
 selections and other request configuration across nested approvals. The host must
 authorize the resume caller. This context is process-local, isolated by thread,
 and released when the resumed stream finishes or the agent closes.
+
+### Continue a failed model call
+
+Hosts using the LangGraph protocol can set a unique server-generated
+`request.metadata["octop_turn_id"]` and pass `on_model_failure` to
+`agent.stream`. The synchronous callback receives the exception and a
+checkpoint descriptor. Return a delay in seconds to retry a transient
+failure or `None` to propagate it. Bound retries per logical turn in the
+host. The protocol checks the pending model task again after waiting and
+continues with no new graph input. The host receives `turn.retrying` frames.
+
+For a separate, user-initiated continuation, validate ownership and tool
+permissions again. Use the same thread with a fresh turn ID, an empty
+message list and the saved descriptor as `resume_checkpoint`. Never accept
+a descriptor directly from the client. Approval decisions still use
+`resume_hitl`. This feature requires a checkpointer and a single writer per thread.
 
 ### Scheduled SQLite checkpoint backups
 
