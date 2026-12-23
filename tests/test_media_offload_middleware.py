@@ -133,7 +133,7 @@ class TestSecondPass:
         }
         mw = MediaOffloadMiddleware(workspace=workspace, min_bytes=4096)
         msg = HumanMessage(content=[tagged])
-        update = mw.before_model(_state([msg]), runtime=None)
+        update = mw.before_model(_state([msg, HumanMessage(content="Next turn")]), runtime=None)
         assert update is not None
         block = update["messages"][0].content[0]
         assert block["type"] == "text"
@@ -156,12 +156,65 @@ class TestSecondPass:
             tagged_msg = r1["messages"][0]
 
             # Round 2: the tagged message is what's now in state.
-            r2 = mw.before_model(_state([tagged_msg]), runtime=None)
+            r2 = mw.before_model(_state([tagged_msg, HumanMessage(content="Next turn")]), runtime=None)
             assert r2 is not None
             assert r2["messages"][0].content[0]["type"] == "text"
 
         # Wrote bytes only on round 1.
         assert spy.call_count == 1
+
+
+class TestTurnBoundary:
+    def test_sequential_tool_images_remain_inline_until_next_user_turn(
+        self, workspace: BackendWorkspace, fs_backend: Any
+    ) -> None:
+        first = _png(8 * 1024)
+        second = _png(9 * 1024)
+        mw = MediaOffloadMiddleware(workspace=workspace, min_bytes=4096)
+        user = HumanMessage(content="Compare both images")
+        a = ToolMessage(content=[_image_block(first)], tool_call_id="a", name="read_file")
+        b = ToolMessage(content=[_image_block(second)], tool_call_id="b", name="read_file")
+        with patch.object(fs_backend, "upload_files", wraps=fs_backend.upload_files) as spy:
+            one = mw.before_model(_state([user, a]), runtime=None)
+            assert one is not None
+            two = mw.before_model(_state([*one["messages"], b]), runtime=None)
+            assert two is not None
+            active = two["messages"]
+            assert active[1].content[0]["base64"] == _b64(first)
+            assert active[2].content[0]["base64"] == _b64(second)
+            assert mw.before_model(_state([*active, AIMessage(content="Still working")]), runtime=None) is None
+            later = mw.before_model(
+                _state([*active, AIMessage(content="Done"), HumanMessage(content="New request")]), runtime=None
+            )
+            assert later is not None
+            for index in (1, 2):
+                assert later["messages"][index].content[0]["type"] == "text"
+                assert "read_file" in later["messages"][index].content[0]["text"]
+            assert spy.call_count == 2
+
+    @pytest.mark.parametrize("kind", ["image", "audio", "image_url"])
+    def test_current_user_media_survives_multiple_model_calls(self, workspace: BackendWorkspace, kind: str) -> None:
+        raw = _png(8 * 1024)
+        block: dict[str, Any] = {"type": kind, "base64": _b64(raw), "mime_type": "image/png"}
+        if kind == "audio":
+            block["mime_type"] = "audio/mpeg"
+        elif kind == "image_url":
+            block = {"type": kind, "image_url": {"url": f"data:image/png;base64,{_b64(raw)}"}}
+        mw = MediaOffloadMiddleware(workspace=workspace, min_bytes=4096)
+        first = mw.before_model(_state([HumanMessage(content=[block])]), runtime=None)
+        assert first is not None
+        assert mw.before_model(_state([*first["messages"], AIMessage(content="Working")]), runtime=None) is None
+        next_turn = mw.before_model(_state([*first["messages"], HumanMessage(content="Next turn")]), runtime=None)
+        assert next_turn is not None
+        assert next_turn["messages"][0].content[0]["type"] == "text"
+
+    def test_no_human_boundary_retains_existing_offload_behavior(self, workspace: BackendWorkspace) -> None:
+        mw = MediaOffloadMiddleware(workspace=workspace, min_bytes=4096)
+        first = mw.before_model(_state([ToolMessage(content=[_image_block(_png())], tool_call_id="a")]), runtime=None)
+        assert first is not None
+        second = mw.before_model(_state(first["messages"]), runtime=None)
+        assert second is not None
+        assert second["messages"][0].content[0]["type"] == "text"
 
 
 # ---------------------------------------------------------------------------
@@ -302,7 +355,7 @@ class TestImageUrlCompat:
         }
         mw = MediaOffloadMiddleware(workspace=workspace, min_bytes=4096)
         msg = HumanMessage(content=[tagged])
-        update = mw.before_model(_state([msg]), runtime=None)
+        update = mw.before_model(_state([msg, HumanMessage(content="Next turn")]), runtime=None)
         assert update is not None
         block = update["messages"][0].content[0]
         assert block["type"] == "text"
