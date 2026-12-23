@@ -575,3 +575,42 @@ that emits `InboundMessage.allowed_tools` and an Octop version that forwards it.
 The Octop release must upgrade both SDKs; older gateways silently lack the field,
 while older harness versions reject the new request parameter. Source integration
 tests are distinct from acceptance with the released, locked dependency set.
+
+## Actor-scoped MCP tools
+
+Hosts sharing a local `HarnessAgent` among authenticated users can enable
+request-scoped MCP catalogs before starting invocations. Register the actual
+MCP tools for each actor and server, together with a non-secret version of the
+effective configuration. The authorizer must check current host permissions.
+
+```python
+scope = agent.enable_mcp_tool_scope(authorize=host_can_access_mcp)
+scope.register(authenticated_actor, "inventory", actor_tools, config_version)
+
+request = ChatRequest(
+    messages="Check inventory",
+    user=authenticated_actor,
+    thread_id=thread_id,
+    mcp_servers=["inventory"],
+)
+result = await agent.call(request)
+```
+
+Tools are selected for the request's actor and server list. Missing or empty
+selection denies MCP execution unless the host explicitly selects configured
+defaults with `mcp_use_default=True`. Catalogs are isolated even when actors
+use identical tool names. Forced tool calls and edited approval decisions are
+checked against the selection as well.
+
+For interrupted calls, authorize access to the thread and supply the current
+authenticated caller to `resume_hitl(..., mcp_actor=authenticated_actor)`.
+The checkpoint preserves the actor, server names and configuration versions.
+Change the version whenever the effective tool or credential configuration
+changes. Call `scope.invalidate(actor, server)` to discard cached tool objects.
+An optional async `prepare(actor, servers)` callback can re-register missing
+catalogs; after a process restart, register the needed catalogs before resuming
+so their proxies are present in the graph. Permission changes and mismatched
+versions deny execution of pending MCP calls.
+
+The scope is opt-in. Hosts using it register tools through the scope instead of
+`append_mcp_tools` or `replace_mcp_tools`.

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 本地 Harness Agent 支持按调用者、MCP 服务选择及配置版本隔离工具目录，执行及人工审批恢复时校验服务权限。
+
 ## [1.0.16] - 2026-12-18
 
 ### 新增
