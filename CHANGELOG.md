@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 变更
+
+- `cubesandbox` 与 `e2b_compat` extra 将 `e2b` 固定为 `2.64.0`，避免下游解析到更新的 SDK 版本。
+
 ## [1.0.16] - 2026-12-18
 
 ### 新增

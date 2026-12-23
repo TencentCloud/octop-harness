@@ -10,8 +10,9 @@ import json
 import os
 import shlex
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import PurePosixPath
 from typing import Any, cast
 
@@ -39,6 +40,33 @@ _LIFECYCLES = frozenset({"ephemeral", "persistent"})
 _SCOPES = frozenset({"agent", "user"})
 _CREATION_LOCKS_GUARD = threading.Lock()
 _CREATION_LOCKS: dict[tuple[str, str, tuple[tuple[str, str], ...]], threading.Lock] = {}
+_RECONNECT_LOCKS_GUARD = threading.Lock()
+_RECONNECT_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+_CONNECT_RETRY_TIMEOUT_SECONDS = 15.0
+_CONNECT_RETRY_INITIAL_DELAY_SECONDS = 0.5
+_CONNECT_RETRY_MAX_DELAY_SECONDS = 2.0
+
+
+def _retry_with_backoff[T](
+    operation: Callable[[], T],
+    *,
+    should_retry: Callable[[Exception], bool],
+    timeout: float,
+    initial_delay: float,
+    max_delay: float,
+) -> T:
+    """Retry *operation* with bounded exponential backoff while *should_retry* holds."""
+    deadline = time.monotonic() + timeout
+    delay = initial_delay
+    while True:
+        try:
+            return operation()
+        except Exception as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not should_retry(exc):
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, max_delay)
 
 
 def _load_sdk() -> Any:
@@ -83,17 +111,54 @@ def _creation_lock(
 
 
 @contextmanager
-def _pg_creation_lock(dsn: str, identity: dict[str, str]) -> Iterator[None]:
-    """Serialize persistent discovery and creation across harness processes."""
+def _reconnect_lock(api_url: str | None, domain: str | None, sandbox_id: str) -> Iterator[None]:
+    """Serialize reconnects for the same remote sandbox within this process."""
+    key = (api_url or "", domain or "", sandbox_id)
+    with _RECONNECT_LOCKS_GUARD:
+        lock = _RECONNECT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _RECONNECT_LOCKS[key] = lock
+    with lock:
+        yield
+
+
+@contextmanager
+def _pg_advisory_lock(dsn: str, namespace: bytes, payload: Any) -> Iterator[None]:
+    """Serialize an operation across harness processes using a PG advisory lock."""
     import psycopg
 
-    payload = json.dumps(identity, sort_keys=True).encode()
-    digest = hashlib.sha256(b"octop:e2b_compat:" + payload).digest()
+    encoded = json.dumps(payload, sort_keys=True).encode()
+    digest = hashlib.sha256(namespace + encoded).digest()
     key = int.from_bytes(digest[:8], byteorder="big", signed=True)
     connect = cast(Callable[..., Any], psycopg.connect)
     with connect(dsn, connect_timeout=10) as connection:
         connection.execute("SET LOCAL lock_timeout = '60s'")
         connection.execute("SELECT pg_advisory_xact_lock(%s)", (key,))
+        yield
+
+
+@contextmanager
+def _pg_creation_lock(dsn: str, identity: dict[str, str]) -> Iterator[None]:
+    """Serialize persistent discovery and creation across harness processes."""
+    with _pg_advisory_lock(dsn, b"octop:e2b_compat:", identity):
+        yield
+
+
+@contextmanager
+def _pg_reconnect_lock(
+    dsn: str,
+    api_url: str | None,
+    domain: str | None,
+    sandbox_id: str,
+) -> Iterator[None]:
+    """Serialize persistent sandbox reconnects across harness processes."""
+    payload = {
+        "api_url": api_url or "",
+        "domain": domain or "",
+        "sandbox_id": sandbox_id,
+    }
+    with _pg_advisory_lock(dsn, b"octop:e2b_compat:reconnect:", payload):
         yield
 
 
@@ -151,15 +216,21 @@ class E2BCompatSandbox(BaseSandbox):
         normalized_workspace = str(_virtual_path(workspace_dir or "/workspace"))
         self._workspace_dir = normalized_workspace
         self._lifecycle = normalized_lifecycle
+        self._timeout = timeout
         self._command_timeout = command_timeout
         self._sdk = _load_sdk() if sandbox is None else None
         self._sandbox: Any = None
+        self._handle_lock = threading.Lock()
         self._id = ""
         self._kill: Any = None
 
         resolved_api_url = (api_url or os.environ.get("E2B_API_URL") or "").strip() or None
         resolved_api_key = (api_key or os.environ.get("E2B_API_KEY") or "").strip() or None
         resolved_domain = (domain or os.environ.get("E2B_DOMAIN") or "").strip() or None
+        resolved_lock_dsn = (lock_dsn or os.environ.get("OCTOP_E2B_COMPAT_LOCK_DSN") or "").strip() or None
+        self._api_url = resolved_api_url
+        self._domain = resolved_domain
+        self._lock_dsn = resolved_lock_dsn
         self._connection = self._connection_options(
             api_url=resolved_api_url,
             api_key=resolved_api_key,
@@ -181,7 +252,6 @@ class E2BCompatSandbox(BaseSandbox):
             identity = dict(metadata)
             if normalized_scope == "user":
                 identity.pop("octop_agent", None)
-            resolved_lock_dsn = (lock_dsn or os.environ.get("OCTOP_E2B_COMPAT_LOCK_DSN") or "").strip() or None
             lock_ctx = (
                 _pg_creation_lock(resolved_lock_dsn, identity)
                 if resolved_lock_dsn
@@ -293,7 +363,7 @@ class E2BCompatSandbox(BaseSandbox):
         if not candidates:
             return None
         try:
-            return sandbox_cls.connect(candidates[0], **self._connection)
+            return sandbox_cls.connect(candidates[0], timeout=self._timeout, **self._connection)
         except Exception as exc:
             if not self._sdk_error(exc, "SandboxNotFoundError", "SandboxNotFoundException"):
                 raise
@@ -319,6 +389,82 @@ class E2BCompatSandbox(BaseSandbox):
             raise RuntimeError("E2BCompatSandbox handle is closed")
         return self._sandbox
 
+    def _can_reconnect(self) -> bool:
+        return self._lifecycle == "persistent" and self._sdk is not None and bool(self._id)
+
+    def _is_reconnectable_error(self, exc: Exception, *, is_file_op: bool = False) -> bool:
+        if self._sdk_error(exc, "FileNotFoundException", "FilesystemNotFoundError"):
+            return False
+        if self._sdk_error(
+            exc,
+            "AuthenticationException",
+            "SandboxNotRunningException",
+            "SandboxUnreachableException",
+            "SandboxNotFoundException",
+        ):
+            return True
+        return not is_file_op and self._sdk_error(exc, "NotFoundException")
+
+    @contextmanager
+    def _reconnect_lock_ctx(self) -> Iterator[None]:
+        """Serialize reconnects within this process and across pods when PG lock DSN is set."""
+        with _reconnect_lock(self._api_url, self._domain, self._id):
+            if self._lock_dsn:
+                with _pg_reconnect_lock(self._lock_dsn, self._api_url, self._domain, self._id):
+                    yield
+            else:
+                yield
+
+    def _is_transient_connect_error(self, exc: Exception) -> bool:
+        if self._sdk_error(exc, "ServiceBusyException", "RateLimitException"):
+            return True
+        return self._sdk_error(exc, "SandboxException") and getattr(exc, "status_code", None) == 409
+
+    def _connect_with_retry(self) -> Any:
+        # Retry transient 409/429/503 responses so bursts of concurrent calls
+        # wait out an in-flight resume instead of surfacing "resume in progress".
+        assert self._sdk is not None
+        sdk = self._sdk
+        return _retry_with_backoff(
+            lambda: sdk.Sandbox.connect(self._id, timeout=self._timeout, **self._connection),
+            should_retry=self._is_transient_connect_error,
+            timeout=_CONNECT_RETRY_TIMEOUT_SECONDS,
+            initial_delay=_CONNECT_RETRY_INITIAL_DELAY_SECONDS,
+            max_delay=_CONNECT_RETRY_MAX_DELAY_SECONDS,
+        )
+
+    def _reconnect(self, failed_handle: Any) -> Any:
+        """Reconnect to a paused persistent sandbox and swap in the fresh handle."""
+        with self._handle_lock:
+            if self._sandbox is None:
+                raise RuntimeError("E2BCompatSandbox handle is closed")
+            if self._sandbox is not failed_handle:
+                return self._sandbox
+
+        with self._reconnect_lock_ctx():
+            with self._handle_lock:
+                if self._sandbox is None:
+                    raise RuntimeError("E2BCompatSandbox handle is closed")
+                if self._sandbox is not failed_handle:
+                    return self._sandbox
+            new_handle = self._connect_with_retry()
+            with self._handle_lock:
+                if self._sandbox is None:
+                    closer = getattr(new_handle, "close", None)
+                    if callable(closer):
+                        with suppress(Exception):
+                            closer()
+                    raise RuntimeError("E2BCompatSandbox handle is closed")
+                old_handle = self._sandbox
+                self._sandbox = new_handle
+                self._kill = getattr(new_handle, "kill", None)
+
+        closer = getattr(old_handle, "close", None)
+        if callable(closer):
+            with suppress(Exception):
+                closer()
+        return new_handle
+
     def _sdk_error(self, exc: Exception, *names: str) -> bool:
         return self._sdk is not None and any(
             isinstance(exc, error_type)
@@ -334,18 +480,26 @@ class E2BCompatSandbox(BaseSandbox):
     def _run(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Run a command without changing the working directory."""
         seconds = self._command_timeout if timeout is None else timeout
-        try:
-            result = self._handle().commands.run(command, timeout=seconds)
-        except Exception as exc:
-            if isinstance(exc, TimeoutError) or self._sdk_error(exc, "TimeoutException"):
-                return ExecuteResponse(
-                    output=f"Command timed out after {seconds}s",
-                    exit_code=124,
-                    truncated=False,
-                )
-            if not self._sdk_error(exc, "CommandExitException"):
-                raise
-            result = exc
+        handle = self._handle()
+        reconnected = False
+        while True:
+            try:
+                result = handle.commands.run(command, timeout=seconds)
+            except Exception as exc:
+                if not reconnected and self._can_reconnect() and self._is_reconnectable_error(exc):
+                    handle = self._reconnect(handle)
+                    reconnected = True
+                    continue
+                if isinstance(exc, TimeoutError) or self._sdk_error(exc, "TimeoutException"):
+                    return ExecuteResponse(
+                        output=f"Command timed out after {seconds}s",
+                        exit_code=124,
+                        truncated=False,
+                    )
+                if not self._sdk_error(exc, "CommandExitException"):
+                    raise
+                result = exc
+            break
 
         output = "\n".join(part.rstrip("\n") for part in (result.stdout, result.stderr) if part)
         return ExecuteResponse(output=output, exit_code=int(result.exit_code), truncated=False)
@@ -412,7 +566,7 @@ class E2BCompatSandbox(BaseSandbox):
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """Write binary files and report each path independently."""
-        fs = self._handle().files
+        self._handle()
         responses: list[FileUploadResponse] = []
         for path, content in files:
             try:
@@ -422,7 +576,22 @@ class E2BCompatSandbox(BaseSandbox):
                 continue
             try:
                 self.mkdir_path(str(target.parent))
-                fs.write(str(target), content)
+                handle = self._handle()
+                reconnected = False
+                while True:
+                    try:
+                        handle.files.write(str(target), content)
+                    except Exception as exc:
+                        if (
+                            not reconnected
+                            and self._can_reconnect()
+                            and self._is_reconnectable_error(exc, is_file_op=True)
+                        ):
+                            handle = self._reconnect(handle)
+                            reconnected = True
+                            continue
+                        raise
+                    break
             except Exception as exc:
                 responses.append(FileUploadResponse(path=path, error=self._file_error(target, exc)))
             else:
@@ -431,7 +600,7 @@ class E2BCompatSandbox(BaseSandbox):
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         """Read binary files and report each path independently."""
-        fs = self._handle().files
+        self._handle()
         responses: list[FileDownloadResponse] = []
         for path in paths:
             try:
@@ -440,7 +609,22 @@ class E2BCompatSandbox(BaseSandbox):
                 responses.append(FileDownloadResponse(path=path, content=None, error=INVALID_PATH))
                 continue
             try:
-                content = bytes(fs.read(str(target), format="bytes"))
+                handle = self._handle()
+                reconnected = False
+                while True:
+                    try:
+                        content = bytes(handle.files.read(str(target), format="bytes"))
+                    except Exception as exc:
+                        if (
+                            not reconnected
+                            and self._can_reconnect()
+                            and self._is_reconnectable_error(exc, is_file_op=True)
+                        ):
+                            handle = self._reconnect(handle)
+                            reconnected = True
+                            continue
+                        raise
+                    break
             except Exception as exc:
                 responses.append(FileDownloadResponse(path=path, content=None, error=self._file_error(target, exc)))
             else:
@@ -636,7 +820,8 @@ class E2BCompatSandbox(BaseSandbox):
         return await asyncio.to_thread(self.delete, file_path)
 
     def _release_local_handle(self) -> None:
-        sandbox, self._sandbox = self._sandbox, None
+        with self._handle_lock:
+            sandbox, self._sandbox = self._sandbox, None
         closer = getattr(sandbox, "close", None)
         if callable(closer):
             closer()

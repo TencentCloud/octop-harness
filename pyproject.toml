@@ -64,6 +64,8 @@ remote-backends = [
 ]
 docker = ["docker>=7.0"]
 opensandbox = ["opensandbox>=0.1.16,<1.2"]
+# Compatibility baseline verified against e2b 2.64.0 (kept pinned in uv.lock);
+# keep a minor-version range here so downstream sandboxes can resolve compatible 2.x releases.
 cubesandbox = ["e2b>=2.64,<3"]
 cubesandbox-native = ["cubesandbox>=0.8,<0.9"]
 e2b_compat = ["e2b>=2.64,<3"]
