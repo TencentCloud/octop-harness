@@ -41,6 +41,7 @@ FilesystemMode = Literal["allow", "deny"]
 PiiStrategy = Literal["block", "redact", "mask", "hash"]
 SkillScanMode = Literal["off", "warn", "block"]
 ToolGuardMode = Literal["block", "warn", "require_approval"]
+ToolGuardOnNoApproverAction = Literal["interrupt", "reject"]
 
 
 @dataclass
@@ -95,6 +96,7 @@ class ToolGuardPolicy:
 
     enabled: bool = True
     mode: ToolGuardMode = "warn"
+    on_no_approver: ToolGuardOnNoApproverAction = "interrupt"
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -240,6 +242,7 @@ class SecurityPolicy:
             "tool_guard": {
                 "enabled": self.tool_guard.enabled,
                 "mode": self.tool_guard.mode,
+                "on_no_approver": self.tool_guard.on_no_approver,
             },
         }
 
@@ -263,6 +266,11 @@ class SecurityPolicy:
             tool_guard=ToolGuardPolicy(
                 enabled=bool(tg_raw.get("enabled", True)),
                 mode=_choice(tg_raw.get("mode", "warn"), ("block", "warn", "require_approval"), "warn"),
+                on_no_approver=_choice(
+                    tg_raw.get("on_no_approver", "interrupt"),
+                    ("interrupt", "reject"),
+                    "interrupt",
+                ),
             ),
         )
 
@@ -368,6 +376,7 @@ class SecurityPolicy:
             pii_surfaces=self.pii.surfaces,
             tool_guard_enabled=self.tool_guard.enabled,
             tool_guard_mode=self.tool_guard.mode,
+            tool_guard_on_no_approver=self.tool_guard.on_no_approver,
         )
 
 
@@ -381,5 +390,6 @@ __all__ = [
     "SecurityPolicy",
     "SkillScanPolicy",
     "ToolGuardMode",
+    "ToolGuardOnNoApproverAction",
     "ToolGuardPolicy",
 ]

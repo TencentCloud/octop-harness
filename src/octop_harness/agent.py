@@ -1738,6 +1738,7 @@ class HarnessAgent:
                     enabled=True,
                     mode=cfg.tool_guard_mode,
                     rules_dir=cfg.tool_guard_rules_dir,
+                    on_no_approver=cfg.tool_guard_on_no_approver,
                 )
             )
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 新增 `tool_guard_on_no_approver` 配置：无审批人的非交互通道可设为 `reject`，使 `require_approval` 模式返回带修复建议的可行动拒绝信息，而非挂起等待审批；默认 `interrupt`，现有行为不变。
+
 ## [1.0.16] - 2026-12-18
 
 ### 新增
