@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复同一轮 Agent 工具调用中已读取的图像和音频被提前卸载的问题，保留当前用户轮次的媒体，进入下一轮后再替换为缓存引用，避免多图质检反复读取。
+
 ## [1.0.16] - 2026-12-18
 
 ### 新增

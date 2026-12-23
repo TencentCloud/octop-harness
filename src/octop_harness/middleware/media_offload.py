@@ -36,7 +36,10 @@ Run on every ``before_model``:
      and store the marked block back on the message;
    - **leave the base64 in place** so the model sees the original bytes
      this turn (otherwise it would never get to "see" the image at all).
-3. **Subsequent turns**: any block already tagged is replaced with a
+3. **Subsequent model calls in the same user turn**: keep tagged blocks
+   from the latest HumanMessage onward inline so later tool calls can
+   reason over media collected earlier in the turn without re-reading it.
+4. **Subsequent user turns**: older tagged blocks are replaced with a
    text block of the form
    ``[image: <sha>.<ext> @ /<path>; size=<n>B; mime=<m>; use read_file
    to view]``. The model now spends a few dozen tokens instead of
@@ -83,7 +86,7 @@ import mimetypes
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, HumanMessage
 
 from octop_harness.backends.utils import BACKEND_CALL_ERRORS, DEFENSIVE_OP_ERRORS
 
@@ -172,11 +175,18 @@ class MediaOffloadMiddleware(AgentMiddleware[Any, Any]):
         """Walk every message; return (new_messages, anything_changed)."""
         any_changed = False
         out: list[BaseMessage] = list(messages)
+        # before_model runs once per model call, not once per user turn.
+        # With no HumanMessage, retain the prior offload behavior because
+        # the state has no identifiable current user turn.
+        turn_start = next(
+            (i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)),
+            len(messages),
+        )
         for i, msg in enumerate(messages):
             content = getattr(msg, "content", None)
             if not isinstance(content, list):
                 continue
-            new_content, changed = self._process_blocks(content)
+            new_content, changed = self._process_blocks(content, keep_inline=i >= turn_start)
             if changed:
                 out[i] = msg.model_copy(update={"content": new_content})
                 any_changed = True
@@ -185,17 +195,19 @@ class MediaOffloadMiddleware(AgentMiddleware[Any, Any]):
     def _process_blocks(
         self,
         blocks: list[Any],
+        *,
+        keep_inline: bool,
     ) -> tuple[list[Any], bool]:
         new_blocks: list[Any] = []
         any_changed = False
         for block in blocks:
-            replacement, changed = self._maybe_offload(block)
+            replacement, changed = self._maybe_offload(block, keep_inline=keep_inline)
             new_blocks.append(replacement)
             if changed:
                 any_changed = True
         return new_blocks, any_changed
 
-    def _maybe_offload(self, block: Any) -> tuple[Any, bool]:  # noqa: PLR0911 - dispatch by block shape
+    def _maybe_offload(self, block: Any, *, keep_inline: bool) -> tuple[Any, bool]:  # noqa: PLR0911 - dispatch by block shape
         """Decide what to do with a single block.
 
         Returns ``(new_block, changed)``. ``new_block`` is either the
@@ -207,8 +219,10 @@ class MediaOffloadMiddleware(AgentMiddleware[Any, Any]):
         if not isinstance(block, dict):
             return block, False
 
-        # Already offloaded once → emit the lightweight placeholder.
+        # Tagged current-turn media stays visible until a new user turn.
         if block.get(_OFFLOAD_SHA_KEY):
+            if keep_inline:
+                return block, False
             return _placeholder_text_block(block), True
 
         # Recognise both v1 standard blocks (``{type: image|audio,
@@ -246,7 +260,7 @@ class MediaOffloadMiddleware(AgentMiddleware[Any, Any]):
             return block, False
 
         # Tag the block in place: model still sees the original bytes
-        # this turn, but next turn we'll find the marker and replace
+        # for this user turn, but next user turn we'll find the marker and replace
         # with a placeholder. The marker lives at the top level
         # regardless of the block's transport shape — it's our internal
         # state, not part of any provider schema.
