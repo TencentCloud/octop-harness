@@ -12,8 +12,10 @@ import locale
 import os
 import re
 import shlex
+import signal
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -249,6 +251,30 @@ def format_execute_result(
     )
 
 
+def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate *proc* and every descendant it spawned, not just the direct child.
+
+    ``subprocess.run(..., timeout=...)`` only signals the direct child, so a
+    ``shell=True`` command that spawns background grandchildren (``sleep 300 &``
+    or a heredoc interpreter) leaks them as orphans that keep burning CPU.
+    Killing the whole process group (POSIX) or process tree (Windows) closes
+    that gap. The bwrap backend avoids this implicitly via ``--unshare-pid
+    --die-with-parent``.
+    """
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+        )
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        with suppress(ProcessLookupError, PermissionError):
+            proc.kill()
+
+
 class HarnessLocalShellBackend(LocalShellBackend):
     """Host shell with workspace cwd and conservative virtual-path translation."""
 
@@ -322,27 +348,25 @@ class HarnessLocalShellBackend(LocalShellBackend):
                 exit_code=1,
                 truncated=False,
             )
+        popen_kwargs: dict[str, Any] = {
+            "shell": True,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "stdin": subprocess.DEVNULL,
+            "env": self._env,
+            "cwd": str(self._host_execute_cwd()),
+        }
+        if os.name != "nt":
+            # Own session/process group so a timeout can reap every descendant.
+            popen_kwargs["start_new_session"] = True
+        proc: subprocess.Popen[Any] | None = None
         try:
-            result = subprocess.run(
-                command,
-                check=False,
-                shell=True,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                timeout=effective_timeout,
-                env=self._env,
-                cwd=str(self._host_execute_cwd()),
-            )
-            # Decode explicitly instead of passing ``text=True``: see
-            # :func:`decode_child_output` for why the locale code page is wrong.
-            decoded = subprocess.CompletedProcess(
-                result.args,
-                result.returncode,
-                decode_child_output(result.stdout),
-                decode_child_output(result.stderr),
-            )
-            return format_execute_result(decoded, max_output_bytes=self._max_output_bytes)
+            proc = subprocess.Popen(command, **popen_kwargs)
+            stdout, stderr = proc.communicate(timeout=effective_timeout)
         except subprocess.TimeoutExpired:
+            assert proc is not None
+            _terminate_process_tree(proc)
+            proc.communicate()
             if timeout is not None:
                 detail = f"{effective_timeout} seconds (custom timeout)"
             else:
@@ -353,11 +377,26 @@ class HarnessLocalShellBackend(LocalShellBackend):
                 truncated=False,
             )
         except Exception as exc:  # shell boundary: any failure becomes a tool error; pylint: disable=broad-except
+            if proc is not None:
+                _terminate_process_tree(proc)
             return ExecuteResponse(
                 output=f"Error executing command ({type(exc).__name__}): {exc}",
                 exit_code=1,
                 truncated=False,
             )
+        # Decode explicitly instead of passing ``text=True``: see
+        # :func:`decode_child_output` for why the locale code page is wrong.
+        assert proc is not None
+        # ``communicate()`` reaps the process, so ``returncode`` is set here.
+        returncode = proc.returncode
+        assert returncode is not None
+        decoded = subprocess.CompletedProcess(
+            command,
+            returncode,
+            decode_child_output(stdout),
+            decode_child_output(stderr),
+        )
+        return format_execute_result(decoded, max_output_bytes=self._max_output_bytes)
 
     def execute(
         self,
