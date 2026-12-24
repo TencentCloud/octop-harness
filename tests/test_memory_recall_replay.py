@@ -201,7 +201,7 @@ def test_compaction_counts_recall_and_preserves_only_surviving_snapshots() -> No
     )
     actual_count = summarizer._count_tokens(history, None, None)
     assert count_tokens_approximately(history) < 1000 < actual_count
-    assert actual_count == count_tokens_approximately(send(mw, history).messages)
+    assert actual_count == count_tokens_with_recall(send(mw, history).messages)
     assert summarizer._should_summarize(history, actual_count)
     # Real DeepAgents compaction event projection; trimmed memories cannot reappear.
     event = {

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 修复
 
 - 主对话默认附带本轮开始的本地日期、星期、时间和时区，减少短确认问候与资料日期错位。时间说明不写入历史，可用 `inject_current_time=False` 关闭。
+- 修复自动上下文压缩在中文等非 ASCII 场景下因按「字符 ÷ 4」低估 token 而迟迟不触发的问题（524K 窗口 + 0.70 阈值可能在溢出前无法触达）：计数改用非 ASCII、JSON 与工具 schema 感知估算，并在触发判定中以最近一轮模型回报的真实用量加上其后的新增消息增量来校准。
 
 ### 变更
 
