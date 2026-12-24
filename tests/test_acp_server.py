@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Protocol
 
 import pytest
@@ -40,6 +41,14 @@ def test_chunk_to_updates_token() -> None:
         tool_id_buf={},
     )
     assert len(updates) == 1
+
+
+def test_message_text_flattens_content_blocks() -> None:
+    from octop_harness.acp.server import _message_text
+
+    assert _message_text("plain") == "plain"
+    assert _message_text([{"text": "a"}, {"text": "b"}]) == "a\nb"
+    assert _message_text(None) == ""
 
 
 def test_tool_output_text_from_objects() -> None:
@@ -92,8 +101,17 @@ async def test_build_harness_acp_agent_initialize_not_null() -> None:
     assert result.protocol_version == 1
     assert result.agent_capabilities is not None
     assert result.agent_capabilities.load_session is True
+    assert result.agent_capabilities.session_capabilities is not None
+    assert result.agent_capabilities.session_capabilities.close is not None
+    assert result.agent_capabilities.session_capabilities.resume is not None
+    assert result.agent_capabilities.session_capabilities.list is not None
     assert result.agent_info is not None
     assert result.agent_info.name == "octop"
+
+    from acp import PROTOCOL_VERSION
+
+    unsupported = await agent.initialize(protocol_version=65535)
+    assert unsupported.protocol_version == PROTOCOL_VERSION
 
 
 @pytest.mark.asyncio
@@ -115,6 +133,55 @@ async def test_build_harness_acp_agent_load_and_close_session() -> None:
     assert loaded.field_meta == {ACP_AGENT_META_KEY: "main"}
     closed = await agent.close_session(session_id=created.session_id)
     assert closed is not None
+
+
+@pytest.mark.asyncio
+async def test_resume_and_list_sessions() -> None:
+    agent = build_harness_acp_agent(object(), agent_id="main")
+    created = await agent.new_session(cwd="/work")
+    resumed = await agent.resume_session(cwd="/work", session_id=created.session_id)
+    assert resumed is not None
+    assert resumed.field_meta == {ACP_AGENT_META_KEY: "main"}
+    listed = await agent.list_sessions()
+    assert any(item.session_id == created.session_id for item in listed.sessions)
+
+    await agent.close_session(session_id=created.session_id)
+    cold = await agent.resume_session(cwd="/other", session_id=created.session_id)
+    assert cold is not None
+    listed = await agent.list_sessions()
+    assert any(item.session_id == created.session_id for item in listed.sessions)
+
+
+@pytest.mark.asyncio
+async def test_load_session_replays_history_via_session_update() -> None:
+    class _Msg:
+        def __init__(self, type_: str, content: str) -> None:
+            self.type = type_
+            self.content = content
+
+    class _Harness:
+        async def aget_history(self, thread_id: str, *, limit: int = 50) -> list[Any]:
+            assert thread_id == "sess-replay-1"
+            assert limit == 500
+            return [
+                _Msg("human", "hello"),
+                _Msg("ai", "world"),
+                _Msg("tool", "skip-me"),
+            ]
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.updates: list[Any] = []
+
+        async def session_update(self, *, session_id: str, update: Any) -> None:
+            self.updates.append((session_id, type(update).__name__))
+
+    agent = build_harness_acp_agent(_Harness(), agent_id="main")
+    conn = _Conn()
+    agent.on_connect(conn)
+    await agent.load_session(cwd="/work", session_id="sess-replay-1")
+    kinds = [name for _sid, name in conn.updates]
+    assert kinds == ["UserMessageChunk", "AgentMessageChunk"]
 
 
 @pytest.mark.asyncio
@@ -145,5 +212,205 @@ async def test_prompt_empty_returns_end_turn_without_harness_stream() -> None:
             raise AssertionError("empty prompt must not call harness.stream")
 
     agent = build_harness_acp_agent(_BoomHarness(), agent_id="main")
-    result = await agent.prompt(prompt=[], session_id="s1")
+    created = await agent.new_session(cwd="/tmp")
+    result = await agent.prompt(prompt=[], session_id=created.session_id)
     assert result.stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+async def test_prompt_unknown_session_raises_invalid_params() -> None:
+    from acp import RequestError
+
+    agent = build_harness_acp_agent(object(), agent_id="main")
+    with pytest.raises(RequestError) as excinfo:
+        await agent.prompt(prompt=[{"type": "text", "text": "hi"}], session_id="missing")
+    assert excinfo.value.code == -32602
+
+
+@pytest.mark.asyncio
+async def test_prompt_cancel_returns_cancelled() -> None:
+    started = asyncio.Event()
+
+    class _Harness:
+        async def stream(self, request: dict[str, Any]) -> Any:
+            started.set()
+            for _ in range(40):
+                await asyncio.sleep(0.05)
+                yield {"type": "token", "content": "."}
+
+    agent = build_harness_acp_agent(_Harness(), agent_id="main")
+    created = await agent.new_session(cwd="/tmp")
+
+    async def _cancel() -> None:
+        await started.wait()
+        await agent.cancel(session_id=created.session_id)
+
+    cancel_task = asyncio.create_task(_cancel())
+    result = await agent.prompt(
+        prompt=[{"type": "text", "text": "hi"}],
+        session_id=created.session_id,
+    )
+    await cancel_task
+    assert result.stop_reason == "cancelled"
+
+
+def _two_experts() -> tuple[list[Any], dict[str, Any]]:
+    from octop_harness.acp.server import ACPExpertOption
+
+    experts = [
+        ACPExpertOption(value="main", name="Main", description="default"),
+        ACPExpertOption(value="ops", name="Ops"),
+    ]
+    return experts, {"main": object(), "ops": object()}
+
+
+@pytest.mark.asyncio
+async def test_multi_expert_new_session_advertises_config_options() -> None:
+    from octop_harness.acp.server import ACP_EXPERT_CATEGORY, ACP_EXPERT_CONFIG_ID
+
+    experts, harnesses = _two_experts()
+    agent = build_harness_acp_agent(
+        harnesses["main"],
+        agent_id="main",
+        experts=experts,
+        resolve_harness=harnesses.__getitem__,
+    )
+    result = await agent.new_session(cwd="/tmp")
+    assert result.config_options is not None
+    option = result.config_options[0]
+    assert option.id == ACP_EXPERT_CONFIG_ID
+    assert option.category == ACP_EXPERT_CATEGORY
+    assert option.current_value == "main"
+    assert [item.value for item in option.options] == ["main", "ops"]
+    assert result.field_meta == {ACP_AGENT_META_KEY: "main"}
+
+
+@pytest.mark.asyncio
+async def test_multi_expert_set_config_option_switches_harness() -> None:
+    from acp import RequestError
+    from acp.schema import SetSessionConfigOptionResponse
+
+    from octop_harness.acp.server import ACP_EXPERT_CONFIG_ID
+
+    experts, _unused = _two_experts()
+    seen: list[str] = []
+
+    class _Harness:
+        async def stream(self, request: dict[str, Any]) -> Any:
+            seen.append(str(request.get("agent_id")))
+            seen.append(str(request.get("thread_id")))
+            if False:  # pragma: no cover - keep this an async generator
+                yield {}
+
+    live = {"main": _Harness(), "ops": _Harness()}
+    agent = build_harness_acp_agent(
+        live["main"],
+        agent_id="main",
+        experts=experts,
+        resolve_harness=live.__getitem__,
+    )
+    created = await agent.new_session(cwd="/work")
+    switched = await agent.set_config_option(
+        config_id=ACP_EXPERT_CONFIG_ID,
+        session_id=created.session_id,
+        value="ops",
+    )
+    assert isinstance(switched, SetSessionConfigOptionResponse)
+    assert switched.config_options[0].current_value == "ops"
+
+    with pytest.raises(RequestError) as excinfo:
+        await agent.set_config_option(
+            config_id=ACP_EXPERT_CONFIG_ID,
+            session_id=created.session_id,
+            value="missing",
+        )
+    assert excinfo.value.code == -32602
+
+    result = await agent.prompt(
+        prompt=[{"type": "text", "text": "hi"}],
+        session_id=created.session_id,
+    )
+    assert result.stop_reason == "end_turn"
+    assert seen[0] == "ops"
+    assert seen[1] == f"acp:{created.session_id}:ops"
+
+    await agent.close_session(session_id=created.session_id)
+    reloaded = await agent.load_session(cwd="/work", session_id=created.session_id)
+    assert reloaded is not None
+    assert reloaded.config_options[0].current_value == "ops"
+
+
+@pytest.mark.asyncio
+async def test_set_config_option_rejected_during_active_turn() -> None:
+    from acp import RequestError
+
+    from octop_harness.acp.server import ACP_EXPERT_CONFIG_ID
+
+    experts, _unused = _two_experts()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Harness:
+        async def stream(self, request: dict[str, Any]) -> Any:
+            started.set()
+            await release.wait()
+            if False:  # pragma: no cover - keep this an async generator
+                yield {}
+
+    live = {"main": _Harness(), "ops": _Harness()}
+    agent = build_harness_acp_agent(
+        live["main"],
+        agent_id="main",
+        experts=experts,
+        resolve_harness=live.__getitem__,
+    )
+    created = await agent.new_session(cwd="/work")
+    prompt_task = asyncio.create_task(
+        agent.prompt(prompt=[{"type": "text", "text": "hi"}], session_id=created.session_id),
+    )
+    await started.wait()
+    with pytest.raises(RequestError) as excinfo:
+        await agent.set_config_option(
+            config_id=ACP_EXPERT_CONFIG_ID,
+            session_id=created.session_id,
+            value="ops",
+        )
+    assert excinfo.value.code == -32602
+    release.set()
+    result = await prompt_task
+    assert result.stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+async def test_single_agent_mode_omits_config_options() -> None:
+    agent = build_harness_acp_agent(object(), agent_id="main")
+    result = await agent.new_session(cwd="/tmp")
+    assert result.config_options is None
+
+
+@pytest.mark.asyncio
+async def test_async_resolve_harness_waits_before_use() -> None:
+    experts, _unused = _two_experts()
+    ready = asyncio.Event()
+    live = {"main": object(), "ops": object()}
+
+    async def resolve(expert_id: str) -> Any:
+        await ready.wait()
+        return live[expert_id]
+
+    agent = build_harness_acp_agent(
+        None,
+        agent_id="main",
+        experts=experts,
+        resolve_harness=resolve,
+    )
+    created = await agent.new_session(cwd="/tmp")
+
+    async def _release() -> None:
+        await asyncio.sleep(0.01)
+        ready.set()
+
+    release_task = asyncio.create_task(_release())
+    harness = await agent._harness_for_session(created.session_id)
+    await release_task
+    assert harness is live["main"]

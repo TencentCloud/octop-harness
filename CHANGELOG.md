@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 入站 ACP 可通过会话 `configOptions`（`id=expert`）列出多个专家，并用 `session/set_config_option` 切换当前会话的 harness。
+- 入站 ACP 的 `resolve_harness` 可以是同步或异步，宿主可以在 `initialize` 之后再启动专家。
+- 入站 ACP 支持 `session/load` 回放历史、`session/resume`、`session/list` 和 `session/close`；未知会话的提问返回 JSON-RPC `-32602`，取消中的回合返回 `stopReason=cancelled`。关闭后再加载会恢复该会话上次选中的专家；进行中的回合不能切换专家。
+
 ### 修复
 
 - 主对话默认附带本轮开始的本地日期、星期、时间和时区，减少短确认问候与资料日期错位。时间说明不写入历史，可用 `inject_current_time=False` 关闭。
