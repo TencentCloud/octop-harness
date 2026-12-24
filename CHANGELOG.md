@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 修复上下文压缩切断工具调用与结果，导致长会话无法继续的问题（#371）。
 - 修复上下文压缩后，保留消息中的旧用量可能导致下一轮重复生成摘要、延迟回复的问题。
 - 多模态消息仅用用户文字召回记忆，纯图片消息跳过文本召回，发给模型的请求保留结构化图片块。
 - 补充 `tzdata`（`>=2026.2`）运行时依赖，修复无系统时区库环境下 `current_time` 报 `Unknown timezone` 的问题。
