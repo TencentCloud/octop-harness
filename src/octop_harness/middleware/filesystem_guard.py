@@ -543,17 +543,12 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
     def _relative_base(self, path: str, working_dir: TurnWorkingDir | None, *, shell: bool = False) -> str:
         """Directory a model-given relative *path* starts from.
 
-        The workspace, unless the invocation has a working directory and the
-        path is not one of the agent's own (``SOUL.md``, ``skills/…``, the
-        system tree): those stay in the workspace whatever the session is
-        working on.
+        The workspace, unless the invocation has a working directory. Relative
+        paths, including names that also exist among the agent's own files,
+        then start in that directory. The agent's own files stay in the
+        workspace and are reached by absolute path.
         """
-        workspace = self._workspace
-        if (
-            working_dir is None
-            or workspace is None
-            or workspace.owns_relative_path(path, documents=self._workspace_documents)
-        ):
+        if working_dir is None or self._workspace is None:
             return self._relative_root()
         return working_dir.path if shell else working_dir.tool_root
 

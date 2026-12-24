@@ -240,6 +240,8 @@ async def test_v2_session_setup_and_list_validate_their_parameters(tmp_path: Pat
         with pytest.raises(RequestError) as excinfo:
             await agent.list_sessions(**bad)
         assert excinfo.value.code == -32602
+    listed = await agent.list_sessions(cwd=str(tmp_path / "gone"))
+    assert listed.sessions == []
 
 
 @pytest.mark.asyncio
@@ -330,7 +332,8 @@ class _Recording:
         yield {"type": "token", "content": "hi"}
         self.history.append(SimpleNamespace(type="ai", content="hi", id="ai-1", tool_calls=[]))
 
-    async def aget_history(self, thread_id: str, *, limit: int = 50) -> list[Any]:
+    async def aget_history(self, thread_id: str, *, limit: int | None = 50) -> list[Any]:
+        _ = limit
         return list(self.history)
 
 
@@ -362,7 +365,9 @@ async def test_v2_session_survives_a_restart(tmp_path: Path) -> None:
         "agent_message",
         "replay_complete",
         "state_update",
+        "session_info_update",
     ]
+    assert replayed[-1]["title"] == "hello"
 
     retried = await second.prompt(session_id=sid, prompt=_text("hello"), idempotency_key="key-1")
     assert retried.message_id == inserted.message_id
@@ -384,6 +389,7 @@ async def test_v2_replay_during_a_running_turn_includes_the_text_so_far(tmp_path
         "agent_message",
         "replay_complete",
         "state_update",
+        "session_info_update",
     ]
     assert replayed[1]["content"][0]["text"] == "Hello "
 
@@ -497,6 +503,8 @@ def _two_rooted_experts(tmp_path: Path) -> tuple[dict[str, Any], Path, Path]:
         "resolve_harness": {"main": _Rooted(tmp_path), "ops": _Rooted(tmp_path / "ops-home")}.__getitem__,
         "session_store": ACPSessionStore(tmp_path / "sessions"),
     }
+    project.mkdir()
+    (tmp_path / "ops-home").mkdir()
     return experts, project, tmp_path / "ops-home"
 
 
@@ -514,6 +522,7 @@ async def test_v2_turn_runs_in_the_session_cwd(tmp_path: Path) -> None:
     assert len(harness.decisions) == 1
 
     other = tmp_path / "other"
+    other.mkdir()
     await agent.resume_session(session_id=sid, cwd=str(other))
     await agent.prompt(session_id=sid, prompt=_text("again"))
     await _idle(agent, sid)
@@ -533,6 +542,7 @@ async def test_v2_session_is_refused_when_the_expert_cannot_work_in_cwd(tmp_path
     store = ACPSessionStore(tmp_path / "sessions")
     agent = build_harness_acp_v2_agent(_Rooted(tmp_path / "home"), agent_id="main", session_store=store)
     outside = tmp_path / "project"
+    outside.mkdir()
 
     with pytest.raises(RequestError) as excinfo:
         await agent.new_session(cwd=str(outside))
@@ -546,6 +556,7 @@ async def test_v2_session_is_refused_when_the_expert_cannot_work_in_cwd(tmp_path
     assert excinfo.value.data["reason"] == "cwd must be an absolute path"
 
     inside = tmp_path / "home" / "app"
+    inside.mkdir(parents=True)
     created = await agent.new_session(cwd=str(inside))
     with pytest.raises(RequestError) as excinfo:
         await agent.resume_session(session_id=created.session_id, cwd=str(outside))
@@ -577,6 +588,7 @@ async def test_v1_session_is_refused_when_the_expert_cannot_work_in_cwd(tmp_path
     store = ACPSessionStore(tmp_path / "sessions")
     agent = build_harness_acp_agent(_Rooted(tmp_path / "home"), agent_id="main", session_store=store)
     outside = tmp_path / "project"
+    outside.mkdir()
 
     with pytest.raises(RequestError) as excinfo:
         await agent.new_session(cwd=str(outside))
@@ -590,6 +602,7 @@ async def test_v1_session_is_refused_when_the_expert_cannot_work_in_cwd(tmp_path
     assert store.records() == []
 
     inside = tmp_path / "home" / "app"
+    inside.mkdir(parents=True)
     created = await agent.new_session(cwd=str(inside))
     for call in (agent.load_session, agent.resume_session):
         with pytest.raises(RequestError) as excinfo:

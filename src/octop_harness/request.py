@@ -51,11 +51,11 @@ class ChatRequest:
             an empty list disables tools; explicit names only narrow permissions.
         working_dir: Optional absolute host directory to work in for this
             invocation, e.g. the project an IDE session opened. Shell commands
-            run there and the model's relative filesystem paths start there;
-            the agent's own files (skills, memory, system tree) stay in its
-            workspace. The agent rejects a directory its backend cannot reach
-            (see ``HarnessAgent.working_dir_problem``). A directory that does
-            not exist leaves the invocation in the workspace.
+            run there and the model's relative filesystem paths start there.
+            The agent's own files (skills, memory, system tree) stay in its
+            workspace and are reached by absolute path. The agent rejects a
+            directory its backend cannot reach, and a directory that does not
+            exist (see ``HarnessAgent.working_dir_problem``).
         agent_id: Optional agent identifier recorded in
             ``RunnableConfig.configurable`` (e.g. for logging middleware).
         configurable: Extra ``RunnableConfig.configurable`` entries.

@@ -12,10 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
 - 入站 ACP 可通过会话 `configOptions`（`id=expert`）列出多个专家，并用 `session/set_config_option` 切换当前会话的 harness。v2 使用 `configId`，类别仍为扩展值 `_expert`。
 - 入站 ACP 的 `resolve_harness` 可以是同步或异步，宿主可以在 `initialize` 之后再启动专家。
-- 入站 ACP 支持 `session/load` 回放历史、`session/resume`、`session/list` 和 `session/close`；未知会话的提问返回 JSON-RPC `-32602`，取消中的回合返回 `stopReason=cancelled`。关闭后再加载会恢复该会话上次选中的专家；进行中的回合不能切换专家。
+- 入站 ACP 支持 `session/load` 回放历史、`session/resume`、`session/list` 和 `session/close`；v1 未知会话的提问返回 JSON-RPC `-32602`，v2 返回 `-32002`，取消中的回合返回 `stopReason=cancelled`。关闭后再加载会恢复该会话上次选中的专家；进行中的回合不能切换专家。
 - 入站 ACP 在工具需要审批时发送 `session/request_permission`，按用户的选择继续或拒绝该工具；v2 等待期间上报 `requires_action`。
-- `ChatRequest` 新增 `working_dir`：本次调用的 shell 命令和模型给出的相对路径以该目录为起点，专家自己的文件（技能、记忆、`SOUL.md`、`AGENTS.md`、`.octop`）仍解析到专家工作区；`HarnessAgent.working_dir_problem()` 可判断后端能否使用某个目录。入站 ACP 把会话的 `cwd` 作为工作目录，沙箱、远程存储或无法访问该目录的专家会以 `-32602` 拒绝建立会话。
-- `run_harness_acp_server` 新增 `session_store_dir`：会话的工作目录、所选专家、标题和幂等键会落盘，进程重启后 v2 仍可 `session/list`、`session/resume` 并沿用原消息 ID，v1 `session/load` 会恢复原专家。
+- `ChatRequest` 新增 `working_dir`：本次调用的 shell 命令和模型给出的相对路径以该目录为起点，专家自己的文件仍留在专家工作区，用绝对路径访问。目录不存在时拒绝这次调用。`HarnessAgent.working_dir_problem()` 可判断后端能否使用某个目录。入站 ACP 把会话的 `cwd` 作为工作目录，目录不存在、沙箱、远程存储或无法访问该目录的专家会以 `-32602` 拒绝建立会话。
+- `run_harness_acp_server` 新增 `session_store_dir`：会话的工作目录、所选专家、标题和幂等键会落盘，进程重启后 v2 仍可 `session/list`、`session/resume` 并沿用原消息 ID，v1 `session/load` 会恢复原专家。幂等键在对应消息仍保留期间一直有效。
+- 入站 ACP 在 `session/resume` 之后以及会话标题首次生成时发送 `session_info_update`。历史回放包含全部仍保留的消息。
+- 入站 ACP 不声明 `systemPrompt`。客户端若仍传入该字段，`session/new` 和 `session/resume` 返回 `-32602`，并且不创建、不恢复会话。
+- 带 `method` 且 `id` 为 `null` 或其他非法值的请求返回 `-32600`，响应里的 `id` 为 `null`。
 
 ### 修复
 

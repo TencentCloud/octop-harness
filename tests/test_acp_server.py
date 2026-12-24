@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, Protocol
 
 import pytest
@@ -122,7 +123,7 @@ def test_acp_agent_mro_prefers_harness_implementation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_protocol_before_impl_returns_none_documents_bug() -> None:
+async def test_protocol_before_impl_returns_none_documents_bug(tmp_path: Path) -> None:
     """Pin why ``(Agent, HarnessACPAgent)`` is wrong: Protocol methods return None."""
 
     class _Iface(Protocol):
@@ -147,7 +148,7 @@ async def test_protocol_before_impl_returns_none_documents_bug() -> None:
 
 
 @pytest.mark.asyncio
-async def test_build_harness_acp_agent_initialize_not_null() -> None:
+async def test_build_harness_acp_agent_initialize_not_null(tmp_path: Path) -> None:
     agent = build_harness_acp_agent(object(), agent_id="main")
     result = await agent.initialize(protocol_version=1)
     assert result is not None
@@ -169,9 +170,9 @@ async def test_build_harness_acp_agent_initialize_not_null() -> None:
 
 
 @pytest.mark.asyncio
-async def test_build_harness_acp_agent_new_session_returns_id() -> None:
+async def test_build_harness_acp_agent_new_session_returns_id(tmp_path: Path) -> None:
     agent = build_harness_acp_agent(object(), agent_id="main")
-    result = await agent.new_session(cwd="/tmp")
+    result = await agent.new_session(cwd=str(tmp_path))
     assert result is not None
     assert isinstance(result, NewSessionResponse)
     assert isinstance(result.session_id, str) and result.session_id
@@ -179,10 +180,10 @@ async def test_build_harness_acp_agent_new_session_returns_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_build_harness_acp_agent_load_and_close_session() -> None:
+async def test_build_harness_acp_agent_load_and_close_session(tmp_path: Path) -> None:
     agent = build_harness_acp_agent(object(), agent_id="main")
-    created = await agent.new_session(cwd="/work")
-    loaded = await agent.load_session(cwd="/work", session_id=created.session_id)
+    created = await agent.new_session(cwd=str(tmp_path))
+    loaded = await agent.load_session(cwd=str(tmp_path), session_id=created.session_id)
     assert loaded is not None
     assert loaded.field_meta == {ACP_AGENT_META_KEY: "main"}
     closed = await agent.close_session(session_id=created.session_id)
@@ -190,33 +191,33 @@ async def test_build_harness_acp_agent_load_and_close_session() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resume_and_list_sessions() -> None:
+async def test_resume_and_list_sessions(tmp_path: Path) -> None:
     agent = build_harness_acp_agent(object(), agent_id="main")
-    created = await agent.new_session(cwd="/work")
-    resumed = await agent.resume_session(cwd="/work", session_id=created.session_id)
+    created = await agent.new_session(cwd=str(tmp_path))
+    resumed = await agent.resume_session(cwd=str(tmp_path), session_id=created.session_id)
     assert resumed is not None
     assert resumed.field_meta == {ACP_AGENT_META_KEY: "main"}
     listed = await agent.list_sessions()
     assert any(item.session_id == created.session_id for item in listed.sessions)
 
     await agent.close_session(session_id=created.session_id)
-    cold = await agent.resume_session(cwd="/other", session_id=created.session_id)
+    cold = await agent.resume_session(cwd=str(tmp_path), session_id=created.session_id)
     assert cold is not None
     listed = await agent.list_sessions()
     assert any(item.session_id == created.session_id for item in listed.sessions)
 
 
 @pytest.mark.asyncio
-async def test_load_session_replays_history_via_session_update() -> None:
+async def test_load_session_replays_history_via_session_update(tmp_path: Path) -> None:
     class _Msg:
         def __init__(self, type_: str, content: str) -> None:
             self.type = type_
             self.content = content
 
     class _Harness:
-        async def aget_history(self, thread_id: str, *, limit: int = 50) -> list[Any]:
+        async def aget_history(self, thread_id: str, *, limit: int | None = 50) -> list[Any]:
             assert thread_id == "sess-replay-1"
-            assert limit == 500
+            assert limit is None
             return [
                 _Msg("human", "hello"),
                 _Msg("ai", "world"),
@@ -233,13 +234,13 @@ async def test_load_session_replays_history_via_session_update() -> None:
     agent = build_harness_acp_agent(_Harness(), agent_id="main")
     conn = _Conn()
     agent.on_connect(conn)
-    await agent.load_session(cwd="/work", session_id="sess-replay-1")
+    await agent.load_session(cwd=str(tmp_path), session_id="sess-replay-1")
     kinds = [name for _sid, name in conn.updates]
     assert kinds == ["UserMessageChunk", "AgentMessageChunk"]
 
 
 @pytest.mark.asyncio
-async def test_wrong_mro_with_real_acp_agent_protocol_returns_null() -> None:
+async def test_wrong_mro_with_real_acp_agent_protocol_returns_null(tmp_path: Path) -> None:
     """With the real ``acp.Agent`` Protocol, wrong base order yields null handshakes."""
 
     class _Broken(Agent, HarnessACPAgent):
@@ -248,7 +249,7 @@ async def test_wrong_mro_with_real_acp_agent_protocol_returns_null() -> None:
 
     broken = _Broken()
     assert await broken.initialize(protocol_version=1) is None
-    assert await broken.new_session(cwd="/tmp") is None
+    assert await broken.new_session(cwd=str(tmp_path)) is None
 
 
 def test_run_and_build_share_same_mro_factory() -> None:
@@ -260,19 +261,19 @@ def test_run_and_build_share_same_mro_factory() -> None:
 
 
 @pytest.mark.asyncio
-async def test_prompt_empty_returns_end_turn_without_harness_stream() -> None:
+async def test_prompt_empty_returns_end_turn_without_harness_stream(tmp_path: Path) -> None:
     class _BoomHarness:
         def stream(self, *_a: Any, **_k: Any) -> Any:
             raise AssertionError("empty prompt must not call harness.stream")
 
     agent = build_harness_acp_agent(_BoomHarness(), agent_id="main")
-    created = await agent.new_session(cwd="/tmp")
+    created = await agent.new_session(cwd=str(tmp_path))
     result = await agent.prompt(prompt=[], session_id=created.session_id)
     assert result.stop_reason == "end_turn"
 
 
 @pytest.mark.asyncio
-async def test_prompt_unknown_session_raises_invalid_params() -> None:
+async def test_prompt_unknown_session_raises_invalid_params(tmp_path: Path) -> None:
     from acp import RequestError
 
     agent = build_harness_acp_agent(object(), agent_id="main")
@@ -282,7 +283,7 @@ async def test_prompt_unknown_session_raises_invalid_params() -> None:
 
 
 @pytest.mark.asyncio
-async def test_prompt_cancel_returns_cancelled() -> None:
+async def test_prompt_cancel_returns_cancelled(tmp_path: Path) -> None:
     started = asyncio.Event()
 
     class _Harness:
@@ -293,7 +294,7 @@ async def test_prompt_cancel_returns_cancelled() -> None:
                 yield {"type": "token", "content": "."}
 
     agent = build_harness_acp_agent(_Harness(), agent_id="main")
-    created = await agent.new_session(cwd="/tmp")
+    created = await agent.new_session(cwd=str(tmp_path))
 
     async def _cancel() -> None:
         await started.wait()
@@ -319,7 +320,7 @@ def _two_experts() -> tuple[list[Any], dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_multi_expert_new_session_advertises_config_options() -> None:
+async def test_multi_expert_new_session_advertises_config_options(tmp_path: Path) -> None:
     from octop_harness.acp.server import ACP_EXPERT_CATEGORY, ACP_EXPERT_CONFIG_ID
 
     experts, harnesses = _two_experts()
@@ -329,7 +330,7 @@ async def test_multi_expert_new_session_advertises_config_options() -> None:
         experts=experts,
         resolve_harness=harnesses.__getitem__,
     )
-    result = await agent.new_session(cwd="/tmp")
+    result = await agent.new_session(cwd=str(tmp_path))
     assert result.config_options is not None
     option = result.config_options[0]
     assert option.id == ACP_EXPERT_CONFIG_ID
@@ -340,7 +341,7 @@ async def test_multi_expert_new_session_advertises_config_options() -> None:
 
 
 @pytest.mark.asyncio
-async def test_multi_expert_set_config_option_switches_harness() -> None:
+async def test_multi_expert_set_config_option_switches_harness(tmp_path: Path) -> None:
     from acp import RequestError
     from acp.schema import SetSessionConfigOptionResponse
 
@@ -363,7 +364,7 @@ async def test_multi_expert_set_config_option_switches_harness() -> None:
         experts=experts,
         resolve_harness=live.__getitem__,
     )
-    created = await agent.new_session(cwd="/work")
+    created = await agent.new_session(cwd=str(tmp_path))
     switched = await agent.set_config_option(
         config_id=ACP_EXPERT_CONFIG_ID,
         session_id=created.session_id,
@@ -389,13 +390,13 @@ async def test_multi_expert_set_config_option_switches_harness() -> None:
     assert seen[1] == f"acp:{created.session_id}:ops"
 
     await agent.close_session(session_id=created.session_id)
-    reloaded = await agent.load_session(cwd="/work", session_id=created.session_id)
+    reloaded = await agent.load_session(cwd=str(tmp_path), session_id=created.session_id)
     assert reloaded is not None
     assert reloaded.config_options[0].current_value == "ops"
 
 
 @pytest.mark.asyncio
-async def test_set_config_option_rejected_during_active_turn() -> None:
+async def test_set_config_option_rejected_during_active_turn(tmp_path: Path) -> None:
     from acp import RequestError
 
     from octop_harness.acp.server import ACP_EXPERT_CONFIG_ID
@@ -418,7 +419,7 @@ async def test_set_config_option_rejected_during_active_turn() -> None:
         experts=experts,
         resolve_harness=live.__getitem__,
     )
-    created = await agent.new_session(cwd="/work")
+    created = await agent.new_session(cwd=str(tmp_path))
     prompt_task = asyncio.create_task(
         agent.prompt(prompt=[{"type": "text", "text": "hi"}], session_id=created.session_id),
     )
@@ -436,14 +437,14 @@ async def test_set_config_option_rejected_during_active_turn() -> None:
 
 
 @pytest.mark.asyncio
-async def test_single_agent_mode_omits_config_options() -> None:
+async def test_single_agent_mode_omits_config_options(tmp_path: Path) -> None:
     agent = build_harness_acp_agent(object(), agent_id="main")
-    result = await agent.new_session(cwd="/tmp")
+    result = await agent.new_session(cwd=str(tmp_path))
     assert result.config_options is None
 
 
 @pytest.mark.asyncio
-async def test_async_resolve_harness_waits_before_use() -> None:
+async def test_async_resolve_harness_waits_before_use(tmp_path: Path) -> None:
     experts, _unused = _two_experts()
     ready = asyncio.Event()
     live = {"main": object(), "ops": object()}
@@ -465,7 +466,28 @@ async def test_async_resolve_harness_waits_before_use() -> None:
 
     # Creating the session already waits for the expert: it is asked whether it can work in cwd.
     release_task = asyncio.create_task(_release())
-    created = await agent.new_session(cwd="/tmp")
+    created = await agent.new_session(cwd=str(tmp_path))
     harness = await agent._harness_for_session(created.session_id)
     await release_task
     assert harness is live["main"]
+
+
+@pytest.mark.asyncio
+async def test_v1_missing_cwd_and_system_prompt_are_rejected(tmp_path: Path) -> None:
+    from acp import RequestError
+
+    agent = build_harness_acp_agent(object(), agent_id="main")
+    missing = tmp_path / "missing"
+    with pytest.raises(RequestError) as gone:
+        await agent.new_session(cwd=str(missing))
+    assert gone.value.code == -32602
+    assert gone.value.data["reason"] == "the directory does not exist"
+
+    prompt = {"mode": "append", "content": [{"type": "text", "text": "be brief"}]}
+    with pytest.raises(RequestError) as created:
+        await agent.new_session(cwd=str(tmp_path), system_prompt=prompt)
+    assert created.value.code == -32602
+    session = await agent.new_session(cwd=str(tmp_path))
+    with pytest.raises(RequestError) as resumed:
+        await agent.resume_session(cwd=str(tmp_path), session_id=session.session_id, system_prompt=prompt)
+    assert resumed.value.code == -32602

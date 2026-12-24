@@ -24,7 +24,7 @@ class TurnWorkingDir:
     ``path`` is the host directory. ``tool_root`` is the same directory as the
     filesystem tools address it, which differs when the backend mounts a
     directory as its ``/``. ``exists`` is false when the directory was missing
-    at dispatch; the invocation then stays in the agent's workspace.
+    at dispatch. An invocation refuses a directory that does not exist.
     """
 
     path: str

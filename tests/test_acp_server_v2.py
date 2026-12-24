@@ -19,7 +19,8 @@ from octop_harness.acp.server import (
     ACPExpertOption,
     build_harness_acp_agent,
 )
-from octop_harness.acp.server_v2 import build_harness_acp_v2_agent
+from octop_harness.acp.server_v2 import _IdempotentPrompt, build_harness_acp_v2_agent
+from octop_harness.acp.session_store import ACPSessionStore
 
 
 class _Conn:
@@ -87,6 +88,28 @@ async def test_v2_new_session_rejects_relative_cwd(tmp_path: Path) -> None:
     created = await agent.new_session(cwd=_cwd(tmp_path))
     assert created.session_id
     assert created.config_options is None
+
+    missing = tmp_path / "missing"
+    with pytest.raises(RequestError) as gone:
+        await agent.new_session(cwd=str(missing))
+    assert gone.value.code == -32602
+    assert gone.value.data["reason"] == "the directory does not exist"
+
+
+@pytest.mark.asyncio
+async def test_v2_supplied_system_prompt_is_rejected(tmp_path: Path) -> None:
+    agent = build_harness_acp_v2_agent(object(), agent_id="main")
+    prompt = {"mode": "append", "content": [{"type": "text", "text": "be brief"}]}
+    with pytest.raises(RequestError) as created:
+        await agent.new_session(cwd=_cwd(tmp_path), system_prompt=prompt)
+    assert created.value.code == -32602
+    assert agent._sessions == {}
+
+    session = await agent.new_session(cwd=_cwd(tmp_path))
+    with pytest.raises(RequestError) as resumed:
+        await agent.resume_session(session_id=session.session_id, cwd=_cwd(tmp_path), system_prompt=prompt)
+    assert resumed.value.code == -32602
+    assert agent._sessions[session.session_id].active is True
 
 
 @pytest.mark.asyncio
@@ -169,8 +192,8 @@ async def test_v2_resume_replay_and_current_state(tmp_path: Path) -> None:
             self.content = content
 
     class _Harness:
-        async def aget_history(self, thread_id: str, *, limit: int = 50) -> list[Any]:
-            assert limit == 500
+        async def aget_history(self, thread_id: str, *, limit: int | None = 50) -> list[Any]:
+            assert limit is None
             return [_Msg("human", "hello"), _Msg("ai", "world"), _Msg("tool", "skip")]
 
     agent = build_harness_acp_v2_agent(_Harness(), agent_id="main")
@@ -182,7 +205,7 @@ async def test_v2_resume_replay_and_current_state(tmp_path: Path) -> None:
     conn.updates.clear()
     await agent.resume_session(session_id=created.session_id, cwd=_cwd(tmp_path))
     assert "replay_complete" not in conn.kinds()
-    assert conn.kinds()[-1] == "state_update"
+    assert conn.kinds()[-2:] == ["state_update", "session_info_update"]
 
     await agent.close_session(session_id=created.session_id)
     conn.updates.clear()
@@ -196,7 +219,7 @@ async def test_v2_resume_replay_and_current_state(tmp_path: Path) -> None:
     assert "agent_message" in kinds
     assert "tool_call_update" in kinds
     assert kinds.index("replay_complete") < kinds.index("state_update")
-    assert kinds[-1] == "state_update"
+    assert kinds[-2:] == ["state_update", "session_info_update"]
 
     with pytest.raises(RequestError) as bad:
         await agent.resume_session(
@@ -448,3 +471,71 @@ async def test_wire_rejects_protocol_version_below_supported() -> None:
         client_writer.close()
         agent_writer.close()
         await asyncio.gather(listen, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_invalid_request_id_returns_invalid_request() -> None:
+    from octop_harness.acp.request_ids import RejectInvalidRequestIds
+
+    class _Inner:
+        def __init__(self) -> None:
+            self.inbox = [
+                {"jsonrpc": "2.0", "id": None, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            ]
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any] | None:
+            return self.inbox.pop(0) if self.inbox else None
+
+        async def send(self, message: dict[str, Any]) -> None:
+            self.sent.append(message)
+
+    inner = _Inner()
+    transport = RejectInvalidRequestIds(inner)
+    accepted = await transport.receive()
+    assert accepted is not None and accepted["id"] == 1
+    assert inner.sent == [
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v2_replay_and_idempotency_keep_every_retained_prompt(tmp_path: Path) -> None:
+    class _Msg:
+        def __init__(self, index: int) -> None:
+            self.type = "human"
+            self.content = f"prompt {index}"
+            self.id = f"msg_{index}"
+
+    class _Harness:
+        async def aget_history(self, thread_id: str, *, limit: int | None = 50) -> list[Any]:
+            assert limit is None
+            return [_Msg(index) for index in range(501)]
+
+    agent = build_harness_acp_v2_agent(
+        _Harness(),
+        agent_id="main",
+        session_store=ACPSessionStore(tmp_path / "sessions"),
+    )
+    conn = _Conn()
+    agent.on_connect(conn)
+    created = await agent.new_session(cwd=_cwd(tmp_path))
+    session = agent._sessions[created.session_id]
+    for index in range(201):
+        session.idempotency[f"key-{index}"] = _IdempotentPrompt(message_id=f"msg_{index}", fingerprint="fp")
+    agent._persist(created.session_id, session)
+    saved = agent._store.load(created.session_id)
+    assert saved is not None
+    assert len(saved["keys"]) == 201
+
+    await agent.close_session(session_id=created.session_id)
+    conn.updates.clear()
+    await agent.resume_session(
+        session_id=created.session_id,
+        cwd=_cwd(tmp_path),
+        replay_from={"type": "start"},
+    )
+    user_messages = [update for _sid, update in conn.updates if update.session_update == "user_message"]
+    assert len(user_messages) == 501
+    assert user_messages[0].message_id == "msg_0"

@@ -1,4 +1,4 @@
-"""A request's ``working_dir``: the shell and the model's relative paths move there, the agent's own files do not."""
+"""A request's ``working_dir``: the shell and the model's relative paths move there."""
 
 from __future__ import annotations
 
@@ -215,16 +215,16 @@ async def test_shell_in_a_worker_thread_still_runs_in_the_working_directory(layo
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the guard applies a tool's cwd with a POSIX `cd --` prefix")
-def test_relative_shell_cwd_starts_from_the_working_directory_except_for_own_paths(layout: _Layout) -> None:
+def test_relative_shell_cwd_starts_from_the_working_directory(layout: _Layout) -> None:
     (layout.project / "web").mkdir()
-    (layout.workspace / "skills" / "pdf").mkdir(parents=True)
+    (layout.project / "skills" / "pdf").mkdir(parents=True)
 
     _call(layout, "execute", {"command": _TOUCH, "cwd": "web"}, layout.working_dir())
     assert (layout.project / "web" / "from_shell.txt").is_file()
 
     _call(layout, "execute", {"command": _TOUCH, "cwd": "skills/pdf"}, layout.working_dir())
-    assert (layout.workspace / "skills" / "pdf" / "from_shell.txt").is_file()
-    assert not (layout.project / "skills").exists()
+    assert (layout.project / "skills" / "pdf" / "from_shell.txt").is_file()
+    assert not (layout.workspace / "skills" / "pdf" / "from_shell.txt").exists()
 
 
 def test_relative_write_and_read_land_in_the_working_directory(layout: _Layout) -> None:
@@ -269,44 +269,53 @@ def test_absolute_paths_and_base_dir_are_unchanged(layout: _Layout) -> None:
         (".octop/.bootstrapped", ".octop/.bootstrapped"),
     ],
 )
-def test_own_files_are_written_to_the_workspace_not_the_project(layout: _Layout, relative: str, stored: str) -> None:
+def test_relative_names_resolve_in_the_project(layout: _Layout, relative: str, stored: str) -> None:
+    target = layout.project / stored
+    target.parent.mkdir(parents=True, exist_ok=True)
     args, _ = _call(layout, "write_file", {"file_path": relative, "content": "mine"}, layout.working_dir())
-    assert args["file_path"] == f"{_WORKSPACE}/{stored}"
-    assert (layout.workspace / stored).read_text(encoding="utf-8") == "mine"
-    assert list(layout.project.iterdir()) == []
+    assert args["file_path"] == f"/project/{stored}"
+    assert target.read_text(encoding="utf-8") == "mine"
 
 
-def test_own_file_is_read_from_the_workspace_even_when_the_project_has_the_same_name(layout: _Layout) -> None:
+def test_relative_agents_file_reads_the_project_copy(layout: _Layout) -> None:
     (layout.workspace / "AGENTS.md").write_text("expert rules", encoding="utf-8")
     (layout.project / "AGENTS.md").write_text("project rules", encoding="utf-8")
 
-    _, own = _call(layout, "read_file", {"file_path": "AGENTS.md"}, layout.working_dir())
-    assert "expert rules" in own
-    _, project = _call(layout, "read_file", {"file_path": "/project/AGENTS.md"}, layout.working_dir())
+    _, project = _call(layout, "read_file", {"file_path": "AGENTS.md"}, layout.working_dir())
     assert "project rules" in project
+    _, expert = _call(layout, "read_file", {"file_path": f"{_WORKSPACE}/AGENTS.md"}, layout.working_dir())
+    assert "expert rules" in expert
 
 
 def test_user_memory_stays_protected_with_a_working_directory(layout: _Layout) -> None:
     guard = layout.guard(protect_user_memory=True)
-    for path in ("USER.md", "memory.md"):
-        args, content = _call(
-            layout, "write_file", {"file_path": path, "content": "x"}, layout.working_dir(), guard=guard
-        )
-        assert args == {}
-        assert "user-maintained memory" in content
-    assert list(layout.project.iterdir()) == []
+    args, content = _call(
+        layout,
+        "write_file",
+        {"file_path": f"{_WORKSPACE}/USER.md", "content": "x"},
+        layout.working_dir(),
+        guard=guard,
+    )
+    assert args == {}
+    assert "user-maintained memory" in content
     assert not (layout.workspace / "USER.md").exists()
 
+    args, _ = _call(
+        layout,
+        "write_file",
+        {"file_path": "USER.md", "content": "project"},
+        layout.working_dir(),
+        guard=guard,
+    )
+    assert args["file_path"] == "/project/USER.md"
+    assert (layout.project / "USER.md").read_text(encoding="utf-8") == "project"
 
-def test_missing_working_directory_falls_back_to_the_workspace(layout: _Layout) -> None:
+
+def test_missing_working_directory_stamp_does_not_move_relative_paths(layout: _Layout) -> None:
     gone = layout.working_dir(exists=False)
     args, _ = _call(layout, "write_file", {"file_path": "notes.txt", "content": "n"}, gone)
     assert args["file_path"] == f"{_WORKSPACE}/notes.txt"
     assert (layout.workspace / "notes.txt").is_file()
-
-    _call(layout, "execute", {"command": _TOUCH}, gone)
-    assert (layout.workspace / "from_shell.txt").is_file()
-    assert list(layout.project.iterdir()) == []
 
 
 def test_internal_workspace_resolution_ignores_the_working_directory(layout: _Layout) -> None:
@@ -395,9 +404,10 @@ def test_agent_accepts_a_directory_its_storage_root_contains(
 ) -> None:
     agent = _agent(_config(sample_config, layout))
     assert agent.working_dir_problem(str(layout.project)) is None
-    # Not there yet is not a problem: the invocation falls back until it exists.
-    assert agent.working_dir_problem(str(layout.project / "later")) is None
-    assert agent.working_dir_problem(str(layout.workspace / "scratch")) is None
+    assert agent.working_dir_problem(str(layout.project / "later")) == "the directory does not exist"
+    scratch = layout.workspace / "scratch"
+    scratch.mkdir()
+    assert agent.working_dir_problem(str(scratch)) is None
 
     outside = tmp_path_factory.mktemp("elsewhere")
     assert "outside the agent's storage root" in str(agent.working_dir_problem(str(outside)))
@@ -457,7 +467,9 @@ def test_agent_refuses_a_directory_served_by_a_storage_route(
     routed = MountedCompositeBackend(default=layout.backend, routes={"/project/": StateBackend()})
     agent = _agent(_config(sample_config, layout, backend=routed))
     assert "storage route" in str(agent.working_dir_problem(str(layout.project)))
-    assert agent.working_dir_problem(str(layout.root / "other")) is None
+    other = layout.root / "other"
+    other.mkdir()
+    assert agent.working_dir_problem(str(other)) is None
 
 
 # ---------------------------------------------------------------------------
@@ -479,10 +491,8 @@ def test_prepare_call_resolves_the_working_directory(sample_config: HarnessAgent
         path=str(layout.project), tool_root="/project", exists=True
     )
 
-    _, config, _ = agent._prepare_call(ChatRequest(messages="hi", working_dir=str(layout.project / "gone")), None)
-    assert turn_working_dir(config["configurable"]) == TurnWorkingDir(
-        path=str(layout.project / "gone"), tool_root="/project/gone", exists=False
-    )
+    with pytest.raises(ValueError, match="does not exist"):
+        agent._prepare_call(ChatRequest(messages="hi", working_dir=str(layout.project / "gone")), None)
 
     _, config, _ = agent._prepare_call(ChatRequest(messages="hi"), None)
     assert WORKING_DIR_KEY not in config["configurable"]
@@ -555,13 +565,12 @@ async def test_resume_rechecks_that_the_directory_still_exists(
         request = ChatRequest(messages="build", thread_id="ide", working_dir=str(layout.project))
         _ = [chunk async for chunk in agent.stream(request)]
         layout.project.rmdir()
-        _ = [chunk async for chunk in agent.resume_hitl("ide", [{"type": "approve"}])]
+        with pytest.raises(ValueError, match="does not exist"):
+            _ = [chunk async for chunk in agent.resume_hitl("ide", [{"type": "approve"}])]
     finally:
         await agent.aclose()
 
-    working_dir = turn_working_dir(resumed[0])
-    assert working_dir is not None
-    assert (working_dir.path, working_dir.exists) == (str(layout.project), False)
+    assert resumed == []
 
 
 # ---------------------------------------------------------------------------
@@ -611,7 +620,7 @@ def _scripted_agent(
 
 @pytest.mark.asyncio
 @pytest.mark.filterwarnings("ignore:Direct attribute assignment to ModelRequest.model is deprecated:DeprecationWarning")
-async def test_turn_works_in_the_project_and_keeps_own_files_in_the_workspace(
+async def test_turn_works_in_the_project(
     sample_config: HarnessAgentConfig, layout: _Layout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent, model = _scripted_agent(sample_config, layout, monkeypatch)
@@ -624,8 +633,8 @@ async def test_turn_works_in_the_project_and_keeps_own_files_in_the_workspace(
 
     assert (layout.project / "notes.txt").read_text(encoding="utf-8") == "for the project"
     assert (layout.project / "from_shell.txt").is_file()
-    assert (layout.workspace / "SOUL.md").read_text(encoding="utf-8") == "for the expert"
-    assert sorted(path.name for path in layout.project.iterdir()) == ["from_shell.txt", "notes.txt"]
+    assert (layout.project / "SOUL.md").read_text(encoding="utf-8") == "for the expert"
+    assert sorted(path.name for path in layout.project.iterdir()) == ["SOUL.md", "from_shell.txt", "notes.txt"]
     assert not (layout.workspace / "notes.txt").exists()
     assert not (layout.workspace / "from_shell.txt").exists()
 
@@ -635,7 +644,7 @@ async def test_turn_works_in_the_project_and_keeps_own_files_in_the_workspace(
         note = _turn_note(messages)
         assert "This session works in /project" in note
         assert f"stay in your workspace {_WORKSPACE}" in note
-        assert "SOUL.md" in note and ".octop/" in note
+        assert "absolute path" in note
     assert all("This session works in" not in message_content_text(message.content) for message in history)
 
 
@@ -668,22 +677,19 @@ async def test_subagent_shell_also_runs_in_the_working_directory(
 
 @pytest.mark.asyncio
 @pytest.mark.filterwarnings("ignore:Direct attribute assignment to ModelRequest.model is deprecated:DeprecationWarning")
-async def test_turn_with_a_missing_directory_stays_in_the_workspace_and_says_so(
+async def test_turn_with_a_missing_directory_is_refused(
     sample_config: HarnessAgentConfig, layout: _Layout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    agent, model = _scripted_agent(sample_config, layout, monkeypatch)
+    agent, _model = _scripted_agent(sample_config, layout, monkeypatch)
     gone = layout.root / "gone"
     try:
-        _ = [chunk async for chunk in agent.stream({"messages": "set up", "working_dir": str(gone)})]
+        with pytest.raises(ValueError, match="does not exist"):
+            _ = [chunk async for chunk in agent.stream({"messages": "set up", "working_dir": str(gone)})]
     finally:
         await agent.aclose()
 
-    assert (layout.workspace / "notes.txt").is_file()
-    assert (layout.workspace / "from_shell.txt").is_file()
+    assert not (layout.workspace / "notes.txt").exists()
     assert not gone.exists()
-    note = _turn_note(model.seen[0])
-    assert "/gone, but that directory does not exist" in note
-    assert f"uses your workspace {_WORKSPACE}" in note
 
 
 @pytest.mark.asyncio

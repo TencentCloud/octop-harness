@@ -49,7 +49,6 @@ _ALLOW_OPTION_ID = "allow"
 _REJECT_OPTION_ID = "reject"
 _REJECTED_MESSAGE = "The user rejected this action in the ACP client."
 _UNANSWERABLE_MESSAGE = "The ACP client cannot answer this request. Ask the user in plain text instead."
-_MAX_STORED_KEYS = 200
 _TITLE_LIMIT = 80
 
 
@@ -106,6 +105,15 @@ def _require_absolute_cwd(cwd: str) -> str:
     if not cwd or not Path(cwd).is_absolute():
         raise RequestError.invalid_params({"cwd": cwd, "reason": "cwd must be an absolute path"})
     return cwd
+
+
+def _reject_system_prompt(kwargs: dict[str, Any]) -> None:
+    """Refuse a supplied system prompt. This agent does not advertise that capability."""
+    from acp.exceptions import RequestError
+
+    if kwargs.get("system_prompt") is None and kwargs.get("systemPrompt") is None:
+        return
+    raise RequestError.invalid_params({"reason": "systemPrompt is not supported"})
 
 
 def _block_type(block: Any) -> str:
@@ -329,8 +337,6 @@ class HarnessACPV2Agent:
             for key, item in session.idempotency.items()
             if item.message_id
         }
-        if len(keys) > _MAX_STORED_KEYS:
-            keys = dict(list(keys.items())[-_MAX_STORED_KEYS:])
         self._store.save(
             session_id,
             {
@@ -435,6 +441,7 @@ class HarnessACPV2Agent:
         from acp.experimental.v2 import schema
 
         cwd = _require_absolute_cwd(cwd)
+        _reject_system_prompt(kwargs)
         _validate_mcp_servers(kwargs.get("mcp_servers"))
         session_id = uuid4().hex
         expert_id = self._agent_id or (self._experts[0].value if self._experts else "")
@@ -506,6 +513,7 @@ class HarnessACPV2Agent:
         from acp.experimental.v2 import schema
 
         cwd = _require_absolute_cwd(cwd)
+        _reject_system_prompt(kwargs)
         _validate_mcp_servers(kwargs.get("mcp_servers"))
         session = self._require_session(session_id, active=False)
         replay_type = _replay_type(replay_from)
@@ -531,6 +539,7 @@ class HarnessACPV2Agent:
                             continue
                         await self._send_now(session_id, update)
                 await self._send_state_snapshot(session_id, session)
+                await self._send_session_info(session_id, session)
             except Exception:
                 held = session.held_updates
                 session.replaying = False
@@ -576,6 +585,16 @@ class HarnessACPV2Agent:
         fields: dict[str, Any] = {"stop_reason": session.stop_reason} if session.stop_reason else {}
         await self._send_now(session_id, schema.IdleSessionStateUpdate(**fields))
 
+    async def _send_session_info(self, session_id: str, session: _V2Session) -> None:
+        from acp.experimental.v2 import schema
+
+        fields: dict[str, Any] = {}
+        if session.title:
+            fields["title"] = session.title
+        if session.updated_at is not None:
+            fields["updated_at"] = session.updated_at
+        await self._send_now(session_id, schema.SessionInfoUpdate(**fields))
+
     async def _replay(self, session_id: str, session: _V2Session) -> None:
         if session.needs_history or not session.transcript:
             await self._load_history(session_id, session)
@@ -593,7 +612,7 @@ class HarnessACPV2Agent:
             return
         thread_id = self._thread_id(session_id, session.expert_id)
         try:
-            messages = await aget_history(thread_id, limit=500)
+            messages = await aget_history(thread_id, limit=None)
         except ASYNC_DEFENSIVE_OP_ERRORS as exc:
             raise RequestError.internal_error({"sessionId": session_id, "reason": "history read failed"}) from exc
         transcript: list[dict[str, Any]] = []
@@ -748,8 +767,10 @@ class HarnessACPV2Agent:
         session.transcript.append({"kind": "user", "message_id": message_id, "content": content})
         if key:
             session.idempotency[key] = _IdempotentPrompt(message_id=message_id, fingerprint=fingerprint)
+        titled = False
         if not session.title:
             session.title = _title_from(text)
+            titled = bool(session.title)
         session.updated_at = datetime.now(UTC)
         session.turn_expert_id = expert_id
         session.turn_harness = harness
@@ -761,6 +782,11 @@ class HarnessACPV2Agent:
             with contextlib.suppress(Exception):
                 # The message is inserted; a failed notification must not turn the response into an error.
                 await self._emit(session_id, schema.UserMessageUpdate(message_id=message_id, content=content))
+                if titled:
+                    await self._emit(
+                        session_id,
+                        schema.SessionInfoUpdate(title=session.title, updated_at=session.updated_at),
+                    )
         finally:
             # The turn starts even if this request is cancelled here, so the session never stays "running" idle.
             session.turn_task = asyncio.create_task(

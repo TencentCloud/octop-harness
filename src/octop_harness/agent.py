@@ -540,10 +540,14 @@ class HarnessAgent:
         and reaches the directory: the directory is inside the backend's
         ``root_dir``, which is every directory for a backend rooted at the
         filesystem root, or inside the agent's workspace. A directory that does
-        not exist yet is not a problem; an invocation then stays in the workspace.
+        not exist cannot be used.
         """
         resolved = self._resolve_working_dir(path)
-        return resolved if isinstance(resolved, str) else None
+        if isinstance(resolved, str):
+            return resolved
+        if not resolved.exists:
+            return "the directory does not exist"
+        return None
 
     def cancel(self, thread_id: str) -> None:
         """Signal an in-flight :meth:`stream` for *thread_id* to stop."""
@@ -801,7 +805,7 @@ class HarnessAgent:
         self,
         thread_id: str,
         *,
-        limit: int = 50,
+        limit: int | None = 50,
         before: str | None = None,
     ) -> list[BaseMessage]:
         """Return the chat history for *thread_id* from the checkpointer.
@@ -814,7 +818,7 @@ class HarnessAgent:
         limit:
             Maximum number of messages to return. The *most recent* ``limit``
             messages are returned in chronological order (oldest first).
-            Defaults to 50.
+            Defaults to 50. ``None`` returns every retained message.
         before:
             Optional checkpoint_id cursor. When set, only messages from
             checkpoints created **before** that checkpoint are considered.
@@ -866,7 +870,7 @@ class HarnessAgent:
             if raw is not None:
                 base_messages = [m for m in raw if isinstance(m, BaseMessage)]
                 if base_messages:
-                    return base_messages[-limit:]
+                    return base_messages if limit is None else base_messages[-limit:]
 
             # Empty / missing messages on the latest checkpoint (delta savers), or
             # checkpointer read failed — reconstruct via graph state.
@@ -874,7 +878,9 @@ class HarnessAgent:
             if before is not None:
                 config["configurable"]["checkpoint_id"] = before
             base_messages = await self._read_history_from_graph_state(config)
-            return base_messages[-limit:] if base_messages else []
+            if not base_messages:
+                return []
+            return base_messages if limit is None else base_messages[-limit:]
 
     async def aappend_messages(
         self,
@@ -1924,7 +1930,6 @@ class HarnessAgent:
             WorkingDirContextMiddleware(
                 language=cfg.language,
                 workspace_dir=self._agent_visible_workspace_dir().as_posix(),
-                owned_names=self._workspace.owned_relative_names(documents=self._workspace_documents()),
             )
         )
         chain.append(RefusalPassthroughMiddleware())
@@ -2311,6 +2316,8 @@ class HarnessAgent:
         resolved = self._resolve_working_dir(working_dir)
         if isinstance(resolved, str):
             raise ValueError(f"working_dir {working_dir!r} cannot be used: {resolved}")
+        if not resolved.exists:
+            raise ValueError(f"working_dir {working_dir!r} cannot be used: the directory does not exist")
         configurable[WORKING_DIR_KEY] = resolved.as_config()
 
     def _resolve_working_dir(self, working_dir: str) -> TurnWorkingDir | str:

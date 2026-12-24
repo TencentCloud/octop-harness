@@ -24,6 +24,7 @@ from octop_harness.acp._turn import (
     approval_actions,
     reject_decision,
     safe_error_text,
+    session_cwd_problem,
     tool_kind,
     working_dir_problem,
 )
@@ -45,6 +46,15 @@ _UNANSWERABLE_MESSAGE = "The ACP client cannot answer this request. Ask the user
 
 # Sync or async: hosts may finish embedding the agent after ACP initialize.
 ExpertResolver = Callable[[str], Any | Awaitable[Any]]
+
+
+def _reject_system_prompt(kwargs: dict[str, Any]) -> None:
+    """Refuse a supplied system prompt. This agent does not advertise that capability."""
+    if kwargs.get("system_prompt") is None and kwargs.get("systemPrompt") is None:
+        return
+    from acp import RequestError
+
+    raise RequestError.invalid_params({"reason": "systemPrompt is not supported"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +268,7 @@ class HarnessACPAgent:
         """Refuse a session whose expert cannot work in ``cwd``, before anything is recorded."""
         from acp import RequestError
 
-        reason = working_dir_problem(await self._harness_for_expert(expert_id), cwd)
+        reason = session_cwd_problem(cwd) or working_dir_problem(await self._harness_for_expert(expert_id), cwd)
         if reason is not None:
             raise RequestError.invalid_params({"cwd": cwd, "reason": reason})
 
@@ -274,7 +284,7 @@ class HarnessACPAgent:
             return
         thread_id = self._thread_id_for_session(session_id)
         try:
-            messages = await aget_history(thread_id, limit=500)
+            messages = await aget_history(thread_id, limit=None)
         except ASYNC_DEFENSIVE_OP_ERRORS:
             logger.exception("ACP load_session: history read failed session=%s", session_id)
             return
@@ -369,6 +379,7 @@ class HarnessACPAgent:
     async def new_session(self, cwd: str, **kwargs: Any) -> Any:
         from acp.schema import NewSessionResponse
 
+        _reject_system_prompt(kwargs)
         await self._require_usable_cwd(self._agent_id, cwd)
         session_id = uuid4().hex
         expert_id = self._bind_session(session_id, cwd=cwd, expert_id=self._agent_id)
@@ -388,6 +399,7 @@ class HarnessACPAgent:
         if not token:
             raise RequestError.invalid_params({"sessionId": session_id, "reason": "empty sessionId"})
 
+        _reject_system_prompt(kwargs)
         await self._require_usable_cwd(self._bound_expert(token), cwd)
         expert_id = self._bind_session(token, cwd=cwd)
         logger.info("ACP load_session: id=%s cwd=%s expert=%s", token, cwd, expert_id)
@@ -406,6 +418,7 @@ class HarnessACPAgent:
         if not token:
             raise RequestError.invalid_params({"sessionId": session_id, "reason": "empty sessionId"})
 
+        _reject_system_prompt(kwargs)
         await self._require_usable_cwd(self._bound_expert(token), cwd)
         expert_id = self._bind_session(token, cwd=cwd)
         logger.info("ACP resume_session: id=%s cwd=%s expert=%s", token, cwd, expert_id)
@@ -788,7 +801,18 @@ async def run_harness_acp_server(
             session_store=store,
         )
 
-    await AgentProtocolRouter(v1=_v1_factory, v2=_v2_factory).run()
+    from acp._transport import NdjsonTransport
+    from acp.stdio import _owned_stdio_streams
+    from acp.task import MessageSender
+
+    from octop_harness.acp.request_ids import RejectInvalidRequestIds
+
+    # Same stdio owner ``AgentProtocolRouter.run()`` uses, so blocking modes are restored.
+    async with _owned_stdio_streams(50 * 1024 * 1024) as (reader, writer):
+        transport = RejectInvalidRequestIds(
+            NdjsonTransport(reader, MessageSender(writer), reject_batches=True),
+        )
+        await AgentProtocolRouter(v1=_v1_factory, v2=_v2_factory).run(transport)
 
 
 def build_harness_acp_agent(

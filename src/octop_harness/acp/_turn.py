@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -88,12 +89,25 @@ def _field(msg: Any, name: str) -> Any:
     return msg.get(name) if isinstance(msg, dict) else getattr(msg, name, None)
 
 
+def session_cwd_problem(cwd: str) -> str | None:
+    """Why *cwd* cannot be a session working directory; ``None`` when it can."""
+    if not cwd or not Path(cwd).is_absolute():
+        return "cwd must be an absolute path"
+    if not Path(cwd).is_dir():
+        return "the directory does not exist"
+    return None
+
+
 def working_dir_problem(harness: Any, cwd: str) -> str | None:
     """Why the expert behind ``harness`` cannot work in the session's ``cwd``; ``None`` when it can.
 
     A harness that does not answer the question (another host's wrapper) is
-    taken to have no problem.
+    taken to have no problem with the directory itself. The path still has to
+    be an absolute directory that exists.
     """
+    problem = session_cwd_problem(cwd)
+    if problem is not None:
+        return problem
     check = getattr(harness, "working_dir_problem", None)
     reason = check(cwd) if callable(check) else None
     return reason if isinstance(reason, str) and reason else None
