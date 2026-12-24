@@ -468,9 +468,9 @@ Expiration leaves the marker in place.
   - [Project layout](#project-layout)
   - [Development](#development)
 - **Project Info**
-  - [Contributing](#contributing)
-  - [Related projects](#related-projects)
-  - [License](#license)
+  - [Contributing](#-contributing)
+  - [Related projects](#-related-projects)
+  - [License](#-license)
 
 ### CLI reference
 
