@@ -20,6 +20,7 @@ from typing import Any
 from deepagents.backends import LocalShellBackend
 from deepagents.backends.protocol import ExecuteResponse
 
+from octop_harness.backends._cancel_exec import run_subprocess_cancellable
 from octop_harness.runtime_env import resolve_local_execute_env
 
 # Quoted absolute path, or bare absolute token (heuristic; not a full shell parser).
@@ -309,6 +310,38 @@ class HarnessLocalShellBackend(LocalShellBackend):
             truncated=response.truncated,
         )
 
+    def _decode_and_format(self, result: subprocess.CompletedProcess[bytes]) -> ExecuteResponse:
+        # Decode explicitly instead of passing ``text=True``: see
+        # :func:`decode_child_output` for why the locale code page is wrong.
+        decoded = subprocess.CompletedProcess(
+            result.args,
+            result.returncode,
+            decode_child_output(result.stdout),
+            decode_child_output(result.stderr),
+        )
+        return format_execute_result(decoded, max_output_bytes=self._max_output_bytes)
+
+    @staticmethod
+    def _format_host_timeout(timeout: int | None, effective_timeout: int) -> ExecuteResponse:
+        detail = (
+            f"{effective_timeout} seconds (custom timeout)" if timeout is not None else f"{effective_timeout} seconds"
+        )
+        return ExecuteResponse(
+            output=f"Error: Command timed out after {detail}. The command may be stuck or require more time.",
+            exit_code=124,
+            truncated=False,
+        )
+
+    def _prepare_host_execute(self, command: str) -> str:
+        """Refresh env and rewrite virtual paths before running on the host."""
+        self._refresh_execute_env()
+        if self._explicit_virtual_paths:
+            return command
+        if self.virtual_mode and not is_host_root(self.cwd):
+            command = rewrite_virtual_paths_in_command(command, self.cwd, workspace_dir=self._workspace_dir)
+            self._env = map_virtual_paths_in_env(self._env, self.cwd, workspace_dir=self._workspace_dir)
+        return command
+
     def _execute_on_host(
         self,
         command: str,
@@ -333,25 +366,40 @@ class HarnessLocalShellBackend(LocalShellBackend):
                 env=self._env,
                 cwd=str(self._host_execute_cwd()),
             )
-            # Decode explicitly instead of passing ``text=True``: see
-            # :func:`decode_child_output` for why the locale code page is wrong.
-            decoded = subprocess.CompletedProcess(
-                result.args,
-                result.returncode,
-                decode_child_output(result.stdout),
-                decode_child_output(result.stderr),
-            )
-            return format_execute_result(decoded, max_output_bytes=self._max_output_bytes)
+            return self._decode_and_format(result)
         except subprocess.TimeoutExpired:
-            if timeout is not None:
-                detail = f"{effective_timeout} seconds (custom timeout)"
-            else:
-                detail = f"{effective_timeout} seconds"
+            return self._format_host_timeout(timeout, effective_timeout)
+        except Exception as exc:  # shell boundary: any failure becomes a tool error; pylint: disable=broad-except
             return ExecuteResponse(
-                output=(f"Error: Command timed out after {detail}. The command may be stuck or require more time."),
-                exit_code=124,
+                output=f"Error executing command ({type(exc).__name__}): {exc}",
+                exit_code=1,
                 truncated=False,
             )
+
+    async def _aexecute_on_host(
+        self,
+        command: str,
+        *,
+        timeout: int | None,
+    ) -> ExecuteResponse:
+        effective_timeout = timeout if timeout is not None else self._default_timeout
+        if effective_timeout <= 0:
+            return ExecuteResponse(
+                output=f"Error: timeout must be positive, got {effective_timeout}",
+                exit_code=1,
+                truncated=False,
+            )
+        try:
+            result = await run_subprocess_cancellable(
+                command,
+                shell=True,
+                timeout=effective_timeout,
+                env=self._env,
+                cwd=str(self._host_execute_cwd()),
+            )
+            return self._decode_and_format(result)
+        except subprocess.TimeoutExpired:
+            return self._format_host_timeout(timeout, effective_timeout)
         except Exception as exc:  # shell boundary: any failure becomes a tool error; pylint: disable=broad-except
             return ExecuteResponse(
                 output=f"Error executing command ({type(exc).__name__}): {exc}",
@@ -367,21 +415,21 @@ class HarnessLocalShellBackend(LocalShellBackend):
     ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
             return super().execute(command, timeout=timeout)
-        self._refresh_execute_env()
-        if self._explicit_virtual_paths:
-            return self._execute_on_host(command, timeout=timeout)
-        if self.virtual_mode and not is_host_root(self.cwd):
-            command = rewrite_virtual_paths_in_command(
-                command,
-                self.cwd,
-                workspace_dir=self._workspace_dir,
-            )
-            self._env = map_virtual_paths_in_env(
-                self._env,
-                self.cwd,
-                workspace_dir=self._workspace_dir,
-            )
-        return self._present_execute_response(self._execute_on_host(command, timeout=timeout))
+        prepared = self._prepare_host_execute(command)
+        response = self._execute_on_host(prepared, timeout=timeout)
+        return response if self._explicit_virtual_paths else self._present_execute_response(response)
+
+    async def aexecute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+    ) -> ExecuteResponse:
+        if not command or not isinstance(command, str):
+            return await super().aexecute(command, timeout=timeout)
+        prepared = self._prepare_host_execute(command)
+        response = await self._aexecute_on_host(prepared, timeout=timeout)
+        return response if self._explicit_virtual_paths else self._present_execute_response(response)
 
 
 __all__ = [

@@ -151,3 +151,51 @@ class TestLifecycle:
         backend = resolve_backend({"type": "opensandbox", "domain": "127.0.0.1:8080"})
         with pytest.raises(OSError, match="missing"):
             backend.move_path("/skills/old", "/skills/new")
+
+    @pytest.mark.asyncio
+    async def test_aexecute_cancels_via_interrupt_when_supported(self, mock_opensandbox: Any) -> None:
+        import asyncio
+        import threading
+
+        _sync, sandbox, _conn = mock_opensandbox
+        started = threading.Event()
+        gate = threading.Event()
+        interrupted: list[str] = []
+
+        class _Handle:
+            id = "exec-osb-1"
+
+            def wait(self) -> SimpleNamespace:
+                started.set()
+                gate.wait(timeout=5.0)
+                return _execution(stdout="done")
+
+        class _Cmds:
+            def run(self, command: str, *, background: bool = False, opts: Any = None) -> _Handle:
+                assert background is True
+                return _Handle()
+
+            def interrupt(self, execution_id: str) -> None:
+                interrupted.append(execution_id)
+                gate.set()
+
+        sandbox.commands = _Cmds()
+        backend = resolve_backend({"type": "opensandbox", "domain": "127.0.0.1:8080"})
+
+        task = asyncio.create_task(backend.aexecute("sleep 45"))
+        await asyncio.to_thread(started.wait, 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        assert interrupted == ["exec-osb-1"]
+
+    @pytest.mark.asyncio
+    async def test_aexecute_falls_back_when_interrupt_missing(self, mock_opensandbox: Any) -> None:
+        _sync, sandbox, _conn = mock_opensandbox
+        sandbox.commands.interrupt = None
+        sandbox.commands.run.return_value = _execution(stdout="fallback-ok")
+        backend = resolve_backend({"type": "opensandbox", "domain": "127.0.0.1:8080"})
+        res = await backend.aexecute("echo hi")
+        assert res.exit_code == 0
+        assert res.output == "fallback-ok"

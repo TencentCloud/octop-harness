@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import shlex
 from datetime import timedelta
@@ -30,6 +31,7 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends._cancel_exec import supports_background_run
 from octop_harness.backends.utils import (
     sandbox_read_bytes_range,
     sandbox_read_text_bounded,
@@ -139,27 +141,8 @@ class OpenSandbox(BaseSandbox):
         sid = getattr(self._sandbox, "id", None) or getattr(self._sandbox, "sandbox_id", None)
         return str(sid or "")
 
-    def execute(
-        self,
-        command: str,
-        *,
-        timeout: int | None = None,
-    ) -> ExecuteResponse:
-        effective = timeout if timeout is not None else self._default_timeout
-        opts = None
-        try:
-            from opensandbox.models.execd import RunCommandOpts
-
-            opts = RunCommandOpts(
-                timeout=timedelta(seconds=effective) if effective else None,
-            )
-        except ImportError:
-            opts = None
-        if opts is not None:
-            execution = self._sandbox.commands.run(command, opts=opts)
-        else:
-            execution = self._sandbox.commands.run(command)
-
+    @staticmethod
+    def _format_execution(execution: Any) -> ExecuteResponse:
         stdout_parts = getattr(getattr(execution, "logs", None), "stdout", None) or []
         stderr_parts = getattr(getattr(execution, "logs", None), "stderr", None) or []
         stdout = "\n".join(getattr(msg, "text", str(msg)) for msg in stdout_parts)
@@ -175,6 +158,85 @@ class OpenSandbox(BaseSandbox):
             exit_code=int(getattr(execution, "exit_code", 0) or 0),
             truncated=False,
         )
+
+    @staticmethod
+    def _build_run_opts(timeout: int | None, *, background: bool = False) -> tuple[Any, bool]:
+        """Build ``RunCommandOpts``; returns ``(opts, opts_has_background)``."""
+        try:
+            from opensandbox.models.execd import RunCommandOpts
+        except ImportError:
+            return None, False
+        kwargs: dict[str, Any] = {"timeout": timedelta(seconds=timeout) if timeout else None}
+        has_bg = False
+        if background:
+            try:
+                sig = inspect.signature(RunCommandOpts)
+                has_bg = "background" in sig.parameters
+            except (TypeError, ValueError):
+                has_bg = False
+            if has_bg:
+                kwargs["background"] = True
+        return RunCommandOpts(**kwargs), has_bg
+
+    def execute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+    ) -> ExecuteResponse:
+        effective = timeout if timeout is not None else self._default_timeout
+        opts, _ = self._build_run_opts(effective)
+        execution = (
+            self._sandbox.commands.run(command, opts=opts) if opts is not None else self._sandbox.commands.run(command)
+        )
+        return self._format_execution(execution)
+
+    async def aexecute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+    ) -> ExecuteResponse:
+        """Run a command asynchronously; interrupt on cancel when SDK supports it."""
+        commands = getattr(self._sandbox, "commands", None)
+        interrupt = getattr(commands, "interrupt", None)
+        effective = timeout if timeout is not None else self._default_timeout
+        run_has_bg = supports_background_run(commands)
+        opts, opts_has_bg = self._build_run_opts(effective, background=True)
+        if not callable(interrupt) or (not run_has_bg and not opts_has_bg):
+            return await asyncio.to_thread(self.execute, command, timeout=timeout)
+
+        def _start() -> Any:
+            if opts is not None and opts_has_bg:
+                return commands.run(command, opts=opts)
+            if opts is not None:
+                return commands.run(command, background=True, opts=opts)
+            return commands.run(command, background=True)
+
+        async def _interrupt_exec(exec_obj: Any) -> None:
+            raw_id = getattr(exec_obj, "id", None) or getattr(exec_obj, "execution_id", None)
+            if raw_id:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(asyncio.wait_for(asyncio.to_thread(interrupt, str(raw_id)), timeout=5.0))
+
+        start_task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(_start))
+        start_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        try:
+            execution = await asyncio.shield(start_task)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                execution = await asyncio.wait_for(asyncio.shield(start_task), timeout=5.0)
+                await _interrupt_exec(execution)
+            raise
+
+        wait_fn = getattr(execution, "wait", None)
+        if callable(wait_fn):
+            try:
+                execution = await asyncio.to_thread(wait_fn)
+            except asyncio.CancelledError:
+                await _interrupt_exec(execution)
+                raise
+        return self._format_execution(execution)
 
     def stat_file(self, path: str) -> dict[str, Any] | None:
         """Probe exact byte size, directory flag, and mtime inside the sandbox."""

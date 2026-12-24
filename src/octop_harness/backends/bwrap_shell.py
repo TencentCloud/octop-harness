@@ -22,6 +22,7 @@ from typing import Any
 
 from deepagents.backends.protocol import ExecuteResponse
 
+from octop_harness.backends._cancel_exec import run_subprocess_cancellable
 from octop_harness.backends.local_shell import (
     HarnessLocalShellBackend,
     decode_child_output,
@@ -271,6 +272,44 @@ class BubbledLocalShellBackend(HarnessLocalShellBackend):
                 truncated=False,
             )
 
+    async def _aexecute_in_bwrap(
+        self,
+        command: str,
+        *,
+        bwrap: str,
+        timeout: int | None,
+    ) -> ExecuteResponse:
+        effective_timeout = timeout if timeout is not None else self._default_timeout
+        if effective_timeout <= 0:
+            return ExecuteResponse(
+                output=f"Error: timeout must be positive, got {effective_timeout}",
+                exit_code=1,
+                truncated=False,
+            )
+
+        argv = build_bwrap_argv(
+            bwrap=bwrap,
+            root_dir=self.cwd,
+            command=command,
+            work_dir=self._virtual_workspace_cwd(),
+            extra_binds=self._skill_extra_binds(),
+        )
+        try:
+            result = await run_subprocess_cancellable(argv, shell=False, timeout=effective_timeout, env=self._env)
+            return self._decode_and_format(result)
+        except FileNotFoundError as exc:
+            self._bwrap_path = None
+            logger.warning("bwrap failed to start (%s); falling back to translated host execute", exc)
+            return await super().aexecute(command, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return self._format_host_timeout(timeout, effective_timeout)
+        except Exception as exc:  # sandbox boundary: any failure becomes a tool error; pylint: disable=broad-except
+            return ExecuteResponse(
+                output=f"Error executing command ({type(exc).__name__}): {exc}",
+                exit_code=1,
+                truncated=False,
+            )
+
     def execute(
         self,
         command: str,
@@ -287,6 +326,23 @@ class BubbledLocalShellBackend(HarnessLocalShellBackend):
             return super().execute(command, timeout=timeout)
 
         return self._execute_in_bwrap(command, bwrap=bwrap, timeout=timeout)
+
+    async def aexecute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+    ) -> ExecuteResponse:
+        if not command or not isinstance(command, str):
+            return await super().aexecute(command, timeout=timeout)
+
+        self._refresh_execute_env()
+
+        bwrap = self._bwrap_path
+        if bwrap is None:
+            return await super().aexecute(command, timeout=timeout)
+
+        return await self._aexecute_in_bwrap(command, bwrap=bwrap, timeout=timeout)
 
 
 __all__ = [

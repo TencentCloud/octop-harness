@@ -9,8 +9,10 @@ import importlib
 import json
 import os
 import shlex
+import struct
+import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import PurePosixPath
 from typing import Any, cast
 
@@ -25,6 +27,7 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends._cancel_exec import _kill_descendants_command, run_e2b_command_async
 from octop_harness.backends.utils import (
     sandbox_read_bytes_range,
     sandbox_read_text_bounded,
@@ -256,6 +259,11 @@ class CubeSandbox(BaseSandbox):
         root = shlex.quote(self.sandbox_workspace_dir)
         return self._run(f"cd -- {root} || exit $?\n{command}", timeout=timeout)
 
+    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        """Run a shell command asynchronously, killing the remote process on cancellation."""
+        root = shlex.quote(self.sandbox_workspace_dir)
+        return await self._arun(f"cd -- {root} || exit $?\n{command}", timeout=timeout)
+
     def _run(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Run a command without changing the working directory."""
         seconds = self._command_timeout if timeout is None else timeout
@@ -274,6 +282,23 @@ class CubeSandbox(BaseSandbox):
 
         output = "\n".join(part.rstrip("\n") for part in (result.stdout, result.stderr) if part)
         return ExecuteResponse(output=output, exit_code=int(result.exit_code), truncated=False)
+
+    async def _arun(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        """Run a command asynchronously with cancellation support for both E2B and native SDKs."""
+        seconds = self._command_timeout if timeout is None else timeout
+        if self._sdk is not None and self._sdk.__name__ == "cubesandbox":
+            return await _arun_native_connect(self._handle(), command, timeout=seconds)
+        return await run_e2b_command_async(
+            get_handle=self._handle,
+            command=command,
+            timeout_seconds=seconds,
+            can_reconnect=lambda: False,
+            is_reconnectable_error=lambda _exc: False,
+            reconnect=lambda handle: handle,
+            is_timeout_error=lambda exc: isinstance(exc, TimeoutError) or self._sdk_error(exc, "TimeoutException"),
+            is_command_exit_error=lambda exc: self._sdk_error(exc, "CommandExitException"),
+            kill_descendants=(self._sdk is not None),
+        )
 
     def stat_file(self, path: str) -> dict[str, Any] | None:
         """Probe exact byte size, directory flag, and mtime inside the sandbox."""
@@ -620,6 +645,200 @@ def _native_timeout(exc: Exception) -> bool:
     import httpx
 
     return isinstance(exc, httpx.TimeoutException)
+
+
+def _send_native_sigkill(sandbox: Any, pid: int) -> None:
+    """Best-effort kill of a native CubeSandbox envd process (and its descendants)."""
+    from cubesandbox import _commands as cc
+
+    run = getattr(getattr(sandbox, "commands", None), "run", None)
+    if callable(run) and pid > 1:
+        with suppress(Exception):
+            run(_kill_descendants_command(pid), timeout=3)
+
+    if getattr(sandbox, "_client", None) is None:
+        return
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": cc.CONNECT_PROTOCOL_VERSION,
+    }
+    access_token = (getattr(sandbox, "_data", None) or {}).get("envdAccessToken")
+    if access_token:
+        headers["X-Access-Token"] = access_token
+    headers.update(cc._user_headers(cc.DEFAULT_ENVD_USER))
+    url = f"http://{sandbox.get_host(cc.ENVD_PORT)}/process.Process/SendSignal"
+    body = {"process": {"pid": pid}, "signal": "SIGNAL_SIGKILL"}
+    with suppress(Exception):
+        sandbox._client.post(url, json=body, headers=headers, timeout=5.0)
+
+
+def _parse_native_start_event(
+    raw: bytes,
+    *,
+    stdout: list[str],
+    stderr: list[str],
+    on_pid: Callable[[int], None],
+) -> int | None:
+    """Parse one Connect JSON frame from ``/process.Process/Start``."""
+    from cubesandbox import _commands as cc
+
+    event = json.loads(raw.decode("utf-8")).get("event") or {}
+    start = event.get("start")
+    if isinstance(start, dict) and isinstance(pid := start.get("pid"), int) and pid > 0:
+        on_pid(pid)
+    data = event.get("data") or {}
+    if data.get("stdout"):
+        stdout.append(cc._decode_process_bytes(data["stdout"]))
+    if data.get("stderr"):
+        stderr.append(cc._decode_process_bytes(data["stderr"]))
+    end = event.get("end")
+    if end is None:
+        return None
+    if "exitCode" in end:
+        return int(end["exitCode"])
+    if "exit_code" in end:
+        return int(end["exit_code"])
+    if (parsed_status := cc._exit_code_from_status(end.get("status"))) is not None:
+        return parsed_status
+    if end.get("error"):
+        raise RuntimeError(f"process failed: {end['error']}")
+    raise RuntimeError("process EndEvent missing exit code")
+
+
+def _read_native_connect_frames(chunks: Iterator[bytes], *, on_pid: Callable[[int], None]) -> ExecuteResponse:
+    """Decode Connect stream frames until EndEvent and return an ``ExecuteResponse``."""
+    from cubesandbox import _commands as cc
+
+    stdout: list[str] = []
+    stderr: list[str] = []
+    exit_code: int | None = None
+    buffer = bytearray()
+
+    for chunk in chunks:
+        if not chunk:
+            continue
+        buffer.extend(chunk)
+        while len(buffer) >= 5:
+            flags = buffer[0]
+            size = struct.unpack(">I", buffer[1:5])[0]
+            if size > cc.MAX_CONNECT_ENVELOPE_SIZE:
+                raise RuntimeError(f"Connect stream message too large: {size} bytes")
+            if len(buffer) < 5 + size:
+                break
+            raw = bytes(buffer[5 : 5 + size])
+            del buffer[: 5 + size]
+            if flags & cc.CONNECT_COMPRESSED_FLAG:
+                raise RuntimeError("unsupported compressed Connect stream message")
+            if flags & cc.CONNECT_END_STREAM_FLAG:
+                cc._raise_connect_end_stream(raw)
+                continue
+            parsed_exit = _parse_native_start_event(raw, stdout=stdout, stderr=stderr, on_pid=on_pid)
+            if parsed_exit is not None:
+                exit_code = parsed_exit
+
+    if buffer:
+        raise RuntimeError("Connect stream ended with a partial message")
+    if exit_code is None:
+        raise RuntimeError("process stream ended without EndEvent")
+    output = "\n".join(part.rstrip("\n") for part in ("".join(stdout), "".join(stderr)) if part)
+    return ExecuteResponse(output=output, exit_code=exit_code, truncated=False)
+
+
+def _stream_native_connect(
+    sandbox: Any,
+    command: str,
+    *,
+    timeout: int,
+    state: dict[str, Any],
+    lock: threading.Lock,
+) -> ExecuteResponse:
+    """Stream ``/process.Process/Start`` while recording ``pid`` and active response."""
+    from cubesandbox import _commands as cc
+
+    if getattr(sandbox, "_client", None) is None:
+        sandbox._client = sandbox._build_data_client()
+
+    payload = {"process": {"cmd": "/bin/bash", "args": ["-l", "-c", command], "envs": {}, "cwd": ""}, "stdin": False}
+    headers: dict[str, str] = {
+        "Content-Type": cc.CONNECT_CONTENT_TYPE,
+        "Connect-Protocol-Version": cc.CONNECT_PROTOCOL_VERSION,
+        "Connect-Content-Encoding": "identity",
+    }
+    effective_timeout = timeout if timeout > 0 else None
+    if effective_timeout is not None:
+        headers["Connect-Timeout-Ms"] = str(int(effective_timeout * 1000))
+    if access_token := (getattr(sandbox, "_data", None) or {}).get("envdAccessToken"):
+        headers["X-Access-Token"] = access_token
+    headers.update(cc._user_headers(cc.DEFAULT_ENVD_USER))
+
+    url = f"http://{sandbox.get_host(cc.ENVD_PORT)}/process.Process/Start"
+
+    def _record_pid(pid: int) -> None:
+        should_kill = False
+        with lock:
+            state["pid"] = pid
+            if state["cancelled"] and not state["kill_sent"]:
+                state["kill_sent"] = True
+                should_kill = True
+        if should_kill:
+            _send_native_sigkill(sandbox, pid)
+
+    with sandbox._client.stream(
+        "POST",
+        url,
+        content=cc._encode_connect_envelope(json.dumps(payload).encode("utf-8")),
+        headers=headers,
+        timeout=effective_timeout,
+    ) as resp:
+        with lock:
+            state["resp"] = resp
+            already_cancelled = state["cancelled"]
+        if already_cancelled:
+            with suppress(Exception):
+                resp.close()
+            raise RuntimeError("command cancelled")
+        if resp.status_code >= 400:
+            detail = cc._http_error_detail(resp)
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"command failed: HTTP {resp.status_code}{suffix}")
+        return _read_native_connect_frames(resp.iter_raw(), on_pid=_record_pid)
+
+
+def _cancel_native_connect(sandbox: Any, state: dict[str, Any], lock: threading.Lock) -> None:
+    """Signal the remote process (if PID is known) and close the active HTTP stream."""
+    pid: int | None = None
+    with lock:
+        state["cancelled"] = True
+        resp = state.get("resp")
+        candidate_pid = state.get("pid")
+        if isinstance(candidate_pid, int) and candidate_pid > 0 and not state["kill_sent"]:
+            state["kill_sent"] = True
+            pid = candidate_pid
+    if pid is not None:
+        _send_native_sigkill(sandbox, pid)
+    if resp is not None:
+        with suppress(Exception):
+            resp.close()
+
+
+async def _arun_native_connect(sandbox: Any, command: str, *, timeout: int) -> ExecuteResponse:
+    """Run a native CubeSandbox command over Connect RPC with cancellation support."""
+    lock = threading.Lock()
+    state: dict[str, Any] = {"pid": None, "resp": None, "cancelled": False, "kill_sent": False}
+    try:
+        return await asyncio.to_thread(
+            _stream_native_connect, sandbox, command, timeout=timeout, state=state, lock=lock
+        )
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await asyncio.shield(
+                asyncio.wait_for(asyncio.to_thread(_cancel_native_connect, sandbox, state, lock), timeout=5.0)
+            )
+        raise
+    except Exception as exc:
+        if isinstance(exc, TimeoutError) or _native_timeout(exc):
+            return ExecuteResponse(output=f"Command timed out after {timeout}s", exit_code=124, truncated=False)
+        raise
 
 
 def destroy_cube_sandbox(spec: dict[str, Any]) -> bool:

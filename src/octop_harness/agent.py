@@ -528,6 +528,21 @@ class HarnessAgent:
         if event := self._cancel_events.get(thread_id):
             event.set()
 
+    def _register_cancel_event(self, keys: Sequence[str], cancel_event: asyncio.Event) -> list[str]:
+        """Register *cancel_event* under every non-empty thread key."""
+        registered: list[str] = []
+        for key in keys:
+            if key and key not in registered:
+                self._cancel_events[key] = cancel_event
+                registered.append(key)
+        return registered
+
+    def _unregister_cancel_event(self, keys: Sequence[str], cancel_event: asyncio.Event) -> None:
+        """Remove *cancel_event* from keys it still owns."""
+        for key in keys:
+            if key and self._cancel_events.get(key) is cancel_event:
+                self._cancel_events.pop(key, None)
+
     def get_thread_model(self, thread_id: str) -> str | None:
         return self._thread_models.get(thread_id)
 
@@ -648,12 +663,13 @@ class HarnessAgent:
             else:
                 messages, config, proto = self._prepare_call(prepared, protocol)
             thread_id = prepared.thread_id or ""
+            config_thread_id = _config_thread_id(config)
             cancel_event = asyncio.Event()
+            cancel_keys = self._register_cancel_event((thread_id, config_thread_id), cancel_event)
             if thread_id:
-                self._cancel_events[thread_id] = cancel_event
                 self._hitl_resume_configs.pop(thread_id, None)
             try:
-                self._start_file_change_window(prepared.thread_id or "", _config_thread_id(config))
+                self._start_file_change_window(prepared.thread_id or "", config_thread_id)
                 with session_header_scope(prepared.thread_id):
                     async with contextlib.aclosing(
                         self._iter_until_cancelled(
@@ -669,8 +685,7 @@ class HarnessAgent:
                                 }
                             yield chunk
             finally:
-                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
-                    self._cancel_events.pop(thread_id, None)
+                self._unregister_cancel_event(cancel_keys, cancel_event)
 
         from octop_harness.observability.logging import logging_scope
 
@@ -726,8 +741,7 @@ class HarnessAgent:
                 self._file_changes.rebind_scope(previous_scope, thread_id)
                 self._file_change_scope_alias[thread_id] = thread_id
             cancel_event = asyncio.Event()
-            if thread_id:
-                self._cancel_events[thread_id] = cancel_event
+            cancel_keys = self._register_cancel_event((thread_id,), cancel_event)
             try:
                 with session_header_scope(thread_id):
                     async with contextlib.aclosing(
@@ -741,8 +755,7 @@ class HarnessAgent:
                                 paused = True
                             yield chunk
             finally:
-                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
-                    self._cancel_events.pop(thread_id, None)
+                self._unregister_cancel_event(cancel_keys, cancel_event)
         if not paused:
             self._hitl_resume_configs.pop(thread_id, None)
 

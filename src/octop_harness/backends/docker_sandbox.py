@@ -54,6 +54,7 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends._cancel_exec import _kill_descendants_command
 from octop_harness.backends.utils import (
     SANDBOX_READ_CHUNK_BYTES,
     sandbox_read_bytes_range,
@@ -577,7 +578,9 @@ class DockerSandbox(BaseSandbox):
                 truncated=False,
             )
 
-        raw = box["output"]
+        return self._format_exec_output(exec_id, box["output"])
+
+    def _format_exec_output(self, exec_id: str, raw: Any) -> ExecuteResponse:
         text = bytes(raw).decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
 
         truncated = False
@@ -599,18 +602,60 @@ class DockerSandbox(BaseSandbox):
             truncated=truncated,
         )
 
+    async def aexecute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+    ) -> ExecuteResponse:
+        """Run a command inside the container asynchronously, killing it on cancel or timeout."""
+        effective = max(1, int(timeout if timeout is not None else self._command_timeout))
+
+        def _create_exec() -> str:
+            self._ensure_open()
+            return str(
+                self._client.api.exec_create(
+                    self._container.id,
+                    cmd=["bash", "-lc", command],
+                    workdir=self._workspace_root,
+                    environment=self._resolve_execute_env(),
+                )["Id"]
+            )
+
+        try:
+            exec_id = await asyncio.to_thread(_create_exec)
+        except self._docker.errors.APIError as exc:
+            return ExecuteResponse(output=f"docker exec failed: {exc}", exit_code=1, truncated=False)
+
+        start_task = asyncio.create_task(asyncio.to_thread(self._client.api.exec_start, exec_id, demux=False))
+        start_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        try:
+            raw = await asyncio.wait_for(asyncio.shield(start_task), timeout=effective)
+        except TimeoutError:
+            await asyncio.to_thread(self._kill_exec, exec_id)
+            return ExecuteResponse(output=f"Command timed out after {effective}s", exit_code=124, truncated=True)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(asyncio.wait_for(asyncio.to_thread(self._kill_exec, exec_id), timeout=5.0))
+            raise
+        except Exception as exc:  # forwarded to the caller as a tool error; pylint: disable=broad-except
+            return ExecuteResponse(output=f"docker exec failed: {exc}", exit_code=1, truncated=False)
+
+        return await asyncio.to_thread(self._format_exec_output, exec_id, raw)
+
     def _kill_exec(self, exec_id: str) -> None:
-        """Best-effort kill of a timed-out exec process inside the container."""
+        """Best-effort kill of a timed-out or cancelled exec process tree inside the container."""
         try:
             info = self._client.api.exec_inspect(exec_id)
             pid = info.get("Pid")
             if pid:
+                pid_int = int(pid)
                 self._container.exec_run(
-                    cmd=["bash", "-lc", f"kill -9 {int(pid)} 2>/dev/null || true"],
+                    cmd=["bash", "-lc", f"{_kill_descendants_command(pid_int)}; kill -9 {pid_int} 2>/dev/null || true"],
                     workdir="/",
                 )
-        except Exception:  # best-effort kill of a timed-out exec; pylint: disable=broad-except
-            logger.debug("Failed to kill timed-out exec %s", exec_id, exc_info=True)
+        except Exception:  # best-effort kill of a timed-out/cancelled exec; pylint: disable=broad-except
+            logger.debug("Failed to kill exec %s", exec_id, exc_info=True)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         self._ensure_open()

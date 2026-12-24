@@ -915,3 +915,65 @@ class TestMaterializePath:
         assert ws.read_text("note.txt", limit=5) == "in-co"
         assert expected_b64 in executed[1]
         sandbox.close()
+
+    @pytest.mark.asyncio
+    async def test_aexecute_normal_timeout_and_cancel_kill(
+        self,
+        tmp_path: Path,
+        mock_docker: Any,
+    ) -> None:
+        import asyncio
+        import threading
+
+        from octop_harness.backends.docker_sandbox import DockerSandbox
+
+        _docker_mod, client, container = mock_docker
+        sandbox = DockerSandbox(workspace_dir=tmp_path, workspace_path="/workspace", agent_id="async1")
+
+        client.api.exec_create.return_value = {"Id": "exec-ok"}
+        client.api.exec_start.side_effect = None
+        client.api.exec_start.return_value = b"hello\n"
+        client.api.exec_inspect.return_value = {"ExitCode": 0, "Pid": 55}
+        res = await sandbox.aexecute("echo hello")
+        assert res.exit_code == 0
+        assert res.output == "hello\n"
+
+        started_to = threading.Event()
+        release_to = threading.Event()
+        killed_ids: list[str] = []
+
+        def _exec_start_block(exec_id: str, **_kw: Any) -> bytes:
+            started_to.set()
+            release_to.wait(timeout=5.0)
+            return b""
+
+        def _kill_spy(exec_id: str) -> None:
+            killed_ids.append(exec_id)
+            release_to.set()
+
+        client.api.exec_create.return_value = {"Id": "exec-to"}
+        client.api.exec_start.side_effect = _exec_start_block
+        with patch.object(sandbox, "_kill_exec", side_effect=_kill_spy):
+            res_to = await sandbox.aexecute("sleep 10", timeout=1)
+        assert res_to.exit_code == 124
+        assert killed_ids == ["exec-to"]
+
+        started_to.clear()
+        release_to.clear()
+        killed_ids.clear()
+        client.api.exec_create.return_value = {"Id": "exec-cancel"}
+        with patch.object(sandbox, "_kill_exec", side_effect=_kill_spy):
+            task = asyncio.create_task(sandbox.aexecute("sleep 45"))
+            await asyncio.to_thread(started_to.wait, 2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+        assert killed_ids == ["exec-cancel"]
+
+        client.api.exec_inspect.return_value = {"Pid": 999}
+        container.exec_run.reset_mock()
+        sandbox._kill_exec("exec-tree")
+        cmd = container.exec_run.call_args.kwargs["cmd"]
+        assert "999" in cmd[-1]
+        assert "kill -9 -- -999" in cmd[-1]
+        sandbox.close()

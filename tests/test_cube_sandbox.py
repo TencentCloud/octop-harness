@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier, Lock
 from types import SimpleNamespace
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from unittest.mock import Mock, call
 
 import pytest
@@ -494,3 +494,137 @@ def test_stat_and_bounded_reads_map_workspace_paths(sandbox: Mock) -> None:
     assert remote.stat_file("../escape") is None
     assert remote.read_bytes_range("../escape", max_bytes=16) is None
     assert remote.read_text_bounded("../escape") is None
+
+
+@pytest.mark.asyncio
+async def test_aexecute_e2b_sdk_cancels_background_handle() -> None:
+    import asyncio
+    import threading
+
+    started = threading.Event()
+    gate = threading.Event()
+
+    class _Handle:
+        pid = 4242
+
+        def __init__(self) -> None:
+            self.killed = False
+
+        def wait(self) -> SimpleNamespace:
+            started.set()
+            gate.wait(timeout=5.0)
+            if self.killed:
+                raise MockCommandExitError()
+            return SimpleNamespace(stdout="done", stderr="", exit_code=0)
+
+        def kill(self) -> bool:
+            self.killed = True
+            gate.set()
+            return True
+
+    holder: list[_Handle] = []
+
+    class _Cmds:
+        def run(self, command: str, *, background: bool = False, timeout: int | None = None) -> Any:
+            if "mkdir -p" in command:
+                return SimpleNamespace(stdout="", stderr="", exit_code=0)
+            assert background is True
+            h = _Handle()
+            holder.append(h)
+            return h
+
+    sb = SimpleNamespace(sandbox_id="cube-e2b", commands=_Cmds(), files=Mock(), kill=Mock(), close=Mock())
+    remote = CubeSandbox(sandbox=sb)
+    remote._sdk = SimpleNamespace(
+        __name__="e2b",
+        CommandExitException=MockCommandExitError,
+        TimeoutException=MockTimeoutError,
+    )
+
+    task = asyncio.create_task(remote.aexecute("sleep 45"))
+    await asyncio.to_thread(started.wait, 2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert len(holder) == 1
+    assert holder[0].killed is True
+
+
+@pytest.mark.asyncio
+async def test_aexecute_native_cubesandbox_sends_sigkill_on_cancel() -> None:
+    import asyncio
+    import struct
+    import threading
+
+    from cubesandbox import _commands as cc
+
+    started = threading.Event()
+    closed = threading.Event()
+    posts: list[tuple[str, dict[str, Any]]] = []
+    descendant_cmds: list[str] = []
+
+    def _envelope(payload: dict[str, Any]) -> bytes:
+        raw = json.dumps(payload).encode("utf-8")
+        return bytes([0]) + struct.pack(">I", len(raw)) + raw
+
+    class _FakeResp:
+        status_code = 200
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            self.close()
+
+        def close(self) -> None:
+            closed.set()
+
+        def iter_raw(self):
+            yield _envelope({"event": {"start": {"pid": 777}}})
+            started.set()
+            closed.wait(timeout=5.0)
+
+    class _FakeClient:
+        def stream(self, method: str, url: str, **_kw: Any) -> _FakeResp:
+            assert method == "POST"
+            assert url.endswith("/process.Process/Start")
+            return _FakeResp()
+
+        def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str], timeout: float) -> Any:
+            posts.append((url, json))
+            return SimpleNamespace(status_code=200)
+
+    class _NativeCommands:
+        def run(self, command: str, *, timeout: int | None = None) -> SimpleNamespace:
+            if "mkdir -p" not in command:
+                descendant_cmds.append(command)
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+    native_sb = SimpleNamespace(
+        sandbox_id="cube-native",
+        commands=_NativeCommands(),
+        files=Mock(),
+        kill=Mock(),
+        close=Mock(),
+        _client=_FakeClient(),
+        _data={"envdAccessToken": "tok-native"},
+        get_host=lambda port: f"127.0.0.1:{port}",
+    )
+    remote = CubeSandbox(sandbox=native_sb)
+    remote._sdk = SimpleNamespace(__name__="cubesandbox")
+
+    task = asyncio.create_task(remote.aexecute("sleep 45"))
+    await asyncio.to_thread(started.wait, 2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert closed.is_set()
+    assert any("777" in cmd for cmd in descendant_cmds)
+    assert posts == [
+        (
+            f"http://127.0.0.1:{cc.ENVD_PORT}/process.Process/SendSignal",
+            {"process": {"pid": 777}, "signal": "SIGNAL_SIGKILL"},
+        )
+    ]

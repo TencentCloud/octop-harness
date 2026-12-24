@@ -612,3 +612,92 @@ def test_present_host_paths_in_output_uses_agent_facing_form(tmp_path: Path) -> 
     workspace = root / ".octop" / "workspaces" / "QH53B8"
     output = f"cwd={workspace}\nsimilar={root}-backup\n"
     assert present_host_paths_in_output(output, root) == (f"cwd=/.octop/workspaces/QH53B8\nsimilar={root}-backup\n")
+
+
+@pytest.mark.asyncio
+async def test_harness_local_shell_aexecute_cancel_kills_process_tree(tmp_path: Path) -> None:
+    import asyncio
+    import os
+    import time
+
+    backend = HarnessLocalShellBackend(
+        root_dir=tmp_path,
+        workspace_dir=tmp_path,
+        virtual_mode=True,
+        inherit_env=True,
+    )
+    pid_file = tmp_path / "child.pid"
+    cmd = f'sleep 30 & echo $! > "{pid_file}"; wait'
+    task = asyncio.create_task(backend.aexecute(cmd, timeout=30))
+
+    deadline = time.monotonic() + 3.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert pid_file.exists(), "child pid file was not created"
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+
+    gone = False
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            gone = True
+            break
+        await asyncio.sleep(0.05)
+    assert gone, f"child process {child_pid} survived cancel"
+
+
+@pytest.mark.asyncio
+async def test_bubbled_local_shell_aexecute_cancel_kills_process(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+
+    backend = BubbledLocalShellBackend(
+        root_dir=tmp_path,
+        bwrap_path=_BWRAP,
+        virtual_mode=True,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    started = threading.Event()
+    killed = threading.Event()
+
+    class _FakeProc:
+        pid = 12345
+        returncode = -9
+
+        def poll(self) -> int | None:
+            return -9 if killed.is_set() else None
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            started.set()
+            killed.wait(timeout=5.0)
+            return b"", b""
+
+        def kill(self) -> None:
+            killed.set()
+
+        def wait(self, timeout: float | None = None) -> int:
+            return -9
+
+    fake_proc = _FakeProc()
+
+    def _kill_spy(proc: Any) -> None:
+        assert proc is fake_proc
+        killed.set()
+
+    with (
+        patch("octop_harness.backends._cancel_exec.subprocess.Popen", return_value=fake_proc),
+        patch("octop_harness.backends._cancel_exec.kill_subprocess_tree", side_effect=_kill_spy),
+    ):
+        task = asyncio.create_task(backend.aexecute("sleep 30"))
+        await asyncio.to_thread(started.wait, 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    assert killed.is_set()

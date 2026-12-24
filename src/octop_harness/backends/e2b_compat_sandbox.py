@@ -27,6 +27,7 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends._cancel_exec import run_e2b_command_async
 from octop_harness.backends.utils import (
     sandbox_read_bytes_range,
     sandbox_read_text_bounded,
@@ -477,6 +478,11 @@ class E2BCompatSandbox(BaseSandbox):
         root = shlex.quote(self.sandbox_workspace_dir)
         return self._run(f"cd -- {root} || exit $?\n{command}", timeout=timeout)
 
+    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        """Run a shell command asynchronously, killing the remote process on cancellation."""
+        root = shlex.quote(self.sandbox_workspace_dir)
+        return await self._arun(f"cd -- {root} || exit $?\n{command}", timeout=timeout)
+
     def _run(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Run a command without changing the working directory."""
         seconds = self._command_timeout if timeout is None else timeout
@@ -503,6 +509,21 @@ class E2BCompatSandbox(BaseSandbox):
 
         output = "\n".join(part.rstrip("\n") for part in (result.stdout, result.stderr) if part)
         return ExecuteResponse(output=output, exit_code=int(result.exit_code), truncated=False)
+
+    async def _arun(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        """Run a command asynchronously without blocking the event loop on cancellation."""
+        seconds = self._command_timeout if timeout is None else timeout
+        return await run_e2b_command_async(
+            get_handle=self._handle,
+            command=command,
+            timeout_seconds=seconds,
+            can_reconnect=self._can_reconnect,
+            is_reconnectable_error=self._is_reconnectable_error,
+            reconnect=self._reconnect,
+            is_timeout_error=lambda exc: isinstance(exc, TimeoutError) or self._sdk_error(exc, "TimeoutException"),
+            is_command_exit_error=lambda exc: self._sdk_error(exc, "CommandExitException"),
+            kill_descendants=(self._sdk is not None),
+        )
 
     def stat_file(self, path: str) -> dict[str, Any] | None:
         """Probe exact byte size, directory flag, and mtime inside the sandbox."""

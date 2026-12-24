@@ -785,3 +785,206 @@ def test_persistent_reconnect_retries_on_409_conflict_for_concurrent_burst(
     assert all(r.exit_code == 0 and r.output == "ok" for r in results)
     assert attempts == 3
     sbx.close()
+
+
+@pytest.mark.asyncio
+async def test_aexecute_uses_background_handle_and_handles_exit_timeout_and_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    _created_calls, registry = _install_fake_e2b(monkeypatch)
+    sbx = E2BCompatSandbox(
+        api_url="https://shared.internal",
+        api_key="key-1",
+        lifecycle="persistent",
+        octop_user="42",
+        octop_agent="XHWWHF",
+    )
+    remote = registry["sbx-1"]
+    calls: list[dict[str, Any]] = []
+
+    class _Handle:
+        def __init__(self, pid: int, action: Any) -> None:
+            self.pid = pid
+            self._action = action
+            self.killed = False
+
+        def wait(self) -> _FakeCmdResult:
+            return self._action()
+
+        def kill(self) -> bool:
+            self.killed = True
+            return True
+
+    def _run_bg(command: str, *, background: bool = False, timeout: int | None = None) -> Any:
+        calls.append({"command": command, "background": background, "timeout": timeout})
+        if "nonzero" in command:
+            def _fail_exit() -> _FakeCmdResult:
+                raise _FakeCommandExitError(7, stdout="partial", stderr="boom")
+            return _Handle(102, _fail_exit)
+        if "slow-timeout" in command:
+            def _fail_timeout() -> _FakeCmdResult:
+                raise _FakeTimeoutError("timed out")
+            return _Handle(103, _fail_timeout)
+        return _Handle(101, lambda: _FakeCmdResult(exit_code=0, stdout="hello\n", stderr="warn\n"))
+
+    remote.commands.run = _run_bg  # type: ignore[method-assign]
+
+    res = await sbx.aexecute("echo hello")
+    assert res.exit_code == 0
+    assert res.output == "hello\nwarn"
+    assert calls[-1]["background"] is True
+
+    res_err = await sbx.aexecute("nonzero")
+    assert res_err.exit_code == 7
+    assert res_err.output == "partial\nboom"
+
+    res_to = await sbx.aexecute("slow-timeout", timeout=5)
+    assert res_to.exit_code == 124
+    assert "5s" in res_to.output
+
+    # Reconnect on start error
+    stale = remote
+    fresh = _FakeRemoteSandbox("sbx-1", metadata=dict(stale.metadata), token="tok-2")
+    fresh.commands.run = lambda cmd, *, background=False, timeout=None: _Handle(  # type: ignore[method-assign]
+        201, lambda: _FakeCmdResult(exit_code=0, stdout="reconnected\n")
+    )
+    monkeypatch.setattr(e2b_compat_sandbox.e2b.Sandbox, "connect", staticmethod(lambda *_a, **_kw: fresh))
+
+    def _fail_start(command: str, *, background: bool = False, timeout: int | None = None) -> Any:
+        raise _FakeSandboxUnreachableError("paused")
+
+    stale.commands.run = _fail_start  # type: ignore[method-assign]
+    res_rc = await asyncio.wait_for(sbx.aexecute("echo again"), timeout=2.0)
+    assert res_rc.exit_code == 0
+    assert res_rc.output == "reconnected"
+    sbx.close()
+
+
+@pytest.mark.asyncio
+async def test_aexecute_cancel_during_wait_kills_only_cancelled_handle() -> None:
+    import asyncio
+    import threading
+
+    class _CancelableHandle:
+        def __init__(self, pid: int, started: threading.Event, gate: threading.Event, result: str) -> None:
+            self.pid = pid
+            self._started = started
+            self._gate = gate
+            self._result = result
+            self.killed = False
+
+        def wait(self) -> _FakeCmdResult:
+            self._started.set()
+            self._gate.wait(timeout=5.0)
+            if self.killed:
+                raise _FakeCommandExitError(137, stderr="killed")
+            return _FakeCmdResult(exit_code=0, stdout=self._result)
+
+        def kill(self) -> bool:
+            self.killed = True
+            self._gate.set()
+            return True
+
+    h1_started, h1_gate = threading.Event(), threading.Event()
+    h2_started, h2_gate = threading.Event(), threading.Event()
+    handles: dict[str, _CancelableHandle] = {}
+
+    class _BgCommands:
+        def run(self, command: str, *, background: bool = False, timeout: int | None = None) -> Any:
+            if "mkdir -p" in command:
+                return _FakeCmdResult(exit_code=0)
+            assert background is True
+            if "cmd1" in command:
+                h = _CancelableHandle(111, h1_started, h1_gate, "out1")
+                handles["cmd1"] = h
+                return h
+            h = _CancelableHandle(222, h2_started, h2_gate, "out2")
+            handles["cmd2"] = h
+            return h
+
+    fake = _FakeRemoteSandbox("sbx-bg")
+    fake.commands = _BgCommands()  # type: ignore[assignment]
+    sbx = E2BCompatSandbox(sandbox=fake)
+
+    t1 = asyncio.create_task(sbx.aexecute("cmd1"))
+    t2 = asyncio.create_task(sbx.aexecute("cmd2"))
+    await asyncio.to_thread(h1_started.wait, 2.0)
+    await asyncio.to_thread(h2_started.wait, 2.0)
+
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(t1, timeout=2.0)
+
+    assert handles["cmd1"].killed is True
+    assert handles["cmd2"].killed is False
+
+    h2_gate.set()
+    res2 = await asyncio.wait_for(t2, timeout=2.0)
+    assert res2.exit_code == 0
+    assert res2.output == "out2"
+
+
+@pytest.mark.asyncio
+async def test_aexecute_cancel_mid_start_kills_returned_handle() -> None:
+    import asyncio
+    import threading
+
+    in_start = threading.Event()
+    release_start = threading.Event()
+    killed_ev = threading.Event()
+    created: list[Any] = []
+
+    class _LateHandle:
+        pid = 333
+
+        def __init__(self) -> None:
+            self.killed = False
+
+        def wait(self) -> _FakeCmdResult:
+            return _FakeCmdResult(exit_code=0, stdout="should-not-complete")
+
+        def kill(self) -> bool:
+            self.killed = True
+            killed_ev.set()
+            return True
+
+    class _SlowStartCommands:
+        def run(self, command: str, *, background: bool = False, timeout: int | None = None) -> Any:
+            if "mkdir -p" in command:
+                return _FakeCmdResult(exit_code=0)
+            in_start.set()
+            release_start.wait(timeout=5.0)
+            h = _LateHandle()
+            created.append(h)
+            return h
+
+    fake = _FakeRemoteSandbox("sbx-late")
+    fake.commands = _SlowStartCommands()  # type: ignore[assignment]
+    sbx = E2BCompatSandbox(sandbox=fake)
+
+    task = asyncio.create_task(sbx.aexecute("sleep 45"))
+    await asyncio.to_thread(in_start.wait, 2.0)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    release_start.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert len(created) == 1
+    assert killed_ev.is_set()
+    assert created[0].killed is True
+
+
+@pytest.mark.asyncio
+async def test_aexecute_fallback_when_commands_run_lacks_background() -> None:
+    fake = _FakeRemoteSandbox("sbx-min")
+    fake.next_stdout = "minimal-ok\n"
+    sbx = E2BCompatSandbox(sandbox=fake)
+
+    res = await sbx.aexecute("echo hi")
+    assert res.exit_code == 0
+    assert res.output == "minimal-ok"
+
