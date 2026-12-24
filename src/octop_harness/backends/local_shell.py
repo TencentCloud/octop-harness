@@ -21,6 +21,7 @@ from deepagents.backends import LocalShellBackend
 from deepagents.backends.protocol import ExecuteResponse
 
 from octop_harness.runtime_env import resolve_local_execute_env
+from octop_harness.turn_extensions import resolve_turn_extensions_env
 
 # Quoted absolute path, or bare absolute token (heuristic; not a full shell parser).
 # Bare tokens stop at ``:`` so path-list values are considered segment-wise.
@@ -284,13 +285,15 @@ class HarnessLocalShellBackend(LocalShellBackend):
         """Optional BackendWorkspace-backed reader for workspace ``.env``."""
         self._workspace_dotenv_reader = reader
 
-    def _refresh_execute_env(self) -> None:
-        self._env = resolve_local_execute_env(
+    def _refresh_execute_env(self) -> dict[str, str]:
+        env = resolve_local_execute_env(
             inherit=self._inherit_live,
             extra=self._extra_env,
             workspace_dir=self._workspace_dir,
             workspace_reader=self._workspace_dotenv_reader,
         )
+        self._env = env
+        return env
 
     def _host_execute_cwd(self) -> Path:
         if self._workspace_dir is not None and self._workspace_dir.is_dir():
@@ -314,6 +317,7 @@ class HarnessLocalShellBackend(LocalShellBackend):
         command: str,
         *,
         timeout: int | None,
+        env: dict[str, str] | None = None,
     ) -> ExecuteResponse:
         effective_timeout = timeout if timeout is not None else self._default_timeout
         if effective_timeout <= 0:
@@ -330,7 +334,7 @@ class HarnessLocalShellBackend(LocalShellBackend):
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
                 timeout=effective_timeout,
-                env=self._env,
+                env=resolve_turn_extensions_env(self._env if env is None else env),
                 cwd=str(self._host_execute_cwd()),
             )
             # Decode explicitly instead of passing ``text=True``: see
@@ -367,21 +371,21 @@ class HarnessLocalShellBackend(LocalShellBackend):
     ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
             return super().execute(command, timeout=timeout)
-        self._refresh_execute_env()
+        env = self._refresh_execute_env()
         if self._explicit_virtual_paths:
-            return self._execute_on_host(command, timeout=timeout)
+            return self._execute_on_host(command, timeout=timeout, env=env)
         if self.virtual_mode and not is_host_root(self.cwd):
             command = rewrite_virtual_paths_in_command(
                 command,
                 self.cwd,
                 workspace_dir=self._workspace_dir,
             )
-            self._env = map_virtual_paths_in_env(
-                self._env,
+            env = map_virtual_paths_in_env(
+                env,
                 self.cwd,
                 workspace_dir=self._workspace_dir,
             )
-        return self._present_execute_response(self._execute_on_host(command, timeout=timeout))
+        return self._present_execute_response(self._execute_on_host(command, timeout=timeout, env=env))
 
 
 __all__ = [

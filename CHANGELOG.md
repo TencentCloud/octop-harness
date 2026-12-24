@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- 新增 `current_extensions()`，以只读深拷贝快照向进程内工具透传请求级任意 JSON `extensions`。
+- 每次本地、bwrap 或 Docker 脚本执行通过子进程局部 `OCTOP_EXTENSIONS_JSON` 注入独立环境快照；缺省会清除同名变量，显式 `null` 注入 `"null"`，并发执行互不改写；扩展不应用于传递秘密。
+- 新增 `e2b_compat` 远程沙箱后端，通过 E2B SDK 兼容接口执行命令和文件操作。安装 `octop-harness[e2b_compat]`，backend spec 使用 `{"type": "e2b_compat"}`。
 - 新增 `e2b_compat` 远程沙箱后端（安装 `octop-harness[e2b_compat]`，backend spec 使用 `{"type": "e2b_compat"}`），并提供沙箱探测、销毁与配置辅助接口。
 - LangGraph 流支持宿主按原生 checkpoint 续跑中断的模型节点，复用原取消机制和文件变更窗口；增加手动续跑校验并过滤时间戳更新导致的重复工具结果。
 - 优化上下文压缩默认策略（达到 80% 或 200k tokens 时触发，最多保留 15k）；手动 `/compact` 仅保留最近一轮用户对话，并在保存后缩略过大的工具返回结果（显式专家配置优先）。
