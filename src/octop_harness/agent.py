@@ -25,7 +25,7 @@ from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
 from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES, BackendWorkspace
 from octop_harness.builtin.tools import browser_use, web_fetch
 from octop_harness.builtin.tools.ask_user import ASK_USER_TOOL_NAME, ask_user_question
-from octop_harness.builtin.tools.current_time import CurrentTimeTool
+from octop_harness.builtin.tools.current_time import CurrentTimeTool, turn_time_reference
 from octop_harness.builtin.tools.desktop_screenshot import build_desktop_screenshot_tool
 from octop_harness.builtin.tools.env_file import build_env_file_tools
 from octop_harness.builtin.tools.media_generation import build_media_generation_tools
@@ -46,6 +46,7 @@ from octop_harness.memory.policy import (
 from octop_harness.middleware.bootstrap import BootstrapMiddleware, bootstrap_marker_exists
 from octop_harness.middleware.checkpoint_ts import CheckpointTsMiddleware
 from octop_harness.middleware.context_usage import ContextUsageMiddleware
+from octop_harness.middleware.current_time import TURN_TIME_KEY, CurrentTimeContextMiddleware
 from octop_harness.middleware.file_capture import FileCaptureMiddleware
 from octop_harness.middleware.file_changes import FileChangeTracker
 from octop_harness.middleware.mcp_tool_error import McpToolErrorMiddleware
@@ -643,6 +644,7 @@ class HarnessAgent:
                     raise ValueError("A model resume requires LangGraph and no new messages")
                 messages: list[Any] = []
                 config = prepared.to_runnable_config()
+                self._stamp_turn_time(config)
             else:
                 messages, config, proto = self._prepare_call(prepared, protocol)
             thread_id = prepared.thread_id or ""
@@ -710,6 +712,7 @@ class HarnessAgent:
             raise ValueError(msg)
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
+        self._stamp_turn_time(config)
         paused = False
         options = {"durability": durability} if durability is not None else {}
         async with self._invocation():
@@ -1708,7 +1711,7 @@ class HarnessAgent:
         (write snapshots; also attached to every subagent spec) → mcp_tools →
         retry → pii → media_offload → checkpoint_ts → memory → user middleware → team →
         conversation_mode → decision (only when enabled) → tools_filter → tool search →
-        task tool ordering → refusal passthrough → context_usage.
+        task tool ordering → turn time → refusal passthrough → context_usage.
 
         ``RefusalPassthroughMiddleware`` replaces deepagents' tail
         ``ModelRefusalMiddleware`` by name, so it runs innermost regardless of
@@ -1868,6 +1871,7 @@ class HarnessAgent:
         if cfg.task_tool_last:
             chain.append(TaskToolLastMiddleware())
 
+        chain.append(CurrentTimeContextMiddleware(language=cfg.language))
         chain.append(RefusalPassthroughMiddleware())
 
         # The refusal slot forwards the fully assembled outbound request for capture.
@@ -2231,6 +2235,14 @@ class HarnessAgent:
     # Internal: invocation
     # ------------------------------------------------------------------
 
+    def _stamp_turn_time(self, config: dict[str, Any]) -> None:
+        """Snapshot at dispatch or explicit resume, never at agent creation or enqueue."""
+        cfg = self._config
+        if cfg.inject_current_time and not (cfg.managed_runner or "").strip():
+            config["configurable"][TURN_TIME_KEY] = turn_time_reference(cfg.default_timezone, language=cfg.language)
+        else:
+            config["configurable"].pop(TURN_TIME_KEY, None)
+
     def _prepare_call(
         self,
         request: ChatRequest | str | dict[str, Any],
@@ -2241,7 +2253,9 @@ class HarnessAgent:
         Shared by ``call`` / ``stream`` / ``stream_events``.
         """
         req = ChatRequest.coerce(request)
-        return req.normalize_messages(), req.to_runnable_config(), self._get_protocol(protocol)
+        config = req.to_runnable_config()
+        self._stamp_turn_time(config)
+        return req.normalize_messages(), config, self._get_protocol(protocol)
 
     def _get_protocol(self, name: str | None) -> ChatProtocol:
         """Resolve a protocol by name (cached). ``None`` → config default."""

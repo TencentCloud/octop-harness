@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 主对话默认附带本轮开始的本地日期、星期、时间和时区，减少短确认问候与资料日期错位。时间说明不写入历史，可用 `inject_current_time=False` 关闭。
+
 ### 变更
 
 - `cubesandbox` 与 `e2b_compat` extra 将 `e2b` 固定为 `2.64.0`，避免下游解析到更新的 SDK 版本。
