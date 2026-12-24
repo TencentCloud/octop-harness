@@ -19,7 +19,16 @@ from typing import Any
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage
 
+from octop_harness.context_usage import extract_usage_from_message
+
 logger = logging.getLogger(__name__)
+
+# Guard against stale pre-compaction usage_metadata surviving on a kept
+# AIMessage (e.g. after /compact or a failed post-compaction model call).
+_STALE_USAGE_RATIO = 3
+# Reject implausibly tiny provider usage (e.g. gateways that omit cached
+# prompt tokens) so a broken report cannot suppress compaction.
+_MIN_TRUSTED_USAGE_RATIO = 0.4
 
 SUMMARY_INPUT_TOKEN_LIMIT = 8000
 SUMMARY_INPUT_RETRY_TOKEN_LIMIT = 4000
@@ -61,6 +70,8 @@ def harden_summarization_middleware(mw: Any) -> Any:
     """Cap summary input and degrade only when the summary still overflows."""
     _install_cutoff_fallback(mw)
     helper = getattr(mw, "_lc_helper", None)
+    if helper is not None:
+        _install_usage_aware_trigger(helper)
     if helper is not None and getattr(helper, "trim_tokens_to_summarize", None) is None:
         helper.trim_tokens_to_summarize = SUMMARY_INPUT_TOKEN_LIMIT
     if helper is None or getattr(mw, "_octop_summary_fallback", False):
@@ -270,6 +281,7 @@ def apply_summarization_policy(middleware: Any, config: Any) -> None:
     helper = getattr(middleware, "_lc_helper", None)
     if helper is None:
         return
+    _install_usage_aware_trigger(helper)
     if getattr(config, "summarization_enabled", True) is False:
         _install_trigger(helper, None)
         if hasattr(middleware, "_truncate_args_trigger"):
@@ -334,6 +346,79 @@ def _install_trigger(helper: Any, trigger: Any) -> None:
     helper.trigger = copied
     helper._trigger_clauses = helper._normalize_trigger(copied)
     helper._trigger_conditions = helper._legacy_trigger_conditions(copied)
+
+
+def _install_usage_aware_trigger(helper: Any) -> None:
+    """Supplement approximate trigger counts with provider-reported usage + tail delta.
+
+    Only wraps ``_should_summarize`` so slice counters (``keep`` cutoff,
+    ``trim_tokens_to_summarize``, argument truncation) stay strictly additive.
+    """
+    if getattr(helper, "_octop_usage_aware_trigger", False):
+        return
+    original = getattr(helper, "_should_summarize", None)
+    if not callable(original):
+        return
+
+    def _should_summarize(messages: list[Any], total_tokens: int) -> bool:
+        counter = getattr(helper, "_partial_token_counter", None) or getattr(helper, "token_counter", None)
+        reported = _reported_context_tokens(messages, total_tokens, counter)
+        if reported > 0 and (total_tokens <= 0 or reported >= total_tokens * _MIN_TRUSTED_USAGE_RATIO):
+            effective_tokens = reported
+        else:
+            effective_tokens = total_tokens
+        return bool(original(messages, effective_tokens))
+
+    helper._should_summarize = _should_summarize
+    helper._octop_usage_aware_trigger = True
+
+
+def _is_ai_message(message: Any) -> bool:
+    if getattr(message, "type", None) == "ai":
+        return True
+    return type(message).__name__ == "AIMessage"
+
+
+def _is_summary_message(message: Any) -> bool:
+    extra = getattr(message, "additional_kwargs", None)
+    return isinstance(extra, dict) and extra.get("lc_source") == "summarization"
+
+
+def _reported_context_tokens(
+    messages: list[Any],
+    estimated_total: int,
+    token_counter: Callable[[list[Any]], int] | None,
+) -> int:
+    """Estimate current context pressure from the latest AI usage_metadata + newer tail."""
+    if not messages:
+        return 0
+    last_summary_idx = -1
+    for idx, msg in enumerate(messages):
+        if _is_summary_message(msg):
+            last_summary_idx = idx
+
+    last_ai_idx = -1
+    last_usage: dict[str, int] | None = None
+    for idx in range(len(messages) - 1, last_summary_idx, -1):
+        msg = messages[idx]
+        if not _is_ai_message(msg):
+            continue
+        usage = extract_usage_from_message(msg)
+        if usage is not None and usage["input_tokens"] > 0:
+            last_ai_idx = idx
+            last_usage = usage
+            break
+
+    if last_usage is None:
+        return 0
+
+    reported = last_usage["input_tokens"] + last_usage["output_tokens"]
+    if last_summary_idx >= 0 and estimated_total > 0 and reported > estimated_total * _STALE_USAGE_RATIO:
+        return 0
+
+    tail = messages[last_ai_idx + 1 :]
+    tail_tokens = int(token_counter(tail)) if tail and callable(token_counter) else 0
+    return reported + tail_tokens
 
 
 def _is_context_overflow(exc: Exception) -> bool:
