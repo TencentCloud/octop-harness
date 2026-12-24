@@ -83,6 +83,7 @@
 
 - `HarnessAgentManager` —— 持有 Agent 注册表，可在单个进程中创建、列举与流式调用多个 Agent。
 - `HarnessAgent` —— 提供 `call`、`stream`、`stream_events`、`aget_history` 与 `cancel`。
+- 主对话默认附带本轮开始的日期、星期、时分和时区。使用 `default_timezone` 或系统本地时区，工具调用期间保持一致，显式恢复任务时刷新。时间说明只随请求发送，不写入历史。设置 `HarnessAgentConfig(inject_current_time=False)` 可关闭说明并保留 `current_time` 工具。
 - 通过 LangGraph `AsyncSqliteSaver`（或 octop-memory 检查点）实现可恢复对话。
 
 
@@ -142,7 +143,7 @@
 
 ## 如何使用
 
-当前版本：**1.0.16**。更新内容见[发布说明](CHANGELOG.md)。
+当前版本：**1.0.17**。更新内容见[发布说明](CHANGELOG.md)。
 
 
 
