@@ -98,6 +98,11 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
 #### Agent runtime
 - `HarnessAgentManager` — a registry that creates, lists, and streams many agents in one process.
 - `HarnessAgent` — exposes `call`, `stream`, `stream_events`, `aget_history`, `aappend_messages`, and `cancel`.
+- Each chat turn includes its local start date, weekday, time and UTC offset in a
+  request-only note. It uses `default_timezone` or the system timezone, stays
+  stable during tool calls and refreshes on explicit resume. Set
+  `HarnessAgentConfig(inject_current_time=False)` to omit the note and keep
+  the `current_time` tool.
 - Checkpointing via LangGraph `AsyncSqliteSaver` (or a octop-memory saver) for resumable chats.
 
 #### Model routing & providers

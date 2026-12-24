@@ -852,6 +852,8 @@ class HarnessAgentConfig:
     # —— i18n ——
     language: Literal["en", "zh"] = "zh"
     default_timezone: str | None = None
+    # Include the local turn start time only in outgoing chat requests.
+    inject_current_time: bool = True
 
     # —— Optional web-search builtin tools ——
     # Auto by default: every provider whose required env vars are set is
@@ -1003,6 +1005,8 @@ class HarnessAgentConfig:
                 seen_ids.add(p.id)
         if self.session_log_max_bytes <= 0:
             raise ValueError("session_log_max_bytes must be positive")
+        if not isinstance(self.inject_current_time, bool):
+            raise ValueError("inject_current_time must be a boolean")
 
         if self.memory_aux_max_tokens is not None and self.memory_aux_max_tokens < 1:
             raise ValueError(f"memory_aux_max_tokens must be >= 1, got {self.memory_aux_max_tokens!r}")
@@ -1273,6 +1277,7 @@ class HarnessAgentConfig:
             "debug": self.debug,
             "language": self.language,
             "default_timezone": self.default_timezone,
+            "inject_current_time": self.inject_current_time,
             "decision": self.decision.to_dict() if self.decision is not None else None,
         }
         # Backend: serialize only if it's a string or dict spec; live instances skipped.
