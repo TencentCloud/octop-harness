@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.17] - 2026-12-24
+
+### 新增
+
+- `e2b_compat` 远端沙箱支持在暂停、认证或连接错误后自动重连，并对瞬时连接与 409 冲突错误进行退避重试；重连过程通过进程内与 Postgres 咨询锁串行化。
+
 ### 修复
 
 - 主对话默认附带本轮开始的本地日期、星期、时间和时区，减少短确认问候与资料日期错位。时间说明不写入历史，可用 `inject_current_time=False` 关闭。
@@ -14,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 变更
 
-- `cubesandbox` 与 `e2b_compat` extra 将 `e2b` 固定为 `2.64.0`，避免下游解析到更新的 SDK 版本。
+- `cubesandbox` 与 `e2b_compat` extra 将 `e2b` 依赖放宽为 `>=2.64,<3`（`uv.lock` 保持锁定 2.64.0），避免下游解析受限。
+- 发布流程文档：合并 release PR 前先在对话中确认（y/N），不再引导用户前往 PR 页面操作。
 
 ## [1.0.16] - 2026-12-18
 
