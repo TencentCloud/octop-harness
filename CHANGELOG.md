@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 将 `octop-memory` 最低版本提升至 `1.0.9`。
 - 将 `agent-client-protocol` 升级至 `>=1.1.0` 并改用显式 schema 模型以适配新版 ACP 协议。
 
+### 修复
+
+- 修复调用 Google Gemini / Vertex AI OpenAI 兼容端点执行工具调用时因丢失 `extra_content.google.thought_signature` 导致的 HTTP 400 错误，并补齐流式返回中缺失的 `tool_calls[*].index` 字段。
+
 ## [1.0.15] - 2026-12-09
 
 ### 新增
