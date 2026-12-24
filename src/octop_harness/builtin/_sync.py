@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import logging
+import re
+import sys
 from dataclasses import dataclass, field
 from importlib import resources
 from importlib.resources.abc import Traversable
 from typing import TYPE_CHECKING
+
+import yaml
 
 from octop_harness.backends.workspace import DEFAULT_AGENTS_DIR, DEFAULT_BUILTIN_SKILLS_DIR
 
@@ -18,6 +22,20 @@ logger = logging.getLogger(__name__)
 VERSION_FILE = ".version"
 BUILTIN_SKILLS_PACKAGE = "octop_harness.builtin.skills"
 BUILTIN_AGENTS_PACKAGE = "octop_harness.builtin.agents"
+
+# compatibility frontmatter tokens (lowercase) mapped to sys.platform values.
+_COMPATIBILITY_PLATFORMS = {
+    "linux": "linux",
+    "macos": "darwin",
+    "darwin": "darwin",
+    "windows": "win32",
+    "win32": "win32",
+}
+_COMPATIBILITY_TOKEN_RE = re.compile("|".join(sorted(_COMPATIBILITY_PLATFORMS, key=len, reverse=True)))
+
+# sys.platform values the compatibility field can describe.
+_KNOWN_PLATFORMS = frozenset(_COMPATIBILITY_PLATFORMS.values())
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---", re.DOTALL)
 
 
 @dataclass
@@ -36,6 +54,7 @@ def sync_builtin_skills_to_backend(
     *,
     language: str = "en",
     target_dir: str | None = None,
+    platform: str | None = None,
 ) -> tuple[bool, list[str]]:
     """Copy packaged built-in skills into the workspace backend.
 
@@ -54,6 +73,10 @@ def sync_builtin_skills_to_backend(
             ``references/``, ``.sh`` scripts, etc.) from ``en/``.
         target_dir: Relative directory under ``workspace_dir``; defaults to
             ``DEFAULT_BUILTIN_SKILLS_DIR``.
+        platform: ``sys.platform`` value used to keep skills whose
+            ``compatibility`` frontmatter excludes this platform out of the
+            workspace (a macOS-only skill in a Linux workspace is dead weight
+            the model still sees). Defaults to the current interpreter.
 
     Returns:
         ``(synced, fallback_paths)`` where *fallback_paths* lists the
@@ -66,6 +89,7 @@ def sync_builtin_skills_to_backend(
         language directory is absent populates *fallback_paths*.
     """
     root = target_dir or DEFAULT_BUILTIN_SKILLS_DIR
+    resolved_platform = platform or sys.platform
     fallback_paths: list[str] = []
     try:
         if _is_up_to_date(workspace, root, agent_version):
@@ -75,7 +99,12 @@ def sync_builtin_skills_to_backend(
 
         if language == "en":
             # Simple case: just copy "en".
-            _copy_tree_to_workspace(workspace, package_root.joinpath("en"), root)
+            _copy_tree_to_workspace(
+                workspace,
+                package_root.joinpath("en"),
+                root,
+                platform=resolved_platform,
+            )
             workspace.write_text(f"{root}/{VERSION_FILE}", agent_version, force=True)
             return True, []
 
@@ -89,14 +118,14 @@ def sync_builtin_skills_to_backend(
 
         # Always start with "en" as the base.
         en_dir = package_root.joinpath("en")
-        _copy_tree_to_workspace(workspace, en_dir, root)
+        _copy_tree_to_workspace(workspace, en_dir, root, platform=resolved_platform)
 
         if has_language:
             # Overlay "language" files on top of "en".
-            _copy_tree_to_workspace(workspace, lang_dir, root)
+            _copy_tree_to_workspace(workspace, lang_dir, root, platform=resolved_platform)
         else:
             # No language directory at all -> record all paths as fallback.
-            fallback_paths.extend(_collect_skill_paths(en_dir, root))
+            fallback_paths.extend(_collect_skill_paths(en_dir, root, platform=resolved_platform))
 
         workspace.write_text(f"{root}/{VERSION_FILE}", agent_version, force=True)
         return True, fallback_paths
@@ -109,13 +138,15 @@ def sync_builtin_skills_to_backend(
         return False, []
 
 
-def _collect_skill_paths(lang_dir: Traversable, dest_root: str) -> list[str]:
+def _collect_skill_paths(lang_dir: Traversable, dest_root: str, *, platform: str | None = None) -> list[str]:
     """Return workspace paths for every file under *lang_dir*."""
     out: list[str] = []
     for entry in lang_dir.iterdir():
         if entry.name.startswith(("__", ".")):
             continue
         if not entry.is_dir():
+            continue
+        if platform is not None and not _skill_supports_platform(entry, platform):
             continue
         _collect_paths_recursive(entry, f"{dest_root}/{entry.name}", out)
     return out
@@ -146,16 +177,59 @@ def _copy_tree_to_workspace(
     workspace: BackendWorkspace,
     source: Traversable,
     dest_dir: str,
+    *,
+    platform: str | None = None,
 ) -> None:
-    """Recursively write a packaged Traversable tree through *workspace*."""
+    """Recursively write a packaged Traversable tree through *workspace*.
+
+    *platform* applies to the top level only: each entry there is a skill
+    directory, and one whose ``compatibility`` excludes the platform is left
+    out. Nested calls drop the filter so a skipped tree is never half-copied.
+    """
     for entry in source.iterdir():
         if entry.name.startswith(("__", ".")):
             continue
         entry_path = f"{dest_dir}/{entry.name}"
         if entry.is_dir():
+            if platform is not None and not _skill_supports_platform(entry, platform):
+                logger.debug("Skipping built-in skill %s: not compatible with %s", entry.name, platform)
+                continue
             _copy_tree_to_workspace(workspace, entry, entry_path)
         else:
             workspace.write_text(entry_path, entry.read_text(encoding="utf-8"), force=True)
+
+
+def _skill_supports_platform(skill_dir: Traversable, platform: str) -> bool:
+    """True when a skill's ``compatibility`` frontmatter allows *platform*.
+
+    A skill that declares nothing, or whose value names no known platform, is
+    kept: this filters skills that say where they run, it is not a gate on all
+    of them.
+    """
+    declared = _skill_compatibility(skill_dir)
+    if declared is None or platform not in _KNOWN_PLATFORMS:
+        return True
+    tokens = {_COMPATIBILITY_PLATFORMS[token] for token in _COMPATIBILITY_TOKEN_RE.findall(declared.lower())}
+    return not tokens or platform in tokens
+
+
+def _skill_compatibility(skill_dir: Traversable) -> str | None:
+    """Return the skill's raw ``compatibility`` frontmatter value, if any."""
+    try:
+        text = skill_dir.joinpath("SKILL.md").read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError):
+        return None
+    match = _FRONTMATTER_RE.match(text)
+    if match is None:
+        return None
+    try:
+        data = yaml.safe_load(match.group(1))
+    except yaml.YAMLError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("compatibility")
+    return None if value is None else str(value)
 
 
 def seed_builtin_agents_to_workspace(
