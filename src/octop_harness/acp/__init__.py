@@ -19,7 +19,9 @@ from octop_harness.acp.server import (
     build_harness_acp_agent,
     run_harness_acp_server,
 )
+from octop_harness.acp.server_v2 import build_harness_acp_v2_agent
 from octop_harness.acp.service import ACPService
+from octop_harness.acp.session_store import ACPSessionStore
 
 __all__ = [
     "ACP_EXPERT_CATEGORY",
@@ -32,8 +34,10 @@ __all__ = [
     "ACPRunnerConfig",
     "ACPService",
     "ACPSessionError",
+    "ACPSessionStore",
     "ACPTransportError",
     "SuspendedPermission",
     "build_harness_acp_agent",
+    "build_harness_acp_v2_agent",
     "run_harness_acp_server",
 ]

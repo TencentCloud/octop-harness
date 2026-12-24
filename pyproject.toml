@@ -70,7 +70,7 @@ cubesandbox = ["e2b>=2.64,<3"]
 cubesandbox-native = ["cubesandbox>=0.8,<0.9"]
 e2b_compat = ["e2b>=2.64,<3"]
 observability = ["langfuse>=4.9.0"]
-acp = ["agent-client-protocol>=1.1.0,<2", "psutil>=5.9"]
+acp = ["agent-client-protocol>=1.2.0rc1,<2", "psutil>=5.9"]
 # Aggregate extras (category installs; fine-grained extras remain preferred)
 desktop = ["mss>=9.0", "pynput>=1.7", "pillow>=13.0.0"]
 web-search-all = [
@@ -98,7 +98,7 @@ all = [  # library feature extras only; exclude cli — use [cli,all] when neede
     'deepagents-backends>=0.2; python_version >= "3.12"',
     "docker>=7.0",
     "langfuse>=4.9.0",
-    "agent-client-protocol>=1.1.0,<2",
+    "agent-client-protocol>=1.2.0rc1,<2",
     "psutil>=5.9",
 ]
 
@@ -126,7 +126,7 @@ dev = [
     "prompt-toolkit>=3.0",
     "python-dotenv>=1.0",
     # ACP extras — required by tests/test_acp_*.py
-    "agent-client-protocol>=1.1.0,<2",
+    "agent-client-protocol>=1.2.0rc1,<2",
     "psutil>=5.9",
     "mss>=9.0",
     "octop-browser>=1.0.1",

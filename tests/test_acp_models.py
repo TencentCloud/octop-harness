@@ -44,3 +44,10 @@ def test_runner_config_roundtrip() -> None:
 def test_enabled_runner_names() -> None:
     cfg = ACPConfig.from_dict({"runners": {"custom": {"enabled": True, "command": "x"}}})
     assert cfg.enabled_runner_names() == ["custom"]
+
+
+def test_idle_timeout_defaults_to_thirty_minutes_and_round_trips() -> None:
+    assert ACPConfig().idle_timeout_seconds == 30 * 60
+    cfg = ACPConfig.from_dict({"runners": {}, "idle_timeout_seconds": 90})
+    assert cfg.idle_timeout_seconds == 90.0
+    assert ACPConfig.from_dict(cfg.to_dict()).idle_timeout_seconds == 90.0

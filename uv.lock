@@ -10,15 +10,15 @@ resolution-markers = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "1.1.0"
+version = "1.2.0rc1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "pydantic-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/36/d3b373c96fbfe5dd76ad70b25826b2017cf5ffe61df2a19d85e5947c0d0c/agent_client_protocol-1.1.0.tar.gz", hash = "sha256:1ef6932a0d95aed6bed4fc9680ce78f3d552780b7fe4704722a177a1ea445040", size = 204148, upload-time = "2026-11-26T00:49:55.969Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/b9/570246f21802acfa816a10c8e349ef54902b6f32156ab9bb8c8c214e51d3/agent_client_protocol-1.2.0rc1.tar.gz", hash = "sha256:1e72d90197cb355c1d62e2d3ed084047e5986b7ec5d9d20435bf33fa730d3bf1", size = 218877, upload-time = "2026-11-30T16:11:53.195Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a9/d1/2566083a7bd351a19a68c767974167271c4cdb754443c3137fe14653deb2/agent_client_protocol-1.1.0-py3-none-any.whl", hash = "sha256:41c0860f28eee5dcc32c1e22d451008eb8280872dad5f938360a252021e52fd1", size = 134977, upload-time = "2026-11-26T00:49:54.504Z" },
+    { url = "https://files.pythonhosted.org/packages/64/a7/dedbfb4c84d06c64c50d63589b5b723f2076beee4735b90233d77759f29a/agent_client_protocol-1.2.0rc1-py3-none-any.whl", hash = "sha256:1dff44a39d0920498fcb1a6dfab8d70b76b43c815f118275f95da864b829ca82", size = 147167, upload-time = "2026-11-30T16:11:52.177Z" },
 ]
 
 [[package]]
@@ -2153,8 +2153,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.1.0,<2" },
-    { name = "agent-client-protocol", marker = "extra == 'all'", specifier = ">=1.1.0,<2" },
+    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=1.2.0rc1,<2" },
+    { name = "agent-client-protocol", marker = "extra == 'all'", specifier = ">=1.2.0rc1,<2" },
     { name = "click", marker = "extra == 'cli'", specifier = ">=8.1" },
     { name = "cos-python-sdk-v5", marker = "extra == 'all'", specifier = ">=1.9" },
     { name = "cos-python-sdk-v5", marker = "extra == 'object-storage'", specifier = ">=1.9" },
@@ -2213,7 +2213,7 @@ provides-extras = ["cli", "bedrock", "remote-backends", "docker", "opensandbox",
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "agent-client-protocol", specifier = ">=1.1.0,<2" },
+    { name = "agent-client-protocol", specifier = ">=1.2.0rc1,<2" },
     { name = "click", specifier = ">=8.1" },
     { name = "langfuse", specifier = ">=4.9.0" },
     { name = "mss", specifier = ">=9.0" },

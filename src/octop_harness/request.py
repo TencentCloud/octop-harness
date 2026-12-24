@@ -49,6 +49,13 @@ class ChatRequest:
             ``craft``). Ask/Plan force ``skills=[]`` and hide MCP tools.
         allowed_tools: Optional per-invocation tool ceiling. None inherits permissions;
             an empty list disables tools; explicit names only narrow permissions.
+        working_dir: Optional absolute host directory to work in for this
+            invocation, e.g. the project an IDE session opened. Shell commands
+            run there and the model's relative filesystem paths start there;
+            the agent's own files (skills, memory, system tree) stay in its
+            workspace. The agent rejects a directory its backend cannot reach
+            (see ``HarnessAgent.working_dir_problem``). A directory that does
+            not exist leaves the invocation in the workspace.
         agent_id: Optional agent identifier recorded in
             ``RunnableConfig.configurable`` (e.g. for logging middleware).
         configurable: Extra ``RunnableConfig.configurable`` entries.
@@ -71,6 +78,7 @@ class ChatRequest:
     callbacks: list[Any] | None = None
     recursion_limit: int | None = None
     allowed_tools: list[str] | None = None
+    working_dir: str | None = None
 
     # Track whether thread_id was auto-generated so that callers (and the
     # agent) can distinguish "user didn't care" from "user explicitly chose this id".

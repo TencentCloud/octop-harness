@@ -11,7 +11,10 @@ from octop_harness.acp.client import ACPHostedClient
 from octop_harness.acp.models import ACPRunnerConfig
 from octop_harness.acp.permission_mode import (
     ask_mode_id,
+    config_mode,
+    mode_config_id,
     mode_state,
+    mode_switch_notice,
     select_session_mode,
     yolo_mode_id,
     yolo_option_id,
@@ -75,18 +78,64 @@ def test_mode_state_reads_the_session_response() -> None:
     assert mode_state(SimpleNamespace()) == (None, [], None)
 
 
-def test_yolo_option_prefers_a_permanent_allow() -> None:
+def test_yolo_option_prefers_a_one_time_allow() -> None:
     options = [
-        {"optionId": "allow-once", "kind": "allow_once"},
         {"optionId": "allow-always", "kind": "allow_always"},
+        {"optionId": "allow-once", "kind": "allow_once"},
         {"optionId": "reject", "kind": "reject_once"},
     ]
-    assert yolo_option_id(options) == "allow-always"
+    assert yolo_option_id(options) == "allow-once"
+    plain = [{"optionId": "always", "kind": "allow_always"}, {"optionId": "proceed", "name": "Proceed"}]
+    assert yolo_option_id(plain) == "proceed"
+    # A permanent allow is used only when nothing else allows.
+    assert yolo_option_id([options[0], options[2]]) == "allow-always"
+    assert yolo_option_id([options[2]]) == ""
+
+
+def test_mode_state_falls_back_to_the_mode_config_option() -> None:
+    options = [
+        {"id": "model", "category": "model", "currentValue": "fast", "options": [{"value": "fast", "name": "Fast"}]},
+        SimpleNamespace(
+            id="approval",
+            category="mode",
+            current_value="ask",
+            options=[
+                SimpleNamespace(group="safe", name="Safe", options=[SimpleNamespace(value="ask", name="Ask")]),
+                SimpleNamespace(value="bypass", name="Bypass permissions"),
+            ],
+        ),
+    ]
+    response = SimpleNamespace(modes=None, config_options=options)
+    current, available, default = mode_state(response)
+    assert current == "ask"
+    assert default == "ask"
+    assert available == [{"id": "ask", "name": "Ask"}, {"id": "bypass", "name": "Bypass permissions"}]
+    assert mode_config_id(response) == "approval"
+    assert yolo_mode_id(available) == "bypass"
+    assert config_mode(options[:1]) == (None, None, [])
+
+
+def test_session_modes_win_over_a_mode_config_option() -> None:
+    response = SimpleNamespace(
+        modes=SimpleNamespace(current_mode_id="default", available_modes=[_mode("default", "Default")]),
+        config_options=[{"id": "m", "category": "mode", "currentValue": "x", "options": [{"value": "x", "name": "X"}]}],
+    )
+    assert mode_state(response)[0] == "default"
+    assert mode_config_id(response) is None
+
+
+def test_mode_switch_notice_is_localized() -> None:
+    assert "plan" in mode_switch_notice("plan", "en")
+    assert mode_switch_notice("plan", "zh-CN") != mode_switch_notice("plan", "en")
 
 
 class _Option:
+    def __init__(self, option_id: str = "allow-always", kind: str = "allow_always") -> None:
+        self.option_id = option_id
+        self.kind = kind
+
     def model_dump(self, **_kwargs: Any) -> dict[str, str]:
-        return {"optionId": "allow-always", "kind": "allow_always", "name": "Always allow"}
+        return {"optionId": self.option_id, "kind": self.kind, "name": self.option_id}
 
 
 class _Call:
@@ -106,3 +155,7 @@ async def test_yolo_answers_permission_without_waiting() -> None:
     assert response.outcome.outcome == "selected"
     assert response.outcome.option_id == "allow-always"
     assert client.pending_permission is None
+
+    both = [_Option(), _Option("allow-once", "allow_once")]
+    response = await client.request_permission(both, "session", _Call())
+    assert response.outcome.option_id == "allow-once"

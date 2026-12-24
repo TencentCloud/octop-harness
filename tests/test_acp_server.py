@@ -26,10 +26,64 @@ def test_extract_prompt_text_from_dict_blocks() -> None:
     assert _extract_prompt_text([{"text": "a"}, {"text": "b"}]) == "a\nb"
 
 
-def test_stream_tracker_text_delta() -> None:
+def _texts(updates: list[Any]) -> str:
+    return "".join(update.content.text for update in updates if hasattr(update, "content") and update.content)
+
+
+def test_token_chunks_are_appended_as_deltas() -> None:
     tracker = _StreamTracker()
-    assert tracker.delta_text("hello") == "hello"
-    assert tracker.delta_text("hello world") == " world"
+    updates: list[Any] = []
+    # Repeated and prefix-sharing deltas must all survive.
+    for token in ["ha", "ha", "\n", "\n", " the", " there"]:
+        updates += _chunk_to_updates({"type": "token", "content": token}, tracker)
+    assert _texts(updates) == "haha\n\n the there"
+
+
+def test_sequential_tool_calls_keep_their_own_name_and_input() -> None:
+    tracker = _StreamTracker()
+    chunks = [
+        {"type": "tool_call_chunk", "id": "call_1", "name": "read_file", "args": '{"pa', "index": 0},
+        {"type": "tool_call_chunk", "id": "", "name": "", "args": 'th":"a.txt"}', "index": 0},
+        {"type": "tool_result", "messages": [{"type": "tool", "tool_call_id": "call_1", "content": "body"}]},
+        {"type": "tool_call_chunk", "id": "call_2", "name": "write_file", "args": "{}", "index": 0},
+        {"type": "tool_result", "messages": [{"type": "tool", "tool_call_id": "call_2", "content": "ok"}]},
+    ]
+    updates: list[Any] = []
+    for chunk in chunks:
+        updates += _chunk_to_updates(chunk, tracker)
+    starts = [update for update in updates if update.session_update == "tool_call"]
+    assert [(item.tool_call_id, item.title, item.kind) for item in starts] == [
+        ("call_1", "read_file", "read"),
+        ("call_2", "write_file", "edit"),
+    ]
+    inputs = [update.raw_input for update in updates if update.model_fields_set >= {"raw_input"}]
+    assert inputs == [{"path": "a.txt"}, {}]
+    done = [update.tool_call_id for update in updates if getattr(update, "status", None) == "completed"]
+    assert done == ["call_1", "call_2"]
+
+
+def test_one_result_chunk_completes_every_parallel_call() -> None:
+    tracker = _StreamTracker()
+    chunks = [
+        {"type": "tool_call_chunk", "id": "call_a", "name": "read_file", "args": "{}", "index": 0},
+        {"type": "tool_call_chunk", "id": "call_b", "name": "grep", "args": "{}", "index": 1},
+        {
+            "type": "tool_result",
+            "messages": [
+                {"type": "tool", "tool_call_id": "call_a", "content": "A-out"},
+                {"type": "tool", "tool_call_id": "call_b", "content": "B-out", "status": "error"},
+            ],
+        },
+    ]
+    updates: list[Any] = []
+    for chunk in chunks:
+        updates += _chunk_to_updates(chunk, tracker)
+    results = {
+        update.tool_call_id: (update.status, update.content[0].content.text)
+        for update in updates
+        if getattr(update, "content", None) and update.session_update == "tool_call_update"
+    }
+    assert results == {"call_a": ("completed", "A-out"), "call_b": ("failed", "B-out")}
 
 
 def test_chunk_to_updates_token() -> None:
@@ -404,13 +458,14 @@ async def test_async_resolve_harness_waits_before_use() -> None:
         experts=experts,
         resolve_harness=resolve,
     )
-    created = await agent.new_session(cwd="/tmp")
 
     async def _release() -> None:
         await asyncio.sleep(0.01)
         ready.set()
 
+    # Creating the session already waits for the expert: it is asked whether it can work in cwd.
     release_task = asyncio.create_task(_release())
+    created = await agent.new_session(cwd="/tmp")
     harness = await agent._harness_for_session(created.session_id)
     await release_task
     assert harness is live["main"]

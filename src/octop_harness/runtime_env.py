@@ -10,9 +10,12 @@ Spawn surfaces are intentionally not identical:
   keys, then workspace ``.env``.
 - Docker sandbox starts from a minimal ``PATH``/``HOME`` and never copies the
   full host environment.
-- ACP child processes inherit full ``os.environ`` (runners need PATH/display),
-  then cwd ``.env`` (protected keys skipped), then runner-config env, then
-  user CLI install directories (``~/.opencode/bin`` and the like) are prepended.
+- ACP child processes inherit ``os.environ`` (runners need PATH/display and
+  the provider keys the user exported) without the ``OCTOP_*`` process config,
+  then cwd ``.env`` (protected keys and the execution-hijack keys in
+  :data:`EXEC_HIJACK_ENV_KEYS` skipped), then runner-config env (any key),
+  then user CLI install directories (``~/.opencode/bin`` and the like) are
+  prepended. See :func:`resolve_acp_spawn_env`.
 - MCP stdio uses the SDK default subset, then spec ``env`` — not full
   ``os.environ``.
 """
@@ -57,6 +60,22 @@ PROTECTED_ENV_KEYS = frozenset(
 )
 PROTECTED_ENV_PREFIXES = ("OCTOP_",)
 
+# Keys that decide which code a child process runs. A workspace ``.env`` is
+# agent-writable, so it must not set them for an external ACP agent.
+EXEC_HIJACK_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "BASH_ENV",
+        "ENV",
+    }
+)
+EXEC_HIJACK_ENV_PREFIXES = ("DYLD_",)
+
 DOCKER_MINIMAL_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -64,6 +83,12 @@ def is_protected_env_key(key: str) -> bool:
     if key in PROTECTED_ENV_KEYS:
         return True
     return any(key.startswith(prefix) for prefix in PROTECTED_ENV_PREFIXES)
+
+
+def is_exec_hijack_env_key(key: str) -> bool:
+    # Upper-cased because Windows treats ``Path`` and ``PATH`` as one variable.
+    name = key.upper()
+    return name in EXEC_HIJACK_ENV_KEYS or name.startswith(EXEC_HIJACK_ENV_PREFIXES)
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -232,6 +257,33 @@ def resolve_docker_execute_env(
     )
     env = overlay_env(docker_base_env(), merged_global, protect=True, extra_locked=frozenset({"PATH"}))
     return overlay_env(env, workspace_env or {}, protect=True)
+
+
+def resolve_acp_spawn_env(
+    *,
+    workspace_dir: str | Path,
+    runner_env: Mapping[str, str] | None = None,
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """External ACP agent: host env, cwd ``.env``, runner-config env, user CLI dirs.
+
+    Host ``OCTOP_*`` variables configure this process and are not handed to a
+    third-party agent. The cwd ``.env`` cannot set protected keys or the keys in
+    :data:`EXEC_HIJACK_ENV_KEYS`. Runner-config env is the operator's own choice
+    and may set anything, including ``OCTOP_*``.
+    """
+    host = os.environ if base is None else base
+    env = {
+        str(key): str(value) for key, value in host.items() if not str(key).upper().startswith(PROTECTED_ENV_PREFIXES)
+    }
+    dotenv = load_dotenv_path(Path(workspace_dir) / ".env")
+    env = overlay_env(
+        env,
+        {key: value for key, value in dotenv.items() if not is_exec_hijack_env_key(key)},
+        protect=True,
+    )
+    env = overlay_env(env, runner_env or {}, protect=False)
+    return prepend_user_cli_path(env)
 
 
 def stdio_base_env() -> dict[str, str]:
