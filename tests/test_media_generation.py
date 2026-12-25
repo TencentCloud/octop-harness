@@ -40,6 +40,7 @@ from octop_harness.media.models import (
 )
 from octop_harness.media.providers.dashscope import DashScopeMediaProvider
 from octop_harness.media.providers.minimax import MiniMaxMediaProvider
+from octop_harness.media.providers.openai_compat import OpenAICompatibleMediaProvider
 from octop_harness.media.providers.tencent_tokenhub import TencentTokenHubMediaProvider
 from octop_harness.media.providers.volcengine import VolcengineMediaProvider
 from octop_harness.media.registry import create_media_manager, create_media_provider
@@ -1691,3 +1692,474 @@ async def test_tokenhub_hy_image_size_aliases_and_hy3d_result_format_rules() -> 
     assert seen_img_bodies[1]["size"] == "2048x1152"
     assert "result_format" not in seen_3d_bodies[0]
     assert seen_3d_bodies[1]["result_format"] == "fbx"
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_image_generation_and_edits_support_b64_url_and_no_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-host-secret-must-not-leak")
+    seen: list[tuple[str, str, str | None, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                request.method,
+                str(request.url),
+                request.headers.get("Authorization"),
+                request.headers.get("Content-Type", ""),
+            )
+        )
+        if request.url.host == "cdn.example":
+            return httpx.Response(200, content=_PNG)
+        if request.url.path.endswith("/images/generations"):
+            body = json.loads(request.content)
+            assert body == {
+                "model": "flux-schnell",
+                "prompt": "a blue circle",
+                "n": 2,
+                "size": "1536x1024",
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"b64_json": base64.b64encode(_PNG).decode("ascii")},
+                        {"url": "https://cdn.example/out.png"},
+                    ]
+                },
+            )
+        assert request.url.path.endswith("/images/edits")
+        assert b'name="model"' in request.content
+        assert b"flux-schnell" in request.content
+        assert b'name="image"' in request.content
+        assert _PNG in request.content
+        return httpx.Response(
+            200,
+            json={"data": [{"b64_json": base64.b64encode(_PNG).decode("ascii")}]},
+        )
+
+    config = MediaProviderConfig(
+        id="selfhosted-img",
+        provider="openai-compatible",
+        api_key="",
+        base_url="http://127.0.0.1:8000",
+        image_model="flux-schnell",
+        video_model="wan-local",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        generated = await provider.generate_image(ImageGenerationRequest(prompt="a blue circle", count=2, size="16:9"))
+        edited = await provider.generate_image(
+            ImageGenerationRequest(
+                prompt="make it red",
+                reference_images=(f"data:image/png;base64,{base64.b64encode(_PNG).decode('ascii')}",),
+            )
+        )
+
+    assert len(generated) == 2
+    assert all(item.data == _PNG and item.media_type == "image/png" for item in generated)
+    assert len(edited) == 1
+    assert edited[0].data == _PNG
+    assert seen[0][0] == "POST"
+    assert seen[0][1] == "http://127.0.0.1:8000/v1/images/generations"
+    assert seen[0][2] is None
+    assert seen[1][1] == "https://cdn.example/out.png"
+    assert seen[1][2] is None
+    assert seen[2][1] == "http://127.0.0.1:8000/v1/images/edits"
+    assert "multipart/form-data" in seen[2][3]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_video_async_poll_and_redirect_strips_auth() -> None:
+    calls: list[tuple[str, str, str | None]] = []
+    poll_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        calls.append((request.method, str(request.url), request.headers.get("Authorization")))
+        if request.method == "POST" and request.url.path == "/v1/videos":
+            body = json.loads(request.content)
+            assert body == {
+                "model": "wan2.2-t2v",
+                "prompt": "ocean waves at sunset",
+                "seconds": "8",
+                "size": "832x480",
+            }
+            return httpx.Response(200, json={"id": "vid-123", "status": "queued"})
+        if request.method == "GET" and request.url.path == "/v1/videos/vid-123":
+            poll_count += 1
+            if poll_count == 1:
+                return httpx.Response(200, json={"id": "vid-123", "status": "in_progress"})
+            return httpx.Response(200, json={"id": "vid-123", "status": "completed"})
+        if request.method == "GET" and request.url.path == "/v1/videos/vid-123/content":
+            return httpx.Response(302, headers={"Location": "https://storage.external.example/vid-123.mp4"})
+        if request.url.host == "storage.external.example":
+            return httpx.Response(200, content=_MP4, headers={"Content-Type": "video/mp4"})
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    config = MediaProviderConfig(
+        id="local-video",
+        provider="openai-compatible",
+        api_key="sk-local-secret",
+        base_url="http://10.0.0.8:9000/v1",
+        image_model="gpt-image-1",
+        video_model="wan2.2-t2v",
+        video_poll_interval_seconds=0.001,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        items = await provider.generate_video(
+            VideoGenerationRequest(
+                prompt="ocean waves at sunset",
+                duration=8,
+                aspect_ratio="16:9",
+                resolution="480p",
+            )
+        )
+
+    assert len(items) == 1
+    assert items[0].data == _MP4
+    assert items[0].media_type == "video/mp4"
+    assert items[0].extension == "mp4"
+    assert calls == [
+        ("POST", "http://10.0.0.8:9000/v1/videos", "Bearer sk-local-secret"),
+        ("GET", "http://10.0.0.8:9000/v1/videos/vid-123", "Bearer sk-local-secret"),
+        ("GET", "http://10.0.0.8:9000/v1/videos/vid-123", "Bearer sk-local-secret"),
+        ("GET", "http://10.0.0.8:9000/v1/videos/vid-123/content", "Bearer sk-local-secret"),
+        ("GET", "https://storage.external.example/vid-123.mp4", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_video_with_first_frame_direct_url_and_cancel() -> None:
+    seen_methods: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_methods.append((request.method, str(request.url)))
+        if request.method == "POST":
+            assert "multipart/form-data" in request.headers.get("Content-Type", "")
+            assert b'name="input_reference"' in request.content
+            assert _PNG in request.content
+            return httpx.Response(200, json={"id": "vid-i2v", "status": "queued"})
+        if request.method == "GET" and request.url.path.endswith("/videos/vid-i2v"):
+            return httpx.Response(
+                200,
+                json={"id": "vid-i2v", "status": "succeeded", "video_url": "https://cdn.example/i2v.mp4"},
+            )
+        if request.url.host == "cdn.example":
+            return httpx.Response(200, content=_MP4)
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    config = MediaProviderConfig(
+        id="i2v-local",
+        provider="openai-compatible",
+        api_key="",
+        base_url="https://gw.corp.example/openai/v1",
+        video_model="wan2.2-i2v",
+        video_poll_interval_seconds=0.001,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        submission = await provider.submit_video(
+            VideoGenerationRequest(
+                prompt="camera pans left",
+                first_frame=f"data:image/png;base64,{base64.b64encode(_PNG).decode('ascii')}",
+                duration=5,
+                aspect_ratio="9:16",
+                resolution="720p",
+            )
+        )
+        assert submission.task is not None
+        update = await provider.poll(submission.task)
+        assert update.status == "succeeded"
+        assert update.artifacts[0].url == "https://cdn.example/i2v.mp4"
+        media = await provider.load_artifact(update.artifacts[0])
+        assert media.data == _MP4
+        await provider.cancel(submission.task)
+
+    assert seen_methods == [
+        ("POST", "https://gw.corp.example/openai/v1/videos"),
+        ("GET", "https://gw.corp.example/openai/v1/videos/vid-i2v"),
+        ("GET", "https://cdn.example/i2v.mp4"),
+        ("DELETE", "https://gw.corp.example/openai/v1/videos/vid-i2v"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_video_failure_error_classification() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "vid-fail", "status": "queued"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "vid-fail",
+                "status": "failed",
+                "error": {"code": "content_policy_violation", "message": "Rejected by safety policy"},
+            },
+        )
+
+    config = MediaProviderConfig(
+        id="local-fail",
+        provider="openai-compatible",
+        base_url="http://127.0.0.1:8000/v1",
+        video_model="wan2.2-t2v",
+        video_poll_interval_seconds=0.001,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        with pytest.raises(MediaGenerationError) as exc_info:
+            await provider.generate_video(VideoGenerationRequest(prompt="bad prompt"))
+
+    assert exc_info.value.code == "content_rejected"
+    assert exc_info.value.provider_task_id == "vid-fail"
+
+
+def test_openai_compatible_defaults_and_keyless_agent_mounts_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    defaults_cfg = MediaGenerationConfig(provider="openai-compatible", api_key="", video_enabled=False)
+    provider = create_media_provider(defaults_cfg)
+    assert isinstance(provider, OpenAICompatibleMediaProvider)
+    assert defaults_cfg.api_key_env == ""
+    assert defaults_cfg.image_model == "gpt-image-1"
+    assert defaults_cfg.video_model == ""
+
+    with pytest.raises(ValueError, match="video_model is required"):
+        MediaProviderConfig(
+            id="missing-video-model",
+            provider="openai-compatible",
+            image_enabled=False,
+            video_enabled=True,
+        )
+
+    media_cfg = MediaGenerationConfig(
+        providers=[
+            MediaProviderConfig(
+                id="local-img",
+                provider="openai-compatible",
+                api_key="",
+                base_url="http://127.0.0.1:8001/v1",
+                image_enabled=True,
+                video_enabled=False,
+                image_model="flux-dev",
+            ),
+            MediaProviderConfig(
+                id="local-vid",
+                provider="openai-compatible",
+                api_key="",
+                base_url="http://127.0.0.1:8002/v1",
+                image_enabled=False,
+                video_enabled=True,
+                video_model="wan2.2-t2v",
+            ),
+        ],
+        default_image_provider="local-img",
+        default_video_provider="local-vid",
+    )
+    manager = create_media_manager(media_cfg, _workspace(tmp_path))
+    assert manager.route_info("image").provider_id == "local-img"
+    assert manager.route_info("video").provider_id == "local-vid"
+
+    harness_cfg = HarnessAgentConfig(
+        workspace_dir=tmp_path,
+        backend={"type": "filesystem", "root_dir": str(tmp_path), "virtual_mode": False},
+        providers=[
+            ProviderConfig(
+                id="p",
+                base_url="https://example.com/v1",
+                api_key="test",
+                models=[ModelConfig(id="text")],
+            )
+        ],
+        default_model="p/text",
+        media_generation=media_cfg,
+        web_search_tools=False,
+        memory_enabled=False,
+        checkpointer=False,
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_create(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return MagicMock()
+
+    with (
+        patch("langchain_openai.ChatOpenAI", return_value=MagicMock()),
+        patch("deepagents.create_deep_agent", side_effect=fake_create),
+    ):
+        HarnessAgent(harness_cfg)
+
+    tool_names = {tool.name for tool in captured["tools"]}
+    assert {"generate_image", "generate_video"} <= tool_names
+    search = next(item for item in captured["middleware"] if type(item).__name__ == "ToolSearchMiddleware")
+    assert search._deferred_tools >= {"generate_image", "generate_video"}
+    assert "credentials are missing" not in captured["system_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_rejects_ssrf_and_non_image_refs_and_accepts_multiline_b64() -> None:
+    from octop_harness.media.providers.openai_compat import _decode_image_reference
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "public.example" and request.url.path == "/not-image":
+            return httpx.Response(200, content=b"hello world", headers={"Content-Type": "text/plain"})
+        raise AssertionError(f"unexpected fetch: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for blocked_url in ("http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8000/secret.png"):
+            with pytest.raises(MediaGenerationError, match="not allowed"):
+                await _decode_image_reference(client, blocked_url)
+
+        with (
+            patch("octop_harness.media.providers.openai_compat.validate_agent_fetch_url", return_value=None),
+            pytest.raises(MediaGenerationError, match="valid image"),
+        ):
+            await _decode_image_reference(client, "https://public.example/not-image")
+
+        b64 = base64.b64encode(_PNG).decode("ascii")
+        multiline = f"data:image/png;charset=utf-8;base64,{b64[:4]}\n{b64[4:]}"
+        raw, mime, ext = await _decode_image_reference(client, multiline)
+        assert raw == _PNG
+        assert mime == "image/png"
+        assert ext == "png"
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_json_fallback_handles_relative_and_cross_origin_urls() -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((str(request.url), request.headers.get("Authorization")))
+        if request.url.path == "/v1/videos/vid-rel/content":
+            return httpx.Response(200, json={"url": "/v1/files/vid-rel.mp4"})
+        if request.url.path == "/v1/files/vid-rel.mp4":
+            return httpx.Response(200, content=_MP4, headers={"Content-Type": "video/mp4"})
+        if request.url.path == "/v1/videos/vid-ext/content":
+            return httpx.Response(200, json={"url": "https://cdn.external.example/vid-ext.mp4"})
+        if request.url.host == "cdn.external.example":
+            return httpx.Response(200, content=_MP4, headers={"Content-Type": "video/mp4"})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    config = MediaProviderConfig(
+        id="gw",
+        provider="openai-compatible",
+        api_key="sk-gw-secret",
+        base_url="https://gw.example/v1",
+        video_model="wan2.2-t2v",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        rel_media = await provider.load_artifact(
+            RemoteArtifact(url="https://gw.example/v1/videos/vid-rel/content", media_type="video/mp4", extension="mp4")
+        )
+        ext_media = await provider.load_artifact(
+            RemoteArtifact(url="https://gw.example/v1/videos/vid-ext/content", media_type="video/mp4", extension="mp4")
+        )
+
+    assert rel_media.data == _MP4
+    assert ext_media.data == _MP4
+    assert calls == [
+        ("https://gw.example/v1/videos/vid-rel/content", "Bearer sk-gw-secret"),
+        ("https://gw.example/v1/files/vid-rel.mp4", "Bearer sk-gw-secret"),
+        ("https://gw.example/v1/videos/vid-ext/content", "Bearer sk-gw-secret"),
+        ("https://cdn.external.example/vid-ext.mp4", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_openrouter_video_uses_json_frame_images_and_unsigned_urls() -> None:
+    first_frame_url = f"data:image/png;base64,{base64.b64encode(_PNG).decode('ascii')}"
+    calls: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url), request.headers.get("Authorization")))
+        if request.method == "POST" and request.url.path == "/api/v1/videos":
+            assert request.headers.get("Content-Type", "").startswith("application/json")
+            body = json.loads(request.content)
+            assert body == {
+                "model": "tbc/mischief-1",
+                "prompt": "hero entrance",
+                "duration": 5,
+                "resolution": "720p",
+                "aspect_ratio": "16:9",
+                "frame_images": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": first_frame_url},
+                        "frame_type": "first_frame",
+                    }
+                ],
+            }
+            return httpx.Response(200, json={"id": "or-job-1", "status": "pending"})
+        if request.method == "GET" and request.url.path == "/api/v1/videos/or-job-1":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "or-job-1",
+                    "status": "completed",
+                    "unsigned_urls": ["https://openrouter.ai/api/v1/videos/or-job-1/content?index=0"],
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/videos/or-job-1/content":
+            return httpx.Response(200, content=_MP4, headers={"Content-Type": "video/mp4"})
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    config = MediaProviderConfig(
+        id="or-video",
+        provider="openai-compatible",
+        api_key="sk-or-test",
+        base_url="https://openrouter.ai/api/v1",
+        image_enabled=False,
+        video_enabled=True,
+        video_model="tbc/mischief-1",
+        video_poll_interval_seconds=0.001,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        items = await provider.generate_video(
+            VideoGenerationRequest(
+                prompt="hero entrance",
+                first_frame=first_frame_url,
+                duration=5,
+                aspect_ratio="16:9",
+                resolution="720p",
+            )
+        )
+
+    assert len(items) == 1
+    assert items[0].data == _MP4
+    assert items[0].media_type == "video/mp4"
+    assert calls == [
+        ("POST", "https://openrouter.ai/api/v1/videos", "Bearer sk-or-test"),
+        ("GET", "https://openrouter.ai/api/v1/videos/or-job-1", "Bearer sk-or-test"),
+        ("GET", "https://openrouter.ai/api/v1/videos/or-job-1/content?index=0", "Bearer sk-or-test"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_video_expired_status_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "or-exp-1", "status": "pending"})
+        return httpx.Response(200, json={"id": "or-exp-1", "status": "expired"})
+
+    config = MediaProviderConfig(
+        id="or-exp",
+        provider="openai-compatible",
+        api_key="sk-or-test",
+        base_url="https://openrouter.ai/api/v1",
+        image_enabled=False,
+        video_enabled=True,
+        video_model="tbc/mischief-1",
+        video_poll_interval_seconds=0.001,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        with pytest.raises(MediaGenerationError, match="expired"):
+            await provider.generate_video(VideoGenerationRequest(prompt="test"))
