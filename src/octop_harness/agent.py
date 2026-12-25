@@ -1635,7 +1635,7 @@ class HarnessAgent:
         )
         if self._ask_user_active():
             tools.append(ask_user_question)
-        if cfg.media_generation is not None and cfg.media_generation.has_api_key():
+        if cfg.media_generation is not None and cfg.media_generation.has_ready_provider():
             tools.extend(build_media_generation_tools(self._workspace, cfg.media_generation))
         tools.extend(self._memory_runtime.build_tools())
         if cfg.explicit_virtual_paths:
@@ -1890,7 +1890,11 @@ class HarnessAgent:
     def _build_tool_search_middleware(self) -> Any | None:
         cfg = self._config
         deferred_tools = cfg.deferred_tools
-        if cfg.media_generation is not None and cfg.media_generation.has_api_key() and cfg.media_generation.defer_tools:
+        if (
+            cfg.media_generation is not None
+            and cfg.media_generation.has_ready_provider()
+            and cfg.media_generation.defer_tools
+        ):
             media_tools: set[str] = set()
             if cfg.media_generation.has_image_provider():
                 media_tools.add("generate_image")
@@ -2054,7 +2058,7 @@ class HarnessAgent:
                 "If the user asks for generated media, state that configuration is required; "
                 "do not claim that media was generated."
             )
-        elif not cfg.media_generation.has_api_key():
+        elif not cfg.media_generation.has_ready_provider():
             directive += (
                 " Image, video, and 3D generation tools are unavailable because media-provider "
                 "credentials are missing. If the user asks for generated media, ask them to "
