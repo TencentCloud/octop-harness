@@ -21,6 +21,7 @@ from octop_harness.acp._turn import (
     TextEvent,
     ToolEvent,
     TurnProjector,
+    UsageEvent,
     action_can_be_approved,
     approval_actions,
     message_text,
@@ -453,6 +454,7 @@ class HarnessACPV2Agent:
         return schema.NewSessionResponse(
             session_id=session_id,
             config_options=self._expert_config_options(current_value=expert_id),
+            available_commands=[],
             field_meta=self._session_meta(expert_id),
         )
 
@@ -553,6 +555,7 @@ class HarnessACPV2Agent:
             self._persist(session_id, session)
         return schema.ResumeSessionResponse(
             config_options=self._expert_config_options(current_value=session.expert_id),
+            available_commands=[],
             field_meta=self._session_meta(session.expert_id),
         )
 
@@ -900,11 +903,17 @@ class HarnessACPV2Agent:
         self,
         session_id: str,
         session: _V2Session,
-        event: TextEvent | ToolEvent,
+        event: TextEvent | ToolEvent | UsageEvent,
         message_ids: dict[tuple[bool, int], str],
     ) -> None:
         """Record one turn event in the transcript and send it to the client."""
         from acp.experimental.v2 import schema
+
+        if isinstance(event, UsageEvent):
+            update = _usage(event.usage, session.turn_harness)
+            if update is not None:
+                await self._emit(session_id, update)
+            return
 
         if isinstance(event, TextEvent):
             message_id = message_ids.setdefault((event.thought, event.segment), f"msg_{uuid4().hex}")
@@ -1172,6 +1181,23 @@ class HarnessACPV2Agent:
                 cancel(thread_id)
             except ASYNC_DEFENSIVE_OP_ERRORS:
                 logger.debug("ACP v2: harness cancel failed for session=%s", session_id, exc_info=True)
+
+
+def _usage(raw: dict[str, Any], harness: Any) -> Any:
+    """Build the v2 ``UsageUpdate`` for one model call.
+
+    ``used`` is the prompt size of the call, which is the context the model was
+    given; ``size`` is the expert's context window. ``cost`` is left unset: the
+    harness does not price tokens, and omitting it keeps the client's value.
+    """
+    from acp.experimental.v2 import schema
+
+    used = raw.get("input_tokens")
+    if not isinstance(used, int) or isinstance(used, bool) or used <= 0:
+        return None
+    size_fn = getattr(harness, "_default_max_input_tokens", None)
+    size = size_fn() if callable(size_fn) else 0
+    return schema.UsageUpdate(used=used, size=int(size) if size and size > 0 else used)
 
 
 def _tool_entry(tool_call_id: str, name: str) -> dict[str, Any]:

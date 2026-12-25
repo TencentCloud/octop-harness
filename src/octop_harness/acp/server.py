@@ -20,6 +20,7 @@ from octop_harness.acp._turn import (
     TextEvent,
     ToolEvent,
     TurnProjector,
+    UsageEvent,
     action_can_be_approved,
     approval_actions,
     reject_decision,
@@ -126,7 +127,11 @@ def _chunk_to_updates(
 ) -> list[Any]:
     """Convert one harness chunk to v1 updates. The two buffers are kept for older callers."""
     _ = tool_name_buf, tool_id_buf
-    return [_event_to_update(event) for event in tracker.projector.feed(chunk) if not isinstance(event, ApprovalEvent)]
+    return [
+        _event_to_update(event)
+        for event in tracker.projector.feed(chunk)
+        if not isinstance(event, ApprovalEvent | UsageEvent)
+    ]
 
 
 class HarnessACPAgent:
@@ -602,6 +607,8 @@ class HarnessACPAgent:
                     logger.info("ACP prompt cancelled: session=%s", session_id)
                     break
                 for event in projector.feed(chunk):
+                    if isinstance(event, UsageEvent):
+                        continue
                     if isinstance(event, ApprovalEvent):
                         approval = event
                         continue
@@ -805,12 +812,14 @@ async def run_harness_acp_server(
     from acp.stdio import _owned_stdio_streams
     from acp.task import MessageSender
 
-    from octop_harness.acp.request_ids import RejectInvalidRequestIds
+    from octop_harness.acp.request_ids import RejectInvalidRequestIds, RejectRepeatedInitialize
 
     # Same stdio owner ``AgentProtocolRouter.run()`` uses, so blocking modes are restored.
     async with _owned_stdio_streams(50 * 1024 * 1024) as (reader, writer):
-        transport = RejectInvalidRequestIds(
-            NdjsonTransport(reader, MessageSender(writer), reject_batches=True),
+        transport = RejectRepeatedInitialize(
+            RejectInvalidRequestIds(
+                NdjsonTransport(reader, MessageSender(writer), reject_batches=True),
+            )
         )
         await AgentProtocolRouter(v1=_v1_factory, v2=_v2_factory).run(transport)
 

@@ -146,6 +146,13 @@ class ApprovalEvent:
 
 
 @dataclass(slots=True)
+class UsageEvent:
+    """Token usage reported by the harness for one model call."""
+
+    usage: dict[str, Any]
+
+
+@dataclass(slots=True)
 class _ToolCall:
     tool_call_id: str
     explicit_id: bool
@@ -154,10 +161,11 @@ class _ToolCall:
     raw_input: Any = _UNSET
     announced: bool = False
     done: bool = False
+    result_reported: bool = False
     claimed: bool = False
 
 
-TurnEvent = TextEvent | ToolEvent | ApprovalEvent
+TurnEvent = TextEvent | ToolEvent | ApprovalEvent | UsageEvent
 
 
 class TurnProjector:
@@ -181,6 +189,9 @@ class TurnProjector:
             return list(self._tool_chunk(chunk))
         if kind == "tool_result":
             return list(self._tool_result(chunk.get("messages") or []))
+        if kind == "usage":
+            usage = chunk.get("usage")
+            return [UsageEvent(usage=dict(usage))] if isinstance(usage, dict) and usage else []
         if kind == "hitl_required":
             request = chunk.get("request")
             return [ApprovalEvent(request=request if isinstance(request, dict) else {})]
@@ -317,13 +328,16 @@ class TurnProjector:
             call.announced = True
             call.done = True
             failed = str(_field(msg, "status") or "").lower() == "error"
+            # The harness can deliver a rejected call's result more than once; report it once.
+            first_result = not call.result_reported
+            call.result_reported = True
             events.append(
                 ToolEvent(
                     tool_call_id=call.tool_call_id,
                     first=first,
                     name=(call.name or "tool") if first else None,
                     status=None if already_final else ("failed" if failed else "completed"),
-                    output=tool_output_text([msg]) or "(no output)",
+                    output=(tool_output_text([msg]) or "(no output)") if first_result else None,
                 ),
             )
         return events

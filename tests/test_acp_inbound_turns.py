@@ -622,3 +622,74 @@ async def test_v1_switch_to_an_expert_that_cannot_work_in_cwd_is_refused(tmp_pat
     _refused(excinfo, project)
     assert agent._sessions[sid]["expert_id"] == "main"
     assert experts["session_store"].load(sid)["expertId"] == "main"
+
+
+@pytest.mark.asyncio
+async def test_v2_usage_chunk_becomes_a_usage_update(tmp_path: Path) -> None:
+    class _WindowHarness(_Scripted):
+        def _default_max_input_tokens(self) -> int:
+            return 131072
+
+    harness = _WindowHarness(
+        [
+            {"type": "token", "content": "ok"},
+            {
+                "type": "usage",
+                "usage": {"input_tokens": 18346, "output_tokens": 2, "total_tokens": 18348, "cache_read_tokens": 100},
+                "call_id": "model:1",
+            },
+        ],
+    )
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+
+    updates = [item for item in conn.dumps() if item["sessionUpdate"] == "usage_update"]
+    assert len(updates) == 1
+    # used = prompt size of the call, size = the expert's context window; cost is omitted.
+    assert updates[0] == {"sessionUpdate": "usage_update", "used": 18346, "size": 131072}
+
+
+@pytest.mark.asyncio
+async def test_v2_usage_chunk_without_prompt_size_is_not_reported(tmp_path: Path) -> None:
+    harness = _Scripted([{"type": "token", "content": "ok"}, {"type": "usage", "usage": {"output_tokens": 3}}])
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+    assert "usage_update" not in conn.kinds()
+
+
+@pytest.mark.asyncio
+async def test_v2_session_setup_responses_carry_an_empty_available_commands_list(tmp_path: Path) -> None:
+    agent, _conn, sid = await _v2(_Scripted([{"type": "token", "content": "ok"}]), tmp_path)
+    created = await agent.new_session(cwd=str(tmp_path))
+    assert created.available_commands == []
+
+    resumed = await agent.resume_session(session_id=sid, cwd=str(tmp_path))
+    assert resumed.available_commands == []
+
+
+@pytest.mark.asyncio
+async def test_v2_rejected_call_result_content_is_emitted_once(tmp_path: Path) -> None:
+    # A rejected tool call's result can arrive more than once (the HITL resume echoes the
+    # rejection message and the tool node reports it again). The client must see it once.
+    harness = _Scripted(
+        [{"type": "tool_call_chunk", "id": "call_x", "name": "execute", "args": "{}", "index": 0}, _APPROVAL],
+        resumes=[
+            [
+                {"type": "tool_result", "messages": [_tool("call_x", "User rejected the tool call.")]},
+                {"type": "tool_result", "messages": [_tool("call_x", "User rejected the tool call.")]},
+            ]
+        ],
+    )
+    agent, conn, sid = await _v2(harness, tmp_path, _Conn(["reject"]))
+    await agent.prompt(session_id=sid, prompt=_text("build"))
+    await _idle(agent, sid)
+
+    tool_updates = conn.dumps()
+    with_content = [
+        item for item in tool_updates if item["sessionUpdate"] == "tool_call_update" and item.get("content")
+    ]
+    assert len(with_content) == 1
+    statuses = [item.get("status") for item in tool_updates if item["sessionUpdate"] == "tool_call_update"]
+    assert [status for status in statuses if status][-1] == "cancelled"

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 新增
 
 - 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
+- 入站 ACP v2 在每次模型调用后发送 `usage_update`（`used` 为本次提示 token 数，`size` 为专家的上下文窗口）；`session/new` 与 `session/resume` 的响应带 `availableCommands: []`。
+- 入站 ACP 在握手完成后拒绝重复的 `initialize`（`-32600`），与 v2 规范一致；握手失败（如 `-32022`）后仍可用受支持的版本重试。
 - 入站 ACP 可通过会话 `configOptions`（`id=expert`）列出多个专家，并用 `session/set_config_option` 切换当前会话的 harness。v2 使用 `configId`，类别仍为扩展值 `_expert`。
 - 入站 ACP 的 `resolve_harness` 可以是同步或异步，宿主可以在 `initialize` 之后再启动专家。
 - 入站 ACP 支持 `session/load` 回放历史、`session/resume`、`session/list` 和 `session/close`；v1 未知会话的提问返回 JSON-RPC `-32602`，v2 返回 `-32002`，取消中的回合返回 `stopReason=cancelled`。关闭后再加载会恢复该会话上次选中的专家；进行中的回合不能切换专家。
@@ -22,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 入站 ACP v2：被拒绝的工具调用若由流重复送达结果，结果内容只上报一次。
 - 入站 ACP 不再丢失流式文本：模型输出按增量追加，重复或前缀相同的片段不会被吞掉。
 - 入站 ACP 的工具调用按调用 ID 跟踪：同一轮里的多个工具各自保留名称和完整参数，并行工具的结果分别回填，回合结束时未完成的工具会得到最终状态。
 - 入站 ACP v2：提示在专家就绪后才插入，专家启动失败时直接返回错误；关闭会话期间收到的提示返回 `-32800`，不会在会话关闭后执行；回合失败时 `state_update` 带 `error` 对象并隐去凭据；`session/new`、`session/resume` 拒绝未声明支持的 MCP 服务，`session/list` 校验 `cwd` 和 `cursor` 并按最近活动排序；工具调用后的文本使用新的消息 ID；回放包含正在生成的内容；切换专家后发送 `config_option_update`；`_meta` 键改为 `com.tencent.octop/agent`。

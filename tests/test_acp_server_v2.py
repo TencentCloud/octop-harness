@@ -539,3 +539,52 @@ async def test_v2_replay_and_idempotency_keep_every_retained_prompt(tmp_path: Pa
     user_messages = [update for _sid, update in conn.updates if update.session_update == "user_message"]
     assert len(user_messages) == 501
     assert user_messages[0].message_id == "msg_0"
+
+
+@pytest.mark.asyncio
+async def test_repeated_initialize_after_a_completed_handshake_is_invalid_request() -> None:
+    from octop_harness.acp.request_ids import RejectRepeatedInitialize
+
+    class _Inner:
+        def __init__(self, inbox: list[dict[str, Any]]) -> None:
+            self.inbox = inbox
+            self.sent: list[dict[str, Any]] = []
+
+        async def receive(self) -> dict[str, Any] | None:
+            return self.inbox.pop(0) if self.inbox else None
+
+        async def send(self, message: dict[str, Any]) -> None:
+            self.sent.append(message)
+
+    def _init(request_id: int, version: int) -> dict[str, Any]:
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "initialize",
+            "params": {"protocolVersion": version, "info": {"name": "c", "version": "1"}, "capabilities": {}},
+        }
+
+    inner = _Inner([_init(1, 2), _init(2, 2), _init(3, 1), {"jsonrpc": "2.0", "id": 4, "method": "session/list"}])
+    transport = RejectRepeatedInitialize(inner)
+    # First initialize passes through and its successful reply completes the handshake.
+    first = await transport.receive()
+    assert first is not None and first["id"] == 1
+    await transport.send({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 2}})
+    # Any later initialize is -32600, whatever version it asks for: receive() answers
+    # it inline and moves on, so both are refused before the next real request surfaces.
+    third = await asyncio.wait_for(transport.receive(), timeout=2)
+    refused = [message for message in inner.sent if "error" in message]
+    assert [message["id"] for message in refused] == [2, 3]
+    assert all(message["error"]["code"] == -32600 for message in refused)
+    # Other requests are untouched.
+    # receive() already skipped both refused initializes and surfaced the next request.
+    assert third is not None and third["method"] == "session/list"
+
+    # A failed first handshake does not count, so a retry with a supported version is allowed.
+    retry_inner = _Inner([_init(1, 99), _init(2, 2)])
+    retry_transport = RejectRepeatedInitialize(retry_inner)
+    assert (await retry_transport.receive()) is not None
+    await retry_transport.send({"jsonrpc": "2.0", "id": 1, "error": {"code": -32022, "message": "unsupported"}})
+    retried = await retry_transport.receive()
+    assert retried is not None and retried["id"] == 2
+    assert not [message for message in retry_inner.sent if message.get("error", {}).get("code") == -32600]
