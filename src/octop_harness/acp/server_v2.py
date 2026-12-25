@@ -18,7 +18,10 @@ from octop_harness._version import __version__
 from octop_harness.acp._turn import (
     APPROVE_DECISION,
     ApprovalEvent,
+    CompactionEvent,
+    SubagentEvent,
     TextEvent,
+    TextRunEnd,
     ToolEvent,
     TurnProjector,
     UsageEvent,
@@ -92,6 +95,9 @@ class _V2Session:
     turn_expert_id: str = ""
     turn_harness: Any = None
     turn_thread_id: str = ""
+    # tool_call_id -> child session id for `task` calls in this session
+    subagents: dict[str, str] = field(default_factory=dict)
+    compactions: int = 0
 
 
 def _not_found(session_id: str) -> Any:
@@ -834,7 +840,8 @@ class HarnessACPV2Agent:
             final_status = {"cancelled": "cancelled", "error": "failed"}.get(stop_reason, "completed")
             with contextlib.suppress(Exception):
                 for event in projector.finish(final_status):
-                    await self._apply(session_id, session, event, message_ids)
+                    if not isinstance(event, ApprovalEvent):
+                        await self._apply(session_id, session, event, message_ids)
             session.cancel_event = None
             session.turn_harness = None
             session.updated_at = datetime.now(UTC)
@@ -903,16 +910,14 @@ class HarnessACPV2Agent:
         self,
         session_id: str,
         session: _V2Session,
-        event: TextEvent | ToolEvent | UsageEvent,
+        event: TextEvent | ToolEvent | UsageEvent | TextRunEnd | SubagentEvent | CompactionEvent,
         message_ids: dict[tuple[bool, int], str],
     ) -> None:
         """Record one turn event in the transcript and send it to the client."""
         from acp.experimental.v2 import schema
 
-        if isinstance(event, UsageEvent):
-            update = _usage(event.usage, session.turn_harness)
-            if update is not None:
-                await self._emit(session_id, update)
+        if not isinstance(event, TextEvent | ToolEvent):
+            await self._apply_v2_only(session_id, session, event, message_ids)
             return
 
         if isinstance(event, TextEvent):
@@ -955,6 +960,88 @@ class HarnessACPV2Agent:
             entry["output"] = event.output
             fields["content"] = [_text_tool_content(event.output)]
         await self._emit(session_id, schema.SessionToolCallUpdate(**fields))
+
+    async def _apply_v2_only(
+        self,
+        session_id: str,
+        session: _V2Session,
+        event: UsageEvent | TextRunEnd | SubagentEvent | CompactionEvent,
+        message_ids: dict[tuple[bool, int], str],
+    ) -> None:
+        """Send the v2 updates that have no v1 equivalent."""
+        from acp.experimental.v2 import schema
+
+        if isinstance(event, UsageEvent):
+            update = _usage(event.usage, session.turn_harness)
+            if update is not None:
+                await self._emit(session_id, update)
+            return
+        if isinstance(event, TextRunEnd):
+            # v2 whole-message upsert: the finished run's full text replaces the streamed chunks.
+            message_id = message_ids.get((event.thought, event.segment))
+            kind = "thought" if event.thought else "agent"
+            entry = next(
+                (
+                    item
+                    for item in reversed(session.transcript)
+                    if item.get("message_id") == message_id and item.get("kind") == kind
+                ),
+                None,
+            )
+            text = str(entry.get("content") or "") if entry else ""
+            if message_id and text:
+                content = schema.TextContentBlock(type="text", text=text)
+                cls = schema.AgentThoughtUpdate if event.thought else schema.AgentMessageUpdate
+                await self._emit(session_id, cls(message_id=message_id, content=[content]))
+            return
+        if isinstance(event, SubagentEvent):
+            await self._emit_subagent(session_id, session, event)
+            return
+        await self._emit_compaction(session_id, session, event)
+
+    async def _emit_subagent(self, session_id: str, session: _V2Session, event: SubagentEvent) -> None:
+        """A ``task`` tool call is a child session in v2: announce it when it starts, close it when it ends."""
+        from acp.experimental.v2 import schema
+
+        child_id = session.subagents.get(event.tool_call_id)
+        if child_id is None:
+            child_id = f"sub_{uuid4().hex}"
+            session.subagents[event.tool_call_id] = child_id
+        if event.phase == "started":
+            update = schema.SessionSubagentUpdate(
+                session_id=child_id,
+                title=event.title or "subagent",
+                capabilities=schema.SubagentSessionCapabilities(),
+                state=schema.RunningState(state="running"),
+            )
+        else:
+            update = schema.SessionSubagentUpdate(
+                session_id=child_id,
+                title=event.title or None,
+                description=event.description or None,
+                capabilities=schema.SubagentSessionCapabilities(),
+                state=schema.IdleState(state="idle", stop_reason="end_turn"),
+            )
+        await self._emit(session_id, update)
+
+    async def _emit_compaction(self, session_id: str, session: _V2Session, event: CompactionEvent) -> None:
+        """Report that older history was replaced by a summary, then stream the summary."""
+        from acp.experimental.v2 import schema
+
+        compaction_id = f"cmp_{uuid4().hex}"
+        session.compactions += 1
+        await self._emit(
+            session_id,
+            schema.SessionCompactionUpdate(compaction_id=compaction_id, status="completed"),
+        )
+        if event.summary:
+            await self._emit(
+                session_id,
+                schema.SessionCompactionSummaryChunk(
+                    compaction_id=compaction_id,
+                    content=schema.TextContentBlock(type="text", text=event.summary),
+                ),
+            )
 
     async def _decide(
         self,

@@ -153,6 +153,31 @@ class UsageEvent:
 
 
 @dataclass(slots=True)
+class TextRunEnd:
+    """A run of text (one message) finished; a tool call, a result, or the turn ended it."""
+
+    segment: int
+    thought: bool
+
+
+@dataclass(slots=True)
+class CompactionEvent:
+    """The harness replaced older history with a summary."""
+
+    summary: str
+
+
+@dataclass(slots=True)
+class SubagentEvent:
+    """A ``task`` tool call started (``started``) or ended (``ended``) a child session."""
+
+    tool_call_id: str
+    phase: str
+    title: str = ""
+    description: str = ""
+
+
+@dataclass(slots=True)
 class _ToolCall:
     tool_call_id: str
     explicit_id: bool
@@ -165,7 +190,7 @@ class _ToolCall:
     claimed: bool = False
 
 
-TurnEvent = TextEvent | ToolEvent | ApprovalEvent | UsageEvent
+TurnEvent = TextEvent | ToolEvent | ApprovalEvent | UsageEvent | TextRunEnd | CompactionEvent | SubagentEvent
 
 
 class TurnProjector:
@@ -174,6 +199,7 @@ class TurnProjector:
     def __init__(self) -> None:
         self._segment = 0
         self._text_in_segment = False
+        self._segment_thought = False
         self._by_index: dict[int, _ToolCall] = {}
         self._calls: dict[str, _ToolCall] = {}
 
@@ -183,8 +209,16 @@ class TurnProjector:
             text = str(chunk.get("content") or "")
             if not text:
                 return []
+            thought = kind == "reasoning"
+            events: list[TurnEvent] = []
+            # A message and a thought are different messages: end the run when the kind changes.
+            ended = self._end_text_run() if (self._text_in_segment and self._segment_thought != thought) else None
+            if ended is not None:
+                events.append(ended)
             self._text_in_segment = True
-            return [TextEvent(segment=self._segment, text=text, thought=kind == "reasoning")]
+            self._segment_thought = thought
+            events.append(TextEvent(segment=self._segment, text=text, thought=thought))
+            return events
         if kind == "tool_call_chunk":
             return list(self._tool_chunk(chunk))
         if kind == "tool_result":
@@ -192,14 +226,20 @@ class TurnProjector:
         if kind == "usage":
             usage = chunk.get("usage")
             return [UsageEvent(usage=dict(usage))] if isinstance(usage, dict) and usage else []
+        if kind == "compaction":
+            summary = str(chunk.get("summary") or "")
+            return [CompactionEvent(summary=summary)] if summary else []
         if kind == "hitl_required":
             request = chunk.get("request")
             return [ApprovalEvent(request=request if isinstance(request, dict) else {})]
         return []
 
-    def finish(self, status: str) -> list[ToolEvent]:
-        """Give every tool call that never reported a result a final status."""
-        events: list[ToolEvent] = []
+    def finish(self, status: str) -> list[TurnEvent]:
+        """Close the open text run and give every unfinished tool call a final status."""
+        events: list[TurnEvent] = []
+        ended = self._end_text_run()
+        if ended is not None:
+            events.append(ended)
         for call in self._calls.values():
             if call.done:
                 continue
@@ -237,12 +277,16 @@ class TurnProjector:
                 return call.tool_call_id
         return None
 
-    def _end_text_run(self) -> None:
-        if self._text_in_segment:
-            self._segment += 1
-            self._text_in_segment = False
+    def _end_text_run(self) -> TextRunEnd | None:
+        """Close the open text run, if any, and report it as a finished message."""
+        if not self._text_in_segment:
+            return None
+        self._text_in_segment = False
+        ended = TextRunEnd(segment=self._segment, thought=self._segment_thought)
+        self._segment += 1
+        return ended
 
-    def _tool_chunk(self, chunk: dict[str, Any]) -> list[ToolEvent]:
+    def _tool_chunk(self, chunk: dict[str, Any]) -> list[TurnEvent]:
         raw_index = chunk.get("index")
         index = raw_index if isinstance(raw_index, int) else 0
         chunk_id = str(chunk.get("id") or "")
@@ -262,22 +306,35 @@ class TurnProjector:
             self._calls[call.tool_call_id] = call
         assert call is not None
 
-        self._end_text_run()
+        events: list[TurnEvent] = []
+        ended = self._end_text_run()
+        if ended is not None:
+            events.append(ended)
         if name_frag:
             call.name += name_frag
         changed_input = self._absorb_args(call, args)
 
         if not call.name:
-            return []
+            return events
         if not call.announced:
             call.announced = True
             event = ToolEvent(tool_call_id=call.tool_call_id, first=True, name=call.name, status="pending")
             if call.raw_input is not _UNSET:
                 event.raw_input = call.raw_input
                 event.status = "in_progress"
-            return [event]
+            # A subagent `task` call is a child session in v2; announce it before the tool call.
+            sub = _subagent_start(call)
+            if sub is not None:
+                events.append(sub)
+            events.append(event)
+            return events
         if not name_frag and not changed_input:
-            return []
+            return events
+        if changed_input and call.name == "task":
+            # The description only becomes known once the streamed arguments parse.
+            sub = _subagent_start(call)
+            if sub is not None:
+                events.append(sub)
         event = ToolEvent(tool_call_id=call.tool_call_id)
         if name_frag:
             # Some providers stream the tool name in pieces.
@@ -285,7 +342,8 @@ class TurnProjector:
         if changed_input:
             event.status = "in_progress"
             event.raw_input = call.raw_input
-        return [event]
+        events.append(event)
+        return events
 
     @staticmethod
     def _absorb_args(call: _ToolCall, args: Any) -> bool:
@@ -307,12 +365,14 @@ class TurnProjector:
         call.raw_input = parsed
         return True
 
-    def _tool_result(self, messages: list[Any]) -> list[ToolEvent]:
+    def _tool_result(self, messages: list[Any]) -> list[TurnEvent]:
         tool_messages = [
             msg for msg in messages if _field(msg, "tool_call_id") or _field(msg, "type") == "tool"
         ] or list(messages)
-        events: list[ToolEvent] = []
-        self._end_text_run()
+        events: list[TurnEvent] = []
+        ended = self._end_text_run()
+        if ended is not None:
+            events.append(ended)
         for msg in tool_messages:
             tool_id = str(_field(msg, "tool_call_id") or "")
             call = self._calls.get(tool_id) if tool_id else None
@@ -340,7 +400,26 @@ class TurnProjector:
                     output=(tool_output_text([msg]) or "(no output)") if first_result else None,
                 ),
             )
+            if first_result and call.name == "task":
+                events.append(
+                    SubagentEvent(
+                        tool_call_id=call.tool_call_id,
+                        phase="ended",
+                        description=(tool_output_text([msg]) or "")[:200],
+                    )
+                )
         return events
+
+
+def _subagent_start(call: _ToolCall) -> SubagentEvent | None:
+    """A ``task`` call opens a child session; its description is the child's title."""
+    if call.name != "task":
+        return None
+    raw = call.raw_input if call.raw_input is not _UNSET else None
+    title = ""
+    if isinstance(raw, dict):
+        title = str(raw.get("description") or raw.get("prompt") or "")[:120]
+    return SubagentEvent(tool_call_id=call.tool_call_id, phase="started", title=title)
 
 
 def approval_actions(request: dict[str, Any]) -> list[dict[str, Any]]:

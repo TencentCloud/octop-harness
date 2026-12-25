@@ -693,3 +693,154 @@ async def test_v2_rejected_call_result_content_is_emitted_once(tmp_path: Path) -
     assert len(with_content) == 1
     statuses = [item.get("status") for item in tool_updates if item["sessionUpdate"] == "tool_call_update"]
     assert [status for status in statuses if status][-1] == "cancelled"
+
+
+# --- v2 whole-message upserts ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v2_emits_whole_message_upsert_when_a_text_run_ends(tmp_path: Path) -> None:
+    harness = _Scripted(
+        [
+            {"type": "token", "content": "Let me "},
+            {"type": "token", "content": "check."},
+            {"type": "reasoning", "content": "think "},
+            {"type": "reasoning", "content": "hard"},
+            {"type": "tool_call_chunk", "id": "call_1", "name": "read_file", "args": '{"path":"a"}', "index": 0},
+            {"type": "tool_result", "messages": [_tool("call_1", "body")]},
+            {"type": "token", "content": "done"},
+        ],
+    )
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+
+    wholes = [item for item in conn.dumps() if item["sessionUpdate"] in ("agent_message", "agent_thought")]
+    chunks = [item for item in conn.dumps() if item["sessionUpdate"] in ("agent_message_chunk", "agent_thought_chunk")]
+    # One upsert per finished run, carrying the run's full text, keyed by the chunks' messageId.
+    assert [item["sessionUpdate"] for item in wholes] == ["agent_message", "agent_thought", "agent_message"]
+    assert [item["content"][0]["text"] for item in wholes] == ["Let me check.", "think hard", "done"]
+    chunk_ids = {item["messageId"] for item in chunks}
+    assert {item["messageId"] for item in wholes} == chunk_ids
+    # Each upsert is sent when its run ends: before the tool call that ended the first run,
+    # and the last one when the turn's text ended (before the final idle state_update).
+    kinds = conn.kinds()
+    assert kinds.index("agent_message") < kinds.index("tool_call_update")
+    assert kinds.index("agent_thought") < kinds.index("tool_call_update")
+    assert kinds[-2] == "agent_message" and kinds[-1] == "state_update"
+
+
+@pytest.mark.asyncio
+async def test_v2_whole_message_upsert_is_not_emitted_for_an_empty_run(tmp_path: Path) -> None:
+    harness = _Scripted([{"type": "tool_call_chunk", "id": "c", "name": "ls", "args": "{}", "index": 0}])
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+    assert "agent_message" not in conn.kinds() and "agent_thought" not in conn.kinds()
+
+
+# --- v2 subagent sessions ---------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v2_task_tool_call_announces_a_child_session(tmp_path: Path) -> None:
+    harness = _Scripted(
+        [
+            {
+                "type": "tool_call_chunk",
+                "id": "call_sub",
+                "name": "task",
+                "args": '{"subagent_type":"researcher","description":"find refs","prompt":"..."}',
+                "index": 0,
+            },
+            {"type": "tool_result", "messages": [_tool("call_sub", "subagent finished: 3 refs")]},
+        ],
+    )
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+
+    subs = [item for item in conn.dumps() if item["sessionUpdate"] == "subagent_update"]
+    assert [item["state"]["state"] for item in subs] == ["running", "idle"]
+    assert len({item["sessionId"] for item in subs}) == 1
+    child = subs[0]["sessionId"]
+    assert child != sid and child
+    assert subs[0]["title"] == "find refs"
+    # The child cannot be cancelled through ACP yet, so no capability marker is advertised.
+    assert subs[0]["capabilities"] == {}
+    assert subs[-1]["description"] == "subagent finished: 3 refs"
+    # The tool call itself is still reported as a normal tool call, after the child is announced.
+    kinds = conn.kinds()
+    assert kinds.index("subagent_update") < kinds.index("tool_call_update")
+
+
+@pytest.mark.asyncio
+async def test_v2_non_task_tool_call_announces_no_child_session(tmp_path: Path) -> None:
+    harness = _Scripted([{"type": "tool_call_chunk", "id": "c", "name": "read_file", "args": "{}", "index": 0}])
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+    assert "subagent_update" not in conn.kinds()
+
+
+# --- v2 compaction ------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v2_compaction_summary_in_the_stream_becomes_compaction_update(tmp_path: Path) -> None:
+    summary = SimpleNamespace(
+        type="ai",
+        content="Summary: the user asked to refactor calc.py; tests now pass.",
+        additional_kwargs={"lc_source": "summarization"},
+        id="sum_1",
+    )
+    harness = _Scripted(
+        [
+            {"type": "token", "content": "before"},
+            {"type": "compaction", "summary": "Summary: the user asked to refactor calc.py; tests now pass."},
+            {"type": "token", "content": "after"},
+        ],
+    )
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+
+    kinds = conn.kinds()
+    i = kinds.index("compaction_update")
+    assert kinds[i + 1] == "compaction_summary_chunk"
+    upd = conn.dumps()[i]
+    assert upd["status"] == "completed" and upd["compactionId"]
+    chunk = conn.dumps()[i + 1]
+    assert chunk["compactionId"] == upd["compactionId"]
+    assert chunk["content"]["text"].startswith("Summary: the user asked to refactor")
+    assert summary.additional_kwargs["lc_source"] == "summarization"  # the marker the protocol keys on
+
+
+@pytest.mark.asyncio
+async def test_v2_subagent_title_is_filled_in_when_the_task_args_arrive_later(tmp_path: Path) -> None:
+    # Providers stream the tool name first and the arguments afterwards, so the child
+    # session is announced before its description exists; it must be updated once it does.
+    harness = _Scripted(
+        [
+            {"type": "tool_call_chunk", "id": "call_sub", "name": "task", "args": "", "index": 0},
+            {
+                "type": "tool_call_chunk",
+                "id": "call_sub",
+                "name": "",
+                "args": '{"subagent_type":"researcher","description":"find refs","prompt":"..."}',
+                "index": 0,
+            },
+            {"type": "tool_result", "messages": [_tool("call_sub", "done")]},
+        ],
+    )
+    agent, conn, sid = await _v2(harness, tmp_path)
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await _idle(agent, sid)
+
+    subs = [item for item in conn.dumps() if item["sessionUpdate"] == "subagent_update"]
+    assert [(item["state"]["state"], item.get("title")) for item in subs] == [
+        ("running", "subagent"),
+        ("running", "find refs"),
+        ("idle", None),
+    ]
+    assert len({item["sessionId"] for item in subs}) == 1

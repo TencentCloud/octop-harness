@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
 - 入站 ACP v2 在每次模型调用后发送 `usage_update`（`used` 为本次提示 token 数，`size` 为专家的上下文窗口）；`session/new` 与 `session/resume` 的响应带 `availableCommands: []`。
 - 入站 ACP 在握手完成后拒绝重复的 `initialize`（`-32600`），与 v2 规范一致；握手失败（如 `-32022`）后仍可用受支持的版本重试。
+- 入站 ACP v2 补齐三类更新：每段文本结束时发送整条消息的 `agent_message` / `agent_thought` 更新（内容为该段全文，按 `messageId` 覆盖）；`task` 工具调用作为子会话上报 `subagent_update`（开始、参数到达后补全标题、结束）；对话压缩时发送 `compaction_update` 与 `compaction_summary_chunk`。
 - 入站 ACP 可通过会话 `configOptions`（`id=expert`）列出多个专家，并用 `session/set_config_option` 切换当前会话的 harness。v2 使用 `configId`，类别仍为扩展值 `_expert`。
 - 入站 ACP 的 `resolve_harness` 可以是同步或异步，宿主可以在 `initialize` 之后再启动专家。
 - 入站 ACP 支持 `session/load` 回放历史、`session/resume`、`session/list` 和 `session/close`；v1 未知会话的提问返回 JSON-RPC `-32602`，v2 返回 `-32002`，取消中的回合返回 `stopReason=cancelled`。关闭后再加载会恢复该会话上次选中的专家；进行中的回合不能切换专家。

@@ -433,6 +433,36 @@ class TestStream:
         assert chunks[0]["messages"] == [tool_msg]
 
     @pytest.mark.asyncio
+    async def test_stream_yields_compaction_when_a_summary_message_appears(self) -> None:
+        """A summarization message in an updates chunk means history was compacted."""
+        summary = AIMessage(content="Summary: earlier discussion about calc.py.")
+        summary.additional_kwargs = {"lc_source": "summarization"}
+        tool_msg = MagicMock()
+        tool_msg.type = "tool"
+
+        graph = MagicMock()
+        graph.astream = self._make_astream(
+            [
+                {
+                    "type": "updates",
+                    "data": {"SummarizationMiddleware.before_model": {"messages": [tool_msg, summary]}},
+                },
+            ]
+        )
+
+        protocol = _make_protocol(graph)
+        chunks: list[dict[str, Any]] = []
+        async for chunk in protocol.stream([HumanMessage(content="hi")], {}):
+            chunks.append(chunk)
+
+        kinds = [c["type"] for c in chunks]
+        assert "compaction" in kinds
+        compaction = next(c for c in chunks if c["type"] == "compaction")
+        assert compaction["summary"] == "Summary: earlier discussion about calc.py."
+        # The tool result in the same update is still reported as before.
+        assert "tool_result" in kinds
+
+    @pytest.mark.asyncio
     async def test_stream_yields_tool_result_with_overwrite_messages(self) -> None:
         """Updates mode with Overwrite(messages) → tool_result event (LangGraph reducer bypass)."""
         from langgraph.types import Overwrite

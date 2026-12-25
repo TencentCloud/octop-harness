@@ -128,9 +128,7 @@ def _chunk_to_updates(
     """Convert one harness chunk to v1 updates. The two buffers are kept for older callers."""
     _ = tool_name_buf, tool_id_buf
     return [
-        _event_to_update(event)
-        for event in tracker.projector.feed(chunk)
-        if not isinstance(event, ApprovalEvent | UsageEvent)
+        _event_to_update(event) for event in tracker.projector.feed(chunk) if isinstance(event, TextEvent | ToolEvent)
     ]
 
 
@@ -555,7 +553,8 @@ class HarnessACPAgent:
             self._active_turns.pop(session_id, None)
             with contextlib.suppress(Exception):
                 for event in projector.finish("cancelled" if cancelled else final_status):
-                    await self._send(session_id, event)
+                    if isinstance(event, TextEvent | ToolEvent):
+                        await self._send(session_id, event)
         return PromptResponse(stop_reason="cancelled" if cancelled else "end_turn")
 
     async def _run_streams(
@@ -611,6 +610,8 @@ class HarnessACPAgent:
                         continue
                     if isinstance(event, ApprovalEvent):
                         approval = event
+                        continue
+                    if not isinstance(event, TextEvent | ToolEvent):
                         continue
                     if cancel_event.is_set():
                         break
