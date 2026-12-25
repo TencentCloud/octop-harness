@@ -23,12 +23,17 @@ from typing_extensions import TypedDict
 
 from octop_harness.acp.models import ACPConfig
 from octop_harness.acp.service import get_acp_service, init_acp_service
+from octop_harness.acp.tool_adapter import blocked_notice, describe_error, error_notice, stop_reason_notice
 
 
 class ManagedState(TypedDict, total=False):
     messages: Annotated[list[Any], add_messages]
     needs_permission: bool
     resume_option: str
+    # Tool call id of the request the approval card was shown for.
+    permission_id: str
+    # The card was answered, but no ACP option matches: answer ``cancelled``.
+    resume_cancelled: bool
 
 
 def managed_session_mode(config: RunnableConfig) -> str:
@@ -400,6 +405,36 @@ def _hitl_payload(permission: Any) -> dict[str, Any]:
     }
 
 
+class _TurnOutput:
+    """Queue of chat chunks for one ACP turn, fed by the service's events."""
+
+    def __init__(self, locale: str) -> None:
+        self.queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+        self._locale = locale
+        self._wrote_text = False
+
+    async def put_line(self, text: str) -> None:
+        """Queue a line the harness adds itself, set apart from the agent's text."""
+        await self.queue.put(("text", f"\n\n{text}" if self._wrote_text else text))
+        self._wrote_text = True
+
+    async def on_message(self, payload: dict[str, Any], _is_last: bool) -> None:
+        kind = str(payload.get("type") or "")
+        text = str(payload.get("text") or "")
+        if kind == "text_delta" and text:
+            await self.queue.put(("text", text))
+            self._wrote_text = True
+        elif kind == "reasoning_delta" and text:
+            await self.queue.put(("reasoning", text))
+        elif kind in {"tool_start", "tool_update"}:
+            await self.queue.put(("tool", payload))
+        elif kind == "notice" and text.strip():
+            await self.queue.put(("text", f"{text.strip()}\n\n"))
+        elif kind == "permission_request" and payload.get("blocked"):
+            # No approval card exists for a request the safety policy denied.
+            await self.put_line(blocked_notice(str(payload.get("title") or ""), self._locale))
+
+
 class AcpRunnerChatModel(BaseChatModel):
     """Stream one ACP turn as chat-model chunks."""
 
@@ -410,6 +445,8 @@ class AcpRunnerChatModel(BaseChatModel):
     thread_id: str
     service: Any
     option_id: str | None = None
+    permission_id: str = ""
+    cancel_permission: bool = False
     mcp_servers: dict[str, Any] | None = None
     prompt_note: str = ""
     locale: str = ""
@@ -444,62 +481,66 @@ class AcpRunnerChatModel(BaseChatModel):
     ) -> Any:
         del stop, run_manager, kwargs
         self._permission = None
-        queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
-
-        async def on_message(payload: dict[str, Any], _is_last: bool) -> None:
-            kind = str(payload.get("type") or "")
-            if kind == "text_delta":
-                delta = str(payload.get("text") or "")
-                if delta:
-                    await queue.put(("text", delta))
-                return
-            if kind == "reasoning_delta":
-                delta = str(payload.get("text") or "")
-                if delta:
-                    await queue.put(("reasoning", delta))
-                return
-            if kind in {"tool_start", "tool_update"}:
-                await queue.put(("tool", payload))
-
-        async def execute() -> None:
-            try:
-                if self.option_id:
-                    session = await self.service.get_session(self.thread_id, self.runner)
-                    if session is None:
-                        await queue.put(("text", "ACP session is no longer active."))
-                        return
-                    result = await self.service.resume_permission(
-                        acp_session_id=session.acp_session_id,
-                        option_id=self.option_id,
-                        on_message=on_message,
-                    )
-                else:
-                    result = await self.service.run_turn(
-                        thread_id=self.thread_id,
-                        runner=self.runner,
-                        prompt_blocks=[
-                            {"type": "text", "text": append_prompt_note(_user_text(list(messages)), self.prompt_note)}
-                        ],
-                        cwd=self.cwd,
-                        on_message=on_message,
-                        mcp_servers=self.mcp_servers,
-                        locale=self.locale,
-                        permission_mode=self.permission_mode,
-                        session_mode=self.session_mode,
-                    )
-                if result.get("status") == "permission_required":
-                    self._permission = result.get("suspended_permission")
-            except Exception as exc:
-                await queue.put(("text", str(exc)))
-            finally:
-                await queue.put(None)
-
-        task = asyncio.create_task(execute())
+        output = _TurnOutput(self.locale)
+        task = asyncio.create_task(self._execute(list(messages), output))
         try:
-            async for chunk in _iter_queued_chunks(self, queue):
+            async for chunk in _iter_queued_chunks(self, output.queue):
                 yield chunk
         finally:
-            await task
+            # Leaving early means the turn was stopped: cancel the ACP call so
+            # the service tells the agent, instead of waiting for it to finish.
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _execute(self, messages: list[BaseMessage], output: _TurnOutput) -> None:
+        try:
+            if self.option_id or self.cancel_permission:
+                session = await self.service.get_session(self.thread_id, self.runner)
+                if session is None:
+                    await output.put_line(error_notice("ACP session is no longer active.", self.locale))
+                    return
+                result = await self.service.resume_permission(**self._resume_arguments(session, output.on_message))
+            else:
+                result = await self.service.run_turn(
+                    thread_id=self.thread_id,
+                    runner=self.runner,
+                    prompt_blocks=[
+                        {"type": "text", "text": append_prompt_note(_user_text(messages), self.prompt_note)}
+                    ],
+                    cwd=self.cwd,
+                    on_message=output.on_message,
+                    mcp_servers=self.mcp_servers,
+                    locale=self.locale,
+                    permission_mode=self.permission_mode,
+                    session_mode=self.session_mode,
+                    # A new message replaces an approval card nobody answered.
+                    supersede_pending=True,
+                )
+            if result.get("status") == "permission_required":
+                self._permission = result.get("suspended_permission")
+                return
+            ended = stop_reason_notice(result.get("stop_reason"), self.locale)
+            if ended:
+                await output.put_line(ended)
+        except Exception as exc:
+            # The chat stream has no error event, so the line is labelled instead.
+            await output.put_line(error_notice(describe_error(exc), self.locale))
+        finally:
+            await output.queue.put(None)
+
+    def _resume_arguments(self, session: Any, on_message: Any) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "acp_session_id": session.acp_session_id,
+            "option_id": self.option_id or "",
+            "on_message": on_message,
+        }
+        # Sent only when set, so a host-provided service without these parameters still works.
+        if self.permission_id:
+            arguments["tool_call_id"] = self.permission_id
+        if self.cancel_permission:
+            arguments["cancelled"] = True
+        return arguments
 
 
 def build_managed_graph(
@@ -516,12 +557,15 @@ def build_managed_graph(
     async def call(state: ManagedState, config: RunnableConfig) -> dict[str, Any]:
         thread_id = _thread_id(config)
         option_id = (state.get("resume_option") or "").strip() or None
+        resuming = option_id is not None or bool(state.get("resume_cancelled"))
         model = AcpRunnerChatModel(
             runner=runner,
             cwd=cwd,
             thread_id=thread_id,
             service=bound,
             option_id=option_id,
+            permission_id=str(state.get("permission_id") or "") if resuming else "",
+            cancel_permission=option_id is None and bool(state.get("resume_cancelled")),
             mcp_servers=managed_turn_mcp(config),
             prompt_note=managed_prompt_note(config),
             locale=_locale(config),
@@ -542,34 +586,38 @@ def build_managed_graph(
             "messages": _managed_history_messages(text_parts, reasoning_parts, tools),
             "needs_permission": model.permission is not None,
             "resume_option": "",
+            "resume_cancelled": False,
+            "permission_id": str(getattr(model.permission, "tool_call_id", "") or ""),
         }
 
     async def pause(state: ManagedState, config: RunnableConfig) -> dict[str, Any]:
         """Pause after the turn's text is already in the checkpoint."""
         if not state.get("needs_permission"):
             return {}
-        pending = await bound.get_pending_permission(thread_id=_thread_id(config), runner=runner)
+        lookup: dict[str, Any] = {"thread_id": _thread_id(config), "runner": runner}
+        # Ask for the request the card was built from, not whichever is oldest now.
+        if state.get("permission_id"):
+            lookup["tool_call_id"] = state["permission_id"]
+        pending = await bound.get_pending_permission(**lookup)
         if pending is None:
             return {
                 "needs_permission": False,
                 "resume_option": "",
+                "resume_cancelled": False,
                 "messages": [AIMessage(content="ACP permission is no longer pending.")],
             }
         decision = interrupt(_hitl_payload(pending))
         option_id = option_id_for_decision(pending, decision)
-        if not option_id:
-            return {
-                "needs_permission": False,
-                "resume_option": "",
-                "messages": [AIMessage(content="ACP permission has no selectable option.")],
-            }
-        return {"needs_permission": False, "resume_option": option_id}
+        # With no matching option the agent still needs an answer, or the turn
+        # never ends: ACP's ``cancelled`` outcome declines the request.
+        return {"needs_permission": False, "resume_option": option_id, "resume_cancelled": not option_id}
 
     def _after_call(state: ManagedState) -> str:
         return "pause" if state.get("needs_permission") else END
 
     def _after_pause(state: ManagedState) -> str:
-        return "call" if (state.get("resume_option") or "").strip() else END
+        resume = (state.get("resume_option") or "").strip() or state.get("resume_cancelled")
+        return "call" if resume else END
 
     graph: StateGraph[ManagedState] = StateGraph(ManagedState)
     graph.add_node("call", call)

@@ -38,7 +38,8 @@ import asyncio
 import codecs
 import contextlib
 import logging
-from collections.abc import Callable, Sequence
+import posixpath
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -151,6 +152,40 @@ def is_system_logical_entry(name: str) -> bool:
     if name in SYSTEM_DIR_NAMES or name in SYSTEM_FILE_NAMES:
         return True
     return name.startswith("memory.sqlite")
+
+
+def is_workspace_owned_relative_path(
+    path: str,
+    *,
+    system_files_path: str = "",
+    documents: Collection[str] = (),
+) -> bool:
+    """True when a relative *path* names the agent's own content.
+
+    Used when the model's relative paths start somewhere other than the
+    workspace (a session working directory): these paths must keep resolving
+    to the workspace. A path is the agent's own when, after normalization, it
+
+    * is ``system_files_path`` or lies under it (``.octop/skills/x``);
+    * starts with a well-known system entry (:func:`is_system_logical_entry`:
+      ``skills/``, ``agents/``, ``.env``, …);
+    * is a root document: a default memory file, ``PROACTIVE.md``, or one of
+      *documents* (the agent's configured memory and bootstrap files).
+
+    Names compare case-insensitively, because the workspace may sit on a
+    case-insensitive filesystem. Absolute paths and paths that climb out with
+    ``..`` are never the agent's own here.
+    """
+    text = posixpath.normpath(str(path).strip().replace("\\", "/")).casefold()
+    if text in {"", "."} or text.startswith(("/", "~")) or text.split("/", 1)[0] == "..":
+        return False
+    prefix = normalize_system_files_path(system_files_path).casefold()
+    if prefix and (text == prefix or text.startswith(f"{prefix}/")):
+        return True
+    if is_system_logical_entry(text.split("/", 1)[0]):
+        return True
+    names = (*DEFAULT_MEMORY_FILES, PROACTIVE_FILENAME, *documents)
+    return text in {posixpath.normpath(str(name).replace("\\", "/")).casefold() for name in names}
 
 
 def apply_system_files_prefix(path: str, system_files_path: str) -> str:
@@ -511,6 +546,23 @@ class BackendWorkspace:
     def system_rel(self, logical: str) -> str:
         """Return the stored workspace-relative fragment for a logical system path."""
         return apply_system_files_prefix(str(logical).replace("\\", "/"), self._system_files_path)
+
+    def owns_relative_path(self, path: str, *, documents: Collection[str] = ()) -> bool:
+        """See :func:`is_workspace_owned_relative_path`."""
+        return is_workspace_owned_relative_path(
+            path,
+            system_files_path=self._system_files_path,
+            documents=documents,
+        )
+
+    def owned_relative_names(self, *, documents: Collection[str] = ()) -> tuple[str, ...]:
+        """The names :meth:`owns_relative_path` keeps in the workspace, for telling the model."""
+        names = [*DEFAULT_MEMORY_FILES, PROACTIVE_FILENAME, *(str(name) for name in documents)]
+        names.extend(f"{name}/" for name in sorted(SYSTEM_DIR_NAMES))
+        names.extend(sorted(SYSTEM_FILE_NAMES - {"memory.sqlite-wal", "memory.sqlite-shm"}))
+        if self._system_files_path:
+            names.append(f"{self._system_files_path}/")
+        return tuple(dict.fromkeys(names))
 
     def _stored_relative(self, path: str) -> str:
         fragment = _strip_relative_prefix(str(path).strip().replace("\\", "/"))
@@ -1666,6 +1718,7 @@ __all__ = [
     "WorkspaceFileStat",
     "apply_system_files_prefix",
     "is_cloud_storage_backend",
+    "is_workspace_owned_relative_path",
     "normalize_system_files_path",
     "remote_workspace_virtual_root",
 ]

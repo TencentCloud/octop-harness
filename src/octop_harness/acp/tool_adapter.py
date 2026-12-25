@@ -1,9 +1,33 @@
-"""Render ACP client events as plain text for LangChain tools."""
+"""Render ACP client events and turn outcomes as plain text."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+
+# Why a turn ended early, worded for the delegating model and for the chat.
+_STOP_REASONS: dict[str, tuple[str, str]] = {
+    "max_tokens": (
+        "the external agent reached its output limit, so the answer may be incomplete",
+        "外部智能体达到了输出上限, 回答可能不完整",
+    ),
+    "max_turn_requests": (
+        "the external agent reached its step limit before finishing",
+        "外部智能体达到了单轮步数上限, 任务可能没有完成",
+    ),
+    "refusal": (
+        "the external agent refused this request",
+        "外部智能体拒绝了这次请求",
+    ),
+    "cancelled": (
+        "the turn was cancelled before the external agent finished",
+        "本轮在外部智能体完成前被取消",
+    ),
+}
+
+
+def _chinese(locale: str) -> bool:
+    return locale.lower().startswith("zh")
 
 
 def _render_status_event(event: dict[str, Any]) -> str | None:
@@ -32,10 +56,58 @@ def render_event_text(event: dict[str, Any]) -> str | None:
         return _render_status_event(event)
     if event_type == "permission_request":
         return _render_permission_event(event)
+    if event_type == "notice":
+        text = str(event.get("text") or "").strip()
+        return f"[notice] {text}" if text else None
     if event_type == "error":
         message_text = str(event.get("message") or "Unknown error")
         return f"[error] {message_text}" if message_text else None
     return None
+
+
+def describe_error(exc: BaseException) -> str:
+    """Readable text for an ACP failure, including the detail a JSON-RPC error carries."""
+    message = str(exc).strip() or type(exc).__name__
+    code = getattr(exc, "code", None)
+    if not isinstance(code, int):
+        return message
+    data = getattr(exc, "data", None)
+    detail = data.get("details") or data.get("message") if isinstance(data, dict) else data
+    text = f"{message} (code {code})"
+    if isinstance(detail, str) and detail.strip() and detail.strip() != message:
+        text = f"{text}: {detail.strip()}"
+    return text
+
+
+def stop_reason_text(stop_reason: object) -> str | None:
+    """Line for the tool result when the turn did not end normally."""
+    reason = str(stop_reason or "")
+    known = _STOP_REASONS.get(reason)
+    return f"[stop_reason] {reason}: {known[0]}." if known else None
+
+
+def stop_reason_notice(stop_reason: object, locale: str) -> str:
+    """Line for the chat when the turn did not end normally. Empty for a normal end."""
+    known = _STOP_REASONS.get(str(stop_reason or ""))
+    if known is None:
+        return ""
+    if _chinese(locale):
+        return f"[{known[1]}.]"
+    english = known[0]
+    return f"[{english[0].upper()}{english[1:]}.]"
+
+
+def error_notice(message: str, locale: str) -> str:
+    """A failure, marked so it cannot be read as the external agent's reply."""
+    label = "外部智能体出错" if _chinese(locale) else "External agent error"
+    return f"[{label}] {message}"
+
+
+def blocked_notice(title: str, locale: str) -> str:
+    """A request the safety policy denied without asking."""
+    if _chinese(locale):
+        return f"[已拦截] {title}: 安全策略已自动拒绝该操作."
+    return f"[Blocked] {title}: denied automatically by the safety policy."
 
 
 def format_permission_required(suspended: Any) -> str:
@@ -74,6 +146,8 @@ def format_final_response(
 
 def _render_permission_event(event: dict[str, Any]) -> str:
     title = str(event.get("title") or event.get("reason") or "permission request")
+    if event.get("blocked"):
+        return f"[permission_denied] {title}\nDenied automatically by the safety policy. No response is needed."
     options = event.get("options") or []
     rendered: list[str] = []
     for opt in options:
