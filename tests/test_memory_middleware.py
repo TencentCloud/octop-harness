@@ -189,8 +189,8 @@ class TestMemoryMiddleware:
         final_ai = AIMessage(content="Beijing is sunny, 22°C.")
         runtime = _make_runtime(thread_id="weather-thread")
 
-        mw.before_model(_make_state([user]), runtime)
-        mw.after_model(_make_state([user, intermediate_ai, tool_result, final_ai]), runtime)
+        update = mw.before_model(_make_state([user]), runtime) or {}
+        mw.after_model({**update, "messages": [user, intermediate_ai, tool_result, final_ai]}, runtime)
 
         assert service.wait_for_capture()
         call = service.capture_calls[0]
@@ -210,8 +210,8 @@ class TestMemoryMiddleware:
         a = AIMessage(content="Combined reply")
         runtime = _make_runtime(thread_id="multi-human")
 
-        mw.before_model(_make_state([u1]), runtime)
-        mw.after_model(_make_state([u1, u2, a]), runtime)
+        update = mw.before_model(_make_state([u1]), runtime) or {}
+        mw.after_model({**update, "messages": [u1, u2, a]}, runtime)
 
         assert service.wait_for_capture()
         call = service.capture_calls[0]
@@ -233,8 +233,8 @@ class TestMemoryMiddleware:
         tool_msg = ToolMessage(content="result", tool_call_id="c1")
         runtime = _make_runtime(thread_id="tool-only")
 
-        mw.before_model(_make_state([prior_user]), runtime)
-        mw.after_model(_make_state([prior_user, ai_with_call, tool_msg]), runtime)
+        update = mw.before_model(_make_state([prior_user]), runtime) or {}
+        mw.after_model({**update, "messages": [prior_user, ai_with_call, tool_msg]}, runtime)
 
         time.sleep(0.05)
         assert service.capture_calls == []
@@ -261,14 +261,14 @@ class TestToolTurnUserCapture:
         runtime = _make_runtime(thread_id="tool-turn")
 
         # Step 1: prompt in, model only emits tool_calls -> nothing captured yet.
-        mw.before_model(_make_state([user]), runtime)
-        mw.after_model(_make_state([user, ai_call, tool]), runtime)
+        update = mw.before_model(_make_state([user]), runtime) or {}
+        mw.after_model({**update, "messages": [user, ai_call, tool]}, runtime)
         time.sleep(0.05)
         assert service.capture_calls == []
 
         # Step 2: tool result is at cursor-1, final reply arrives.
-        mw.before_model(_make_state([user, ai_call, tool]), runtime)
-        mw.after_model(_make_state([user, ai_call, tool, final]), runtime)
+        update = mw.before_model(_make_state([user, ai_call, tool]), runtime) or {}
+        mw.after_model({**update, "messages": [user, ai_call, tool, final]}, runtime)
 
         assert service.wait_for_capture()
         assert len(service.capture_calls) == 1
@@ -326,10 +326,10 @@ class TestToolTurnUserCapture:
         final = AIMessage(content="部署好了")
         runtime = _make_runtime(thread_id="jsonl-dup")
 
-        mw.before_model(_make_state([user]), runtime)
-        mw.after_model(_make_state([user, ai_call, tool]), runtime)
-        mw.before_model(_make_state([user, ai_call, tool]), runtime)
-        mw.after_model(_make_state([user, ai_call, tool, final]), runtime)
+        update = mw.before_model(_make_state([user]), runtime) or {}
+        mw.after_model({**update, "messages": [user, ai_call, tool]}, runtime)
+        update = mw.before_model(_make_state([user, ai_call, tool]), runtime) or {}
+        mw.after_model({**update, "messages": [user, ai_call, tool, final]}, runtime)
 
         lines = [
             json.loads(line)
@@ -958,3 +958,42 @@ class TestSharedStoreCoalescing:
             assert len(calls) == 3
         finally:
             mw.shutdown()
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["interleaved", "checkpoint-resume"])
+def test_memory_step_cursor_follows_graph_state(service: _SpyService, resume: bool) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    def create() -> MemoryMiddleware:
+        return MemoryMiddleware(service=service, jsonl_enabled=False, recall_inject_enabled=False)  # type: ignore[arg-type]
+
+    mw = create()
+    a, b = _make_runtime("a"), _make_runtime("b")
+    first = _make_state([HumanMessage("A")])
+    second = _make_state([HumanMessage("old"), AIMessage("old reply"), HumanMessage("B")])
+    if not resume:
+        first.update(mw.before_model(first, a) or {})
+    second.update(mw.before_model(second, b) or {})
+    if resume:
+        # A fresh middleware gets only the state saved before the failed model call.
+        mw = create()
+    else:
+        first["messages"].append(AIMessage("reply A"))
+        mw.after_model(first, a)
+    second["messages"].append(AIMessage("reply B"))
+    mw.after_model(second, b)
+    with mw.pause_background():
+        captured = sorted((c["thread_id"], c["user"], c["assistant"]) for c in service.capture_calls)
+    expected = [("b", "B", "reply B")]
+    if not resume:
+        expected.insert(0, ("a", "A", "reply A"))
+    assert captured == expected
+
+
+def test_legacy_checkpoint_does_not_replay_old_prompts(mw: MemoryMiddleware, service: _SpyService) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    state = _make_state([HumanMessage("old"), AIMessage("old reply"), HumanMessage("new"), AIMessage("answer")])
+    mw.after_model(state, _make_runtime())
+    with mw.pause_background():
+        assert [(c["user"], c["assistant"]) for c in service.capture_calls] == [("new", "answer")]
