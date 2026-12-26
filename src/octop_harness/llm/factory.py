@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -759,7 +760,9 @@ def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
             supported: set[str] = getattr(self, "_harness_supported_input", set()) or {"text", "image"}
             if "image" not in supported:
                 _strip_unsupported_content_types(messages_out)
-            payload["messages"] = _coalesce_system_messages(messages_out)
+            # Match ChatOpenAI's developer-role rewrite for o-series models.
+            role = "developer" if re.match(r"^o\d", self.model_name or "") else "system"
+            payload["messages"] = _coalesce_system_messages(messages_out, role=role)
             source_messages = _source_messages_for_payload(input_, kwargs, self._convert_input)
             if not source_messages:
                 return payload
@@ -794,6 +797,8 @@ def _merge_system_contents(messages: list[Any]) -> str | list[Any]:
                 parts.append(content)
         elif isinstance(content, list):
             parts.extend(content)
+        else:
+            raise ValueError("Expected string or list for system/developer content")
     if all(isinstance(part, str) for part in parts):
         return "\n\n".join(parts)
     blocks: list[Any] = []
@@ -805,7 +810,7 @@ def _merge_system_contents(messages: list[Any]) -> str | list[Any]:
     return blocks
 
 
-def _coalesce_system_messages(messages: list[Any]) -> list[Any]:
+def _coalesce_system_messages(messages: list[Any], *, role: str = "system") -> list[Any]:
     """Move every system/developer message into a single entry at index 0.
 
     Strict Jinja chat templates (for example Qwen served with ``llama.cpp --jinja``)
@@ -819,7 +824,7 @@ def _coalesce_system_messages(messages: list[Any]) -> list[Any]:
     if len(systems) == 1 and messages and messages[0] is systems[0]:
         return messages
     rest = [message for message in messages if not _is_system_role_message(message)]
-    merged = {**systems[0], "content": _merge_system_contents(systems)}
+    merged = {**systems[0], "role": role, "content": _merge_system_contents(systems)}
     return [merged, *rest]
 
 

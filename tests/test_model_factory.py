@@ -1104,3 +1104,27 @@ class TestChatCompletionsSystemCoalescing:
         assert payload["messages"][0]["content"] == "Agent prompt.\n\nDispatch prompt."
         assert payload["messages"][1]["role"] == "user"
         assert payload["messages"][1]["content"] == "hello"
+
+    @pytest.mark.parametrize(("model", "role"), [("qwen", "system"), ("o3-mini", "developer")])
+    def test_developer_first_payload(self, model: str, role: str) -> None:
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        provider = ProviderConfig(
+            id="example", base_url="https://api.example.com/v1", api_key="sk-x", protocol="openai"
+        )
+        instance = build_chat_model(provider, ModelConfig(id=model))
+        payload = instance._get_request_payload(
+            [
+                SystemMessage(content="first", additional_kwargs={"__openai_role__": "developer"}),
+                HumanMessage(content="hi"),
+                SystemMessage(content="second"),
+            ]
+        )
+        assert payload["messages"] == [
+            {"role": role, "content": "first\n\nsecond"},
+            {"role": "user", "content": "hi"},
+        ]
+
+    def test_invalid_system_content_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="system/developer"):
+            _coalesce_system_messages([{"role": "user", "content": "hi"}, {"role": "system", "content": {"x": 1}}])
