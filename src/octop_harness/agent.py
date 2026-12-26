@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -24,7 +25,7 @@ from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
 from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES, BackendWorkspace
 from octop_harness.builtin.tools import browser_use, web_fetch
 from octop_harness.builtin.tools.ask_user import ASK_USER_TOOL_NAME, ask_user_question
-from octop_harness.builtin.tools.current_time import CurrentTimeTool
+from octop_harness.builtin.tools.current_time import CurrentTimeTool, turn_time_reference
 from octop_harness.builtin.tools.desktop_screenshot import build_desktop_screenshot_tool
 from octop_harness.builtin.tools.env_file import build_env_file_tools
 from octop_harness.builtin.tools.media_generation import build_media_generation_tools
@@ -45,6 +46,9 @@ from octop_harness.memory.policy import (
 from octop_harness.middleware.bootstrap import BootstrapMiddleware, bootstrap_marker_exists
 from octop_harness.middleware.checkpoint_ts import CheckpointTsMiddleware
 from octop_harness.middleware.context_usage import ContextUsageMiddleware
+from octop_harness.middleware.current_time import TURN_TIME_KEY, CurrentTimeContextMiddleware
+from octop_harness.middleware.file_capture import FileCaptureMiddleware
+from octop_harness.middleware.file_changes import FileChangeTracker
 from octop_harness.middleware.mcp_tool_error import McpToolErrorMiddleware
 from octop_harness.middleware.mcp_tools import MCPToolMiddleware
 from octop_harness.middleware.media_offload import MediaOffloadMiddleware
@@ -75,6 +79,7 @@ except ImportError:  # pragma: no cover - dependency is listed; defensive
     _AsyncSqliteSaver = None  # type: ignore[assignment, misc]
 
 if TYPE_CHECKING:
+    from deepagents import CompiledSubAgent, SubAgent
     from deepagents.backends.protocol import BackendProtocol
     from langchain_core.messages import BaseMessage
     from langgraph.types import Durability
@@ -96,6 +101,18 @@ def _tool_name_of(tool: Any) -> str:
         if isinstance(raw, str):
             return raw
     return ""
+
+
+def _config_thread_id(config: dict[str, Any]) -> str:
+    """Thread id as the graph actually received it.
+
+    ``ChatRequest.to_runnable_config`` lets ``configurable["thread_id"]``
+    override the request field, and the file-change middleware keys captures
+    off the graph config — window open/drain must use the same key.
+    """
+    configurable = (config.get("configurable") or {}) if isinstance(config, dict) else {}
+    thread_id = configurable.get("thread_id") if isinstance(configurable, dict) else None
+    return str(thread_id) if isinstance(thread_id, str) and thread_id else ""
 
 
 _SUMMARIZATION_FACTORY_LOCK = threading.Lock()
@@ -220,6 +237,12 @@ class HarnessAgent:
         self.on_bootstrap_complete: Callable[[], None] | None = None
         self._context_usage_mw: ContextUsageMiddleware | None = None
         self._summarization_mw: Any | None = None
+        self._file_changes = FileChangeTracker()
+        self._file_change_scope_alias: dict[str, str] = {}
+        # One capture middleware shared by the parent chain and every
+        # subagent spec: subagents do not inherit the parent middleware
+        # chain, so the instance is attached to each spec explicitly.
+        self._file_capture = FileCaptureMiddleware(self._workspace, self._file_changes)
 
         self._init_graph()
         self._init_protocols()
@@ -276,6 +299,81 @@ class HarnessAgent:
         if middleware is None:
             return None
         return middleware.maintenance_status()
+
+    def pop_file_changes(self, thread_id: str) -> list[dict[str, Any]]:
+        """Drain file write checkpoints captured for one turn.
+
+        The host drains this at each turn end and persists the before/after
+        snapshots so it can offer per-turn diffs and rewind. Each item is
+        ``{"path", "before", "after"}`` with ``None`` meaning absent.
+        ``thread_id`` names the invocation whose writes to drain — concurrent
+        invocations with distinct thread ids never share a drain window, and
+        at most one turn may be in flight per thread.
+
+        Captures cover filesystem tool writes from the parent agent and its
+        subagents (the capture middleware rides both chains, and subagent
+        writes inherit the parent thread's scope). Capture windows are opened
+        by ``call``/``stream``/``stream_events``/``resume_hitl``;
+        protocol-level HTTP entry points that bypass those methods record
+        into the scopeless window, which only the tracker's retention caps
+        bound.
+        """
+        scope = self._capture_scope_for(thread_id)
+        self._file_change_scope_alias.pop(thread_id or "", None)
+        return [{"path": c.path, "before": c.before, "after": c.after} for c in self._file_changes.drain(scope)]
+
+    def discard_file_changes(self, thread_id: str) -> None:
+        """Drop undrained file-change captures for one turn's scope.
+
+        Hosts should call this when a turn ends without draining (failed or
+        cancelled turns) so its writes never merge into the next turn's
+        window. Use :meth:`discard_all_file_changes` for teardown.
+        """
+        tracker = getattr(self, "_file_changes", None)
+        if tracker is None:
+            # A minimally constructed agent (no __init__) has nothing captured.
+            return
+        scope = self._capture_scope_for(thread_id)
+        self._file_change_scope_alias.pop(thread_id, None)
+        tracker.discard(scope)
+
+    def discard_all_file_changes(self) -> None:
+        """Drop every undrained capture across all scopes (teardown)."""
+        tracker = getattr(self, "_file_changes", None)
+        if tracker is not None:
+            tracker.discard(None)
+
+    def _capture_scope_for(self, thread_id: str) -> str:
+        """Map a host thread id onto the scope its captures actually used.
+
+        ``ChatRequest.to_runnable_config`` lets ``configurable["thread_id"]``
+        override the request field, and the capture middleware keys off the
+        graph config; the alias recorded at window open keeps drain/discard
+        addressing the same scope even after such an override.
+        """
+        alias = getattr(self, "_file_change_scope_alias", None)
+        if not isinstance(alias, dict):
+            return thread_id or ""
+        resolved: str = alias.get(thread_id or "", thread_id or "")
+        return resolved
+
+    def _start_file_change_window(self, thread_id: str, capture_scope: str) -> None:
+        """Open a fresh capture window: drop the previous turn's leftovers.
+
+        Hosts that drain at turn end lose nothing; hosts that never drain
+        keep at most one turn of snapshots per thread instead of accumulating
+        them for the agent's lifetime. Assumes at most one in-flight turn per
+        thread — hosts that allow concurrent same-thread turns must serialize
+        before draining.
+        """
+        alias = getattr(self, "_file_change_scope_alias", None)
+        if alias is None:
+            return
+        previous = alias.get(thread_id or "")
+        alias[thread_id or ""] = capture_scope or ""
+        if previous is not None and previous != (capture_scope or ""):
+            self._file_changes.discard(previous)
+        self._file_changes.discard(capture_scope or "")
 
     @property
     def checkpointer(self) -> Any:
@@ -439,6 +537,8 @@ class HarnessAgent:
     def clear_thread_model(self, thread_id: str) -> None:
         self._thread_models.pop(thread_id, None)
 
+    _CANCEL_DRAIN_TIMEOUT_S: float = 5.0
+
     async def _iter_until_cancelled(
         self,
         source: AsyncIterator[Any],
@@ -463,20 +563,16 @@ class HarnessAgent:
                 except BaseException:
                     next_task.cancel()
                     cancel_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
                     raise
 
                 if cancel_event.is_set():
                     next_task.cancel()
-                    with contextlib.suppress(
-                        asyncio.CancelledError,
-                        StopAsyncIteration,
-                        Exception,
-                    ):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     cancel_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
@@ -492,8 +588,8 @@ class HarnessAgent:
         finally:
             close = getattr(it, "aclose", None)
             if close is not None:
-                with contextlib.suppress(Exception):
-                    await close()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(close(), timeout=self._CANCEL_DRAIN_TIMEOUT_S)
 
     async def call(
         self,
@@ -510,6 +606,7 @@ class HarnessAgent:
 
         async def _call(prepared: ChatRequest) -> dict[str, Any]:
             messages, config, proto = self._prepare_call(prepared, protocol)
+            self._start_file_change_window(prepared.thread_id or "", _config_thread_id(config))
             with session_header_scope(prepared.thread_id):
                 if durability is not None:
                     return await proto.call(messages, config, durability=durability)
@@ -541,13 +638,22 @@ class HarnessAgent:
         ctx = build_runtime_ctx(self, req)
 
         async def _stream(prepared: ChatRequest) -> AsyncGenerator[Any, None]:
-            messages, config, proto = self._prepare_call(prepared, protocol)
+            if kwargs.get("resume_checkpoint") is not None:
+                proto = self._get_protocol(protocol)
+                if proto.name != "langgraph" or prepared.messages:
+                    raise ValueError("A model resume requires LangGraph and no new messages")
+                messages: list[Any] = []
+                config = prepared.to_runnable_config()
+                self._stamp_turn_time(config)
+            else:
+                messages, config, proto = self._prepare_call(prepared, protocol)
             thread_id = prepared.thread_id or ""
             cancel_event = asyncio.Event()
             if thread_id:
                 self._cancel_events[thread_id] = cancel_event
                 self._hitl_resume_configs.pop(thread_id, None)
             try:
+                self._start_file_change_window(prepared.thread_id or "", _config_thread_id(config))
                 with session_header_scope(prepared.thread_id):
                     async with contextlib.aclosing(
                         self._iter_until_cancelled(
@@ -563,7 +669,7 @@ class HarnessAgent:
                                 }
                             yield chunk
             finally:
-                if thread_id:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
                     self._cancel_events.pop(thread_id, None)
 
         from octop_harness.observability.logging import logging_scope
@@ -606,15 +712,37 @@ class HarnessAgent:
             raise ValueError(msg)
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
+        self._stamp_turn_time(config)
         paused = False
         options = {"durability": durability} if durability is not None else {}
         async with self._invocation():
-            with session_header_scope(thread_id):
-                async with contextlib.aclosing(resume_stream(thread_id, decisions, config, **options)) as chunks:
-                    async for chunk in chunks:
-                        if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
-                            paused = True
-                        yield chunk
+            # A resumed HITL turn continues its original capture window —
+            # its earlier writes' checkpoints are still pending and must not
+            # be dropped. resume_stream forces configurable["thread_id"] to
+            # the resumed id, so migrate captures recorded under the paused
+            # turn's (possibly overridden) scope.
+            previous_scope = self._capture_scope_for(thread_id)
+            if previous_scope and previous_scope != thread_id:
+                self._file_changes.rebind_scope(previous_scope, thread_id)
+                self._file_change_scope_alias[thread_id] = thread_id
+            cancel_event = asyncio.Event()
+            if thread_id:
+                self._cancel_events[thread_id] = cancel_event
+            try:
+                with session_header_scope(thread_id):
+                    async with contextlib.aclosing(
+                        self._iter_until_cancelled(
+                            resume_stream(thread_id, decisions, config, **options),
+                            cancel_event,
+                        )
+                    ) as chunks:
+                        async for chunk in chunks:
+                            if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
+                                paused = True
+                            yield chunk
+            finally:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
+                    self._cancel_events.pop(thread_id, None)
         if not paused:
             self._hitl_resume_configs.pop(thread_id, None)
 
@@ -638,7 +766,9 @@ class HarnessAgent:
         ``/reset``) are **not** intercepted.  Callers that need slash handling
         should use ``stream`` instead, or pre-process the input themselves.
         """
-        messages, config, proto = self._prepare_call(request, protocol)
+        req = ChatRequest.coerce(request)
+        messages, config, proto = self._prepare_call(req, protocol)
+        self._start_file_change_window(req.thread_id or "", _config_thread_id(config))
         return await proto.stream_events(messages, config, **kwargs)
 
     async def aget_history(
@@ -788,6 +918,9 @@ class HarnessAgent:
             fallback for a privacy/retention operation.
         """
         cp = self._checkpointer_instance
+        # Captured write snapshots are per-thread in-memory data; a deleted
+        # thread's file contents must not outlive the deletion request.
+        self.discard_file_changes(thread_id)
         if not cp:
             logger.warning(
                 "adelete_thread: checkpointer unavailable; no checkpoint data to delete for thread %r",
@@ -1091,6 +1224,8 @@ class HarnessAgent:
         if self._defer_close_while_busy():
             return
         self._hitl_resume_configs.clear()
+        self._file_change_scope_alias.clear()
+        self.discard_all_file_changes()
         self._close_acp_sessions()
         if self._owns_model_factory:
             self._model_factory.close()
@@ -1110,6 +1245,8 @@ class HarnessAgent:
         if self._defer_close_while_busy():
             return
         self._hitl_resume_configs.clear()
+        self._file_change_scope_alias.clear()
+        self.discard_all_file_changes()
         await self._aclose_acp_sessions()
         if self._owns_model_factory:
             await self._model_factory.aclose()
@@ -1238,6 +1375,10 @@ class HarnessAgent:
         ``root_dir``, present it as a rootfs-absolute path so it matches
         the virtual ``/`` file tools use.
         """
+        guest_workspace = getattr(self._backend, "sandbox_workspace_dir", None)
+        if isinstance(guest_workspace, str):
+            return Path(guest_workspace)
+
         configured = Path(self._config.workspace_dir)
         text = configured.as_posix().replace("\\", "/").strip()
         if text == "/" or text.startswith("/.octop/"):
@@ -1486,7 +1627,12 @@ class HarnessAgent:
             build_send_file_to_user_tool(self._workspace),
             *build_env_file_tools(self._workspace),
         ]
-        tools.extend(load_web_search_tools(cfg.web_search_tools))
+        tools.extend(
+            load_web_search_tools(
+                cfg.web_search_tools,
+                kimi_region=cfg.kimi_search_region,
+            )
+        )
         if self._ask_user_active():
             tools.append(ask_user_question)
         if cfg.media_generation is not None and cfg.media_generation.has_api_key():
@@ -1561,10 +1707,11 @@ class HarnessAgent:
 
         Order: bootstrap (front-loaded) → router → model_settings → session_header →
         skill_filter → mcp_tool_error → tool_guard → filesystem_guard (outside-root
-        soft-fail; deny rules when permissions + execution backend) → mcp_tools →
+        soft-fail; deny rules when permissions + execution backend) → file_capture
+        (write snapshots; also attached to every subagent spec) → mcp_tools →
         retry → pii → media_offload → checkpoint_ts → memory → user middleware → team →
-        conversation_mode → tools_filter → decision (only when enabled) → tool search →
-        task tool ordering → refusal passthrough → context_usage.
+        conversation_mode → decision (only when enabled) → tools_filter → tool search →
+        task tool ordering → turn time → refusal passthrough → context_usage.
 
         ``RefusalPassthroughMiddleware`` replaces deepagents' tail
         ``ModelRefusalMiddleware`` by name, so it runs innermost regardless of
@@ -1607,7 +1754,11 @@ class HarnessAgent:
             FilesystemGuardMiddleware(
                 fs_permissions,
                 root_dir=root_dir,
-                workspace_dir=cfg.workspace_dir,
+                workspace_dir=(
+                    self._agent_visible_workspace_dir()
+                    if isinstance(getattr(self._backend, "sandbox_workspace_dir", None), str)
+                    else cfg.workspace_dir
+                ),
                 workspace=self._workspace,
                 protect_user_memory=manual_documents_locked(
                     memory_enabled=cfg.memory_enabled,
@@ -1615,11 +1766,14 @@ class HarnessAgent:
                 ),
             )
         )
+        # Placed right after the guard so capture sees the guard's request
+        # rewrites (relative-path resolution, legacy Windows paths).
+        chain.append(self._file_capture)
 
-        if cfg.mcp_server_configs:
+        if cfg.mcp_server_configs or self._mcp_tool_name_set:
             chain.append(
                 MCPToolMiddleware(
-                    server_names=frozenset(cfg.mcp_server_configs),
+                    server_names=cfg.mcp_server_configs,
                     mcp_tool_names=self._mcp_tool_name_set,
                     default_servers=cfg.mcp_default_servers,
                 )
@@ -1685,7 +1839,6 @@ class HarnessAgent:
         from octop_harness.middleware.conversation_mode import ConversationModeMiddleware
 
         chain.append(ConversationModeMiddleware())
-        chain.append(ToolsFilterMiddleware(config=cfg))
 
         from octop_harness.decision import decision_active
 
@@ -1699,8 +1852,12 @@ class HarnessAgent:
                     team=self._team_manager,
                     language=cfg.language,
                     skills_rendered_late=True,
+                    mcp_server_configs=cfg.mcp_server_configs,
+                    mcp_tool_names=self._mcp_tool_name_set,
                 )
             )
+
+        chain.append(ToolsFilterMiddleware(config=cfg))
 
         # Search only the final model-visible tool set. In particular, this
         # must run after MCP and user filtering so hidden tools cannot leak
@@ -1714,6 +1871,7 @@ class HarnessAgent:
         if cfg.task_tool_last:
             chain.append(TaskToolLastMiddleware())
 
+        chain.append(CurrentTimeContextMiddleware(language=cfg.language))
         chain.append(RefusalPassthroughMiddleware())
 
         # The refusal slot forwards the fully assembled outbound request for capture.
@@ -1738,6 +1896,8 @@ class HarnessAgent:
                 media_tools.add("generate_image")
             if cfg.media_generation.has_video_provider():
                 media_tools.add("generate_video")
+            if cfg.media_generation.has_three_d_provider():
+                media_tools.add("generate_3d")
             deferred_tools = deferred_tools | media_tools
         if not (deferred_tools or cfg.defer_mcp_tools) or cfg.tool_search_mode == "eager":
             return None
@@ -1788,9 +1948,9 @@ class HarnessAgent:
         from octop_harness.subagents.loader import load_subagents_from_workspace, merge_subagents
 
         cfg = self._config
-        config_specs = list(cfg.subagents or [])
+        config_specs = list(cfg.subagents or ())
         if not cfg.subagents_auto_load:
-            return [dict(spec) for spec in config_specs]
+            return self._attach_subagent_file_capture(config_specs)
         loaded = load_subagents_from_workspace(
             self._workspace,
             subagents_path=cfg.subagents_path,
@@ -1824,7 +1984,24 @@ class HarnessAgent:
             # so an ``ask_user_question`` call there can never reach a human.
             # Hide it instead of letting them burn a turn on the fallback.
             spec["tools"] = [t for t in spec["tools"] if _tool_name_of(t) != ASK_USER_TOOL_NAME]
-        return specs
+        return self._attach_subagent_file_capture(specs)
+
+    def _attach_subagent_file_capture(self, specs: Sequence[Any]) -> list[dict[str, Any]]:
+        """Attach the shared file-capture middleware to every subagent spec.
+
+        Subagent graphs run without the parent's middleware chain, so the
+        capture middleware must ride on the spec itself. Writes then land in
+        the parent invocation's drain window because the task tool's config
+        inherits the parent ``configurable``. The middleware list is copied,
+        never the caller's, so repeated resolutions stay idempotent.
+        """
+        attached: list[dict[str, Any]] = []
+        for spec in specs:
+            middleware = list(spec.get("middleware") or ())
+            if self._file_capture not in middleware:
+                middleware.append(self._file_capture)
+            attached.append({**spec, "middleware": middleware})
+        return attached
 
     def _build_graph(
         self,
@@ -1873,13 +2050,13 @@ class HarnessAgent:
         )
         if cfg.media_generation is None:
             directive += (
-                " Image and video generation tools are not configured in this runtime. "
+                " Image, video, and 3D generation tools are not configured in this runtime. "
                 "If the user asks for generated media, state that configuration is required; "
                 "do not claim that media was generated."
             )
         elif not cfg.media_generation.has_api_key():
             directive += (
-                " Image and video generation tools are unavailable because media-provider "
+                " Image, video, and 3D generation tools are unavailable because media-provider "
                 "credentials are missing. If the user asks for generated media, ask them to "
                 "configure credentials in the host application; do not retry or claim success."
             )
@@ -1899,9 +2076,20 @@ class HarnessAgent:
             + "\n\n"
             + render_slash_skill_prompt(language=cfg.language)
         ).strip()
-        resolved_subagents = self._resolve_subagents(parent_tools=tools)
+        resolved_subagents = cast("list[SubAgent | CompiledSubAgent]", self._resolve_subagents(parent_tools=tools))
         if resolved_subagents:
-            kwargs["subagents"] = resolved_subagents
+            kwargs["subagents"] = [
+                spec
+                if "runnable" in spec
+                else {
+                    **spec,
+                    "middleware": [
+                        *((spec["middleware"] or []) if "middleware" in spec else []),
+                        ToolsFilterMiddleware(config=cfg, turn_only=True),
+                    ],
+                }
+                for spec in resolved_subagents
+            ]
         if skills:
             kwargs["skills"] = skills
         if memory:
@@ -2047,6 +2235,14 @@ class HarnessAgent:
     # Internal: invocation
     # ------------------------------------------------------------------
 
+    def _stamp_turn_time(self, config: dict[str, Any]) -> None:
+        """Snapshot at dispatch or explicit resume, never at agent creation or enqueue."""
+        cfg = self._config
+        if cfg.inject_current_time and not (cfg.managed_runner or "").strip():
+            config["configurable"][TURN_TIME_KEY] = turn_time_reference(cfg.default_timezone, language=cfg.language)
+        else:
+            config["configurable"].pop(TURN_TIME_KEY, None)
+
     def _prepare_call(
         self,
         request: ChatRequest | str | dict[str, Any],
@@ -2057,7 +2253,9 @@ class HarnessAgent:
         Shared by ``call`` / ``stream`` / ``stream_events``.
         """
         req = ChatRequest.coerce(request)
-        return req.normalize_messages(), req.to_runnable_config(), self._get_protocol(protocol)
+        config = req.to_runnable_config()
+        self._stamp_turn_time(config)
+        return req.normalize_messages(), config, self._get_protocol(protocol)
 
     def _get_protocol(self, name: str | None) -> ChatProtocol:
         """Resolve a protocol by name (cached). ``None`` → config default."""
@@ -2078,35 +2276,20 @@ async def _async_close_sqlite_connection(conn: Any) -> None:
 
 
 def _sync_close_sqlite_connection(conn: Any) -> None:
-    """Close an ``aiosqlite.Connection`` synchronously for agent teardown.
+    """Wait for the SQLite worker to close its own connection."""
 
-    ``aiosqlite.Connection.close()`` is async. During pytest teardown (or any
-    sync ``close()`` while an event loop is running) scheduling ``ensure_future``
-    leaves the underlying ``sqlite3.Connection`` open until GC — which trips
-    ``ResourceWarning`` under pytest's strict unraisable hook. Closing the
-    private ``_connection`` first is safe: checkpoint writes are committed per
-    step, and ``close()`` is idempotent.
-    """
-    raw = getattr(conn, "_connection", None)
-    if raw is not None:
-        with contextlib.suppress(Exception):
-            raw.close()
-    stop_fn = getattr(conn, "stop", None)
-    if callable(stop_fn):
-        with contextlib.suppress(Exception):
-            fut = stop_fn()
-            if fut is not None:
-                try:
-                    asyncio.get_running_loop()
-                except RuntimeError:
-                    with contextlib.suppress(Exception):
-                        asyncio.run(fut)
-    if raw is None:
+    def close() -> None:
+        asyncio.run(conn.close())
+
+    with contextlib.suppress(*DEFENSIVE_OP_ERRORS):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            with contextlib.suppress(Exception):
-                asyncio.run(conn.close())
+            close()
+        else:
+            # Keep the loop receiving the worker callbacks alive through shutdown.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(close).result()
 
 
 def _build_async_sqlite_saver(conn: Any) -> Any:

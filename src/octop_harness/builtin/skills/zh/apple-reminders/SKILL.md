@@ -4,8 +4,7 @@ description: |
   通过 remindctl 在 macOS 上管理 Apple Reminders——列出、添加、编辑、完成、
   删除同步到 iPhone/iPad 的待办事项。在提及"提醒"、"Reminders app"、
   需要手机同步的"提醒我"或添加带截止日期的个人待办事项时触发。macOS only。
-  当用户需要代理内部提醒（使用 memory_store 或外部
-  调度）或日历事件时跳过。
+  用户需要聊天内的定时提醒或日历事件时跳过。
 version: 1.0.0
 author: Octop
 license: MIT
@@ -27,15 +26,6 @@ prerequisites:
 ---
 
 # Apple Reminders
-
-## Harness-agent 工具
-
-| 概念 | 工具 |
-|---------|------|
-| Shell / brew / remindctl | `execute` |
-| 记忆（仅代理笔记，无手机同步） | `memory_store`, `memory_recall` |
-
-内置技能路径：`/_builtin_skills/apple-reminders/`。
 
 使用 `remindctl` 从终端管理 Apple Reminders。任务通过 iCloud 在所有 Apple 设备间同步。
 
@@ -98,7 +88,7 @@ remindctl list
 
 ## 何时不使用
 
-- **仅代理的"稍后提醒我"** 无手机同步 → `memory_store` 或要求用户设置 OS cron/外部调度器
+- **仅在聊天中提醒** → 使用可用的定时任务功能。若无法定时发送，向用户说明。
 - 日历事件 → Apple Calendar 或 Google Calendar
 - 项目任务管理 → GitHub Issues、Notion 等
 - 如果用户说"提醒我"但意思是聊天内提示 → 先澄清
@@ -191,7 +181,7 @@ remindctl today --quiet      # 仅计数
 
 ## 规则
 
-1. **"提醒我"**——澄清：Apple Reminders（同步到手机）vs `memory_store`/外部调度
+1. 用户只说“提醒我”且渠道不明确时，先确认要同步到 Apple 提醒事项还是在聊天中定时提醒。
 2. 在创建之前始终确认提醒内容和截止日期
 3. 当 `remindctl` 失败或会话中首次使用时，运行引导部分
 4. 编程解析时使用 `--json`

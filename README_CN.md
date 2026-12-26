@@ -83,6 +83,7 @@
 
 - `HarnessAgentManager` —— 持有 Agent 注册表，可在单个进程中创建、列举与流式调用多个 Agent。
 - `HarnessAgent` —— 提供 `call`、`stream`、`stream_events`、`aget_history` 与 `cancel`。
+- 主对话默认附带本轮开始的日期、星期、时分和时区。使用 `default_timezone` 或系统本地时区，工具调用期间保持一致，显式恢复任务时刷新。时间说明只随请求发送，不写入历史。设置 `HarnessAgentConfig(inject_current_time=False)` 可关闭说明并保留 `current_time` 工具。
 - 通过 LangGraph `AsyncSqliteSaver`（或 octop-memory 检查点）实现可恢复对话。
 
 
@@ -104,10 +105,11 @@
 - 自动召回在每轮首次调用模型前冻结，以带 source/role 标记的历史引用追加在当前用户原文和附件之后，让公共请求前缀尽可能延伸到完整用户输入。系统规则禁止把引用里的旧问题当成新请求；系统提示在各轮保持稳定，工具续跑和后续轮次复用历史快照，不刷新先前的召回。checkpoint 精确重放已有 v1 快照，聊天历史和记忆采集仍保留用户原文。
 - 排查召回时，将 `octop_harness.middleware.memory` 日志级别设为 DEBUG。`recall_inject` 会记录 `query_chars` 和 `query_sha256`：对实际传入 recall 的完整查询去除首尾空白后，以 UTF-8 计算 SHA-256，取前 16 位十六进制字符。按同样方法计算疑似查询的指纹即可检索、对账；长查询不会在计算前被截断，日志不输出查询原文。
 - `HarnessAgentConfig(memory_recall_inject_enabled=False)` 可关闭新的自动召回，保留记忆工具和旧回合快照的精确重放。
+- 通过 `HarnessAgentConfig(middleware=[...])` 注册的宿主中间件位于 `MemoryMiddleware` 之后，可在 `before_model` 中调用 `octop_harness.middleware.get_recall_candidates(message)`，以只读形式获取本轮私有自动召回的 `RecallCandidate` 元组（含 `atom_id`、1-based `rank`、`layer`、`role_hint`、`timestamp_iso`），便于宿主在外挂共享知识源时做同源去重与预算控制。本轮召回为空时返回 `()`，未启用自动召回、旧版快照或消息被改写失效时返回 `None`。注意应在 `before_model` 而非 `wrap_model_call` 中读取，因为 `MemoryMiddleware` 会在 `wrap_model_call` 重放并剥离私有快照元数据。
 
 - 对话经采集策略过滤后记录为 **L0 原始事件**，再异步蒸馏为 **L2 原子**（`AtomCard`）与 **L3 实体页**。系统运行报错不进入记忆，正常排障经验和用户明确记忆请求仍可保存。
 - 模型重试耗尽后抛出异常；重试范围沿用 LangChain 默认判断，次数与退避参数保持原配置。调用方需处理 `call()` / 流式调用的异常；checkpoint 保留失败任务，不添加合成助手回复。宿主单独展示错误；团队自动失败通知设置 `configurable.octop_memory_capture_exclude=true`，避免诊断信息被采集为记忆。
-- 定时 checkpoint 裁剪只用于 SQLite。PostgreSQL 的 checkpoint 表由多个 agent 和宿主共用。octop-memory 1.0.5 允许宿主在核实线程归属、暂停该线程在所有宿主上的执行、恢复和分叉后，离线裁剪该线程。
+- 定时 checkpoint 裁剪只用于 SQLite。PostgreSQL 的 checkpoint 表由多个 agent 和宿主共用。宿主在核实线程归属、暂停该线程在所有宿主上的执行、恢复和分叉后，可以离线裁剪该线程。
 - 配套 Memory 提供 `acheckpoint_activity(thread_id)` 时，Harness 会在调用、流式执行、HITL 恢复、历史读取和状态更新的完整期间持有活动锁；取消时先等已接受的保存操作结束，拒绝晚到的保存任务；v3 流跨多次拉取保持同一作用域，直到结束或中止。宿主直接使用 `agent.graph` 时，应以 `async with agent.checkpoint_activity(thread_id)` 包住完整读写（包括分叉的源历史读取），也可调用 `octop_harness.memory.checkpoint_activity(checkpointer, thread_id)`。共享这些线程的全部运行实例升级并参与协调后，宿主才能启用 PG 定时裁剪；旧 Memory 保持兼容，但不提供此协调保证。
 - 由 octop-memory 中间件驱动，记忆随工作区一同迁移。
 
@@ -141,7 +143,7 @@
 
 ## 如何使用
 
-当前版本：**1.0.11**。更新内容见[发布说明](CHANGELOG.md)。
+当前版本：**1.0.17**。更新内容见[发布说明](CHANGELOG.md)。
 
 
 
@@ -218,6 +220,12 @@ async for chunk in agent.stream(request):
 ```
 
 
+
+### 模型中断后继续执行
+
+使用 LangGraph 协议时，宿主可在 `request.metadata["octop_turn_id"]` 中设置服务端生成的轮次 ID，并给 `agent.stream` 传入同步回调 `on_model_failure`。回调接收异常和断点摘要。对于可恢复的异常，返回等待秒数，超过本轮预算时返回 `None` 让原异常继续抛出。等待结束后，协议再次核对唯一待执行的模型节点，使用空输入续图，向宿主发送 `turn.retrying` 进度事件。
+
+用户事后手动继续时，宿主重新校验身份与工具权限，沿用原线程，分配新轮次 ID，消息列表传空，`resume_checkpoint` 只能使用服务端保存的断点摘要。审批仍走 `resume_hitl`。本功能需要启用 checkpointer 并保证每个线程同时只有一个执行者。
 
 ## 文档
 

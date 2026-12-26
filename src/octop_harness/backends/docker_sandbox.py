@@ -54,6 +54,12 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends.utils import (
+    SANDBOX_READ_CHUNK_BYTES,
+    sandbox_read_bytes_range,
+    sandbox_read_text_bounded,
+    sandbox_stat_file,
+)
 from octop_harness.runtime_env import load_dotenv_path, parse_env_text, resolve_docker_execute_env
 
 logger = logging.getLogger(__name__)
@@ -834,6 +840,41 @@ class DockerSandbox(BaseSandbox):
             new_string,
             replace_all,
         )
+
+    def _safe_read_chunk_bytes(self) -> int:
+        return max(4096, min(SANDBOX_READ_CHUNK_BYTES, (self._max_output_bytes - 1024) * 3 // 4))
+
+    def stat_file(self, path: str) -> dict[str, Any] | None:
+        """Probe exact byte size, directory flag, and mtime inside the container."""
+        return sandbox_stat_file(self, self._map_path(path))
+
+    async def astat_file(self, path: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.stat_file, path)
+
+    def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        """Read at most *max_bytes* bytes starting at *offset* from a container file."""
+        return sandbox_read_bytes_range(
+            self,
+            self._map_path(path),
+            offset=offset,
+            max_bytes=max_bytes,
+            chunk_bytes=self._safe_read_chunk_bytes(),
+        )
+
+    async def aread_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        return await asyncio.to_thread(lambda: self.read_bytes_range(path, offset=offset, max_bytes=max_bytes))
+
+    def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters from a container file without full-file loads."""
+        return sandbox_read_text_bounded(
+            self,
+            self._map_path(path),
+            limit=limit,
+            chunk_bytes=self._safe_read_chunk_bytes(),
+        )
+
+    async def aread_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        return await asyncio.to_thread(lambda: self.read_text_bounded(path, limit=limit))
 
     def mkdir_path(self, path: str) -> None:
         mapped = self._map_path(path)

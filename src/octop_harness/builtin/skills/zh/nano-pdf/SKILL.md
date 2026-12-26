@@ -21,22 +21,6 @@ metadata:
 
 # nano-pdf
 
-## Harness-agent 工具
-
-本技能从 Octop 移植。使用以下 harness/deepagents 工具：
-
-| 概念 | 工具 |
-|---------|------|
-| Shell | `execute` |
-| 读/写/编辑文件 | `read_file`, `write_file`, `edit_file` |
-| 查找文件/搜索内容 | `glob`, `grep` |
-| 获取 URL | `web_fetch` |
-| 浏览器自动化 | `browser_use` |
-| 子代理工作 | `task` |
-| 记忆 | `memory_store`, `memory_recall`, `memory_search` |
-
-内置技能文件位于 `/_builtin_skills/<name>/`。用户安装的技能位于 `/skills/<name>/`。
-
 使用自然语言指令编辑 PDF。指向页面并描述要更改的内容。
 
 ## 先决条件

@@ -24,22 +24,6 @@ metadata:
 
 # Plan Mode
 
-## Harness-agent tools
-
-This skill was ported from Octop. Use these harness/deepagents tools:
-
-| Concept | Tool |
-|---------|------|
-| Shell | `execute` |
-| Read / write / edit files | `read_file`, `write_file`, `edit_file` |
-| Find files / search content | `glob`, `grep` |
-| Fetch URLs | `web_fetch` |
-| Browser automation | `browser_use` |
-| Subagent work | `task` |
-| Memory | `memory_store`, `memory_recall`, `memory_search` |
-
-Builtin skill files live under `/_builtin_skills/<name>/`. User-installed skills live under `/skills/<name>/`.
-
 Use this skill when the user wants a plan instead of execution.
 
 ## Core behavior

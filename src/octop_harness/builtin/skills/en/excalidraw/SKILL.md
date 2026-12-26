@@ -23,22 +23,6 @@ metadata:
 
 # Excalidraw Diagram Skill
 
-## Harness-agent tools
-
-This skill was ported from Octop. Use these harness/deepagents tools:
-
-| Concept | Tool |
-|---------|------|
-| Shell | `execute` |
-| Read / write / edit files | `read_file`, `write_file`, `edit_file` |
-| Find files / search content | `glob`, `grep` |
-| Fetch URLs | `web_fetch` |
-| Browser automation | `browser_use` |
-| Subagent work | `task` |
-| Memory | `memory_store`, `memory_recall`, `memory_search` |
-
-Builtin skill files live under `/_builtin_skills/<name>/`. User-installed skills live under `/skills/<name>/`.
-
 Create diagrams by writing standard Excalidraw element JSON and saving as `.excalidraw` files. These files can be drag-and-dropped onto [excalidraw.com](https://excalidraw.com) for viewing and editing. No accounts, no API keys, no rendering libraries -- just JSON.
 
 ## When to use

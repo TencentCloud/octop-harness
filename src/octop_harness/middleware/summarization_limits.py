@@ -17,11 +17,28 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain_core.exceptions import ContextOverflowError
+from langchain_core.messages import AIMessage
+
+from octop_harness.context_usage import extract_usage_from_message
 
 logger = logging.getLogger(__name__)
 
+# Guard against stale pre-compaction usage_metadata surviving on a kept
+# AIMessage (e.g. after /compact or a failed post-compaction model call).
+_STALE_USAGE_RATIO = 3
+# Reject implausibly tiny provider usage (e.g. gateways that omit cached
+# prompt tokens) so a broken report cannot suppress compaction.
+_MIN_TRUSTED_USAGE_RATIO = 0.4
+
 SUMMARY_INPUT_TOKEN_LIMIT = 8000
 SUMMARY_INPUT_RETRY_TOKEN_LIMIT = 4000
+# Auto-compact when either line is reached. 80% still protects small windows;
+# 200k stops a 1M window from waiting until ~800k.
+DEFAULT_TRIGGER_FRACTION = 0.80
+DEFAULT_TRIGGER_TOKENS = 200_000
+# After auto-compact, keep 10% of the window but never more than 15k tokens.
+DEFAULT_KEEP_FRACTION = 0.10
+DEFAULT_KEEP_TOKENS = 15_000
 SUMMARY_FALLBACK_KEEP = 20
 SUMMARY_FALLBACK_TEXT = (
     "The earlier conversation was too large to summarize. "
@@ -53,6 +70,8 @@ def harden_summarization_middleware(mw: Any) -> Any:
     """Cap summary input and degrade only when the summary still overflows."""
     _install_cutoff_fallback(mw)
     helper = getattr(mw, "_lc_helper", None)
+    if helper is not None:
+        _install_usage_aware_trigger(helper)
     if helper is not None and getattr(helper, "trim_tokens_to_summarize", None) is None:
         helper.trim_tokens_to_summarize = SUMMARY_INPUT_TOKEN_LIMIT
     if helper is None or getattr(mw, "_octop_summary_fallback", False):
@@ -92,7 +111,8 @@ def _install_cutoff_fallback(mw: Any) -> None:
     Events written by deepagents 0.7.35+ and ``/compact`` also carry
     ``cutoff_message_id``. When that message is still in the list, deepagents
     locates the cutoff by id and returns the exact slice, so the index-based
-    approximation below is skipped.
+    approximation below is skipped. Only discount pre-summary usage when
+    we have a reliable boundary between retained and new messages.
     """
     original = getattr(mw, "_apply_event_to_messages", None)
     if not callable(original) or getattr(mw, "_octop_cutoff_fallback", False):
@@ -115,9 +135,8 @@ def _apply_with_cutoff_fallback(original: Callable[..., list[Any]], messages: An
         return original(messages, event)
     message_list = list(messages)
     cutoff_id = event.get("cutoff_message_id")
-    if cutoff_id and any(getattr(message, "id", None) == cutoff_id for message in message_list):
-        return original(messages, event)
-    if isinstance(cutoff_idx, int) and not isinstance(cutoff_idx, bool) and cutoff_idx > len(message_list):
+    anchored = cutoff_id and any(getattr(message, "id", None) == cutoff_id for message in message_list)
+    if not anchored and type(cutoff_idx) is int and cutoff_idx > len(message_list):
         kept = _recent_messages(message_list, summary_fallback_keep())
         logger.warning(
             "Summarization cutoff_index %d exceeds message count %d; keeping summary plus %d recent messages",
@@ -128,7 +147,31 @@ def _apply_with_cutoff_fallback(original: Callable[..., list[Any]], messages: An
         if not kept:
             return [summary_msg]
         return [summary_msg, *kept]
-    return original(messages, event)
+    effective = original(message_list, event)
+    if anchored or not cutoff_id:
+        _ignore_pre_summary_usage(effective, cutoff_idx, event.get("created_at_index"))
+    return effective
+
+
+def _ignore_pre_summary_usage(effective: list[Any], cutoff: Any, created: Any) -> None:
+    """Keep a retained reply's old window size from triggering another summary.
+
+    LangChain checks the last AI reply as well as the current token estimate.
+    Only mask usage on the effective copy, never on the checkpoint message.
+    """
+    if type(cutoff) is not int or type(created) is not int or not 0 <= cutoff < created:
+        return
+    # The summary occupies slot zero. The number retained stays the same
+    # when deepagents resolves the cutoff by id after a prefix was removed.
+    retained = created - cutoff
+    if retained >= len(effective):
+        return
+    for index in range(len(effective) - 1, 0, -1):
+        message = effective[index]
+        if isinstance(message, AIMessage):
+            if index <= retained and message.usage_metadata:
+                effective[index] = message.model_copy(update={"usage_metadata": None})
+            return
 
 
 def _recent_messages(messages: list[Any], keep: int) -> list[Any]:
@@ -238,6 +281,7 @@ def apply_summarization_policy(middleware: Any, config: Any) -> None:
     helper = getattr(middleware, "_lc_helper", None)
     if helper is None:
         return
+    _install_usage_aware_trigger(helper)
     if getattr(config, "summarization_enabled", True) is False:
         _install_trigger(helper, None)
         if hasattr(middleware, "_truncate_args_trigger"):
@@ -250,13 +294,51 @@ def apply_summarization_policy(middleware: Any, config: Any) -> None:
         _install_trigger(helper, trigger)
         if hasattr(middleware, "_truncate_args_trigger"):
             middleware._truncate_args_trigger = trigger
+    else:
+        _install_trigger(
+            helper,
+            [("fraction", DEFAULT_TRIGGER_FRACTION), ("tokens", DEFAULT_TRIGGER_TOKENS)],
+        )
+        # Argument truncation accepts one pair, not an OR list. Match the fraction line.
+        if hasattr(middleware, "_truncate_args_trigger"):
+            middleware._truncate_args_trigger = ("fraction", DEFAULT_TRIGGER_FRACTION)
     if keep is not None:
         helper.keep = helper._validate_context_size(keep, "keep")
         if hasattr(middleware, "_truncate_args_keep"):
             middleware._truncate_args_keep = keep
+    else:
+        _install_default_keep_cap(helper)
     trim = getattr(config, "summarization_trim_tokens", None)
     if isinstance(trim, int) and not isinstance(trim, bool):
         helper.trim_tokens_to_summarize = trim
+
+
+def _install_default_keep_cap(helper: Any) -> None:
+    """Keep ``min(10% of the window, 15_000 tokens)`` while the default fraction is in force.
+
+    An explicit keep, including the temporary message keep used by ``/compact``,
+    bypasses the cap because ``helper.keep`` is no longer the default fraction.
+    """
+    if getattr(helper, "_octop_keep_token_cap", False):
+        return
+    original = helper._determine_cutoff_index
+
+    def _determine_cutoff_index(messages: list[Any]) -> int:
+        if helper.keep != ("fraction", DEFAULT_KEEP_FRACTION):
+            return int(original(messages))
+        window = helper._get_profile_limits()
+        if not isinstance(window, int) or window <= 0:
+            return int(original(messages))
+        target = min(max(int(window * DEFAULT_KEEP_FRACTION), 1), DEFAULT_KEEP_TOKENS)
+        previous = helper.keep
+        helper.keep = ("tokens", target)
+        try:
+            return int(original(messages))
+        finally:
+            helper.keep = previous
+
+    helper._determine_cutoff_index = _determine_cutoff_index
+    helper._octop_keep_token_cap = True
 
 
 def _install_trigger(helper: Any, trigger: Any) -> None:
@@ -264,6 +346,79 @@ def _install_trigger(helper: Any, trigger: Any) -> None:
     helper.trigger = copied
     helper._trigger_clauses = helper._normalize_trigger(copied)
     helper._trigger_conditions = helper._legacy_trigger_conditions(copied)
+
+
+def _install_usage_aware_trigger(helper: Any) -> None:
+    """Supplement approximate trigger counts with provider-reported usage + tail delta.
+
+    Only wraps ``_should_summarize`` so slice counters (``keep`` cutoff,
+    ``trim_tokens_to_summarize``, argument truncation) stay strictly additive.
+    """
+    if getattr(helper, "_octop_usage_aware_trigger", False):
+        return
+    original = getattr(helper, "_should_summarize", None)
+    if not callable(original):
+        return
+
+    def _should_summarize(messages: list[Any], total_tokens: int) -> bool:
+        counter = getattr(helper, "_partial_token_counter", None) or getattr(helper, "token_counter", None)
+        reported = _reported_context_tokens(messages, total_tokens, counter)
+        if reported > 0 and (total_tokens <= 0 or reported >= total_tokens * _MIN_TRUSTED_USAGE_RATIO):
+            effective_tokens = reported
+        else:
+            effective_tokens = total_tokens
+        return bool(original(messages, effective_tokens))
+
+    helper._should_summarize = _should_summarize
+    helper._octop_usage_aware_trigger = True
+
+
+def _is_ai_message(message: Any) -> bool:
+    if getattr(message, "type", None) == "ai":
+        return True
+    return type(message).__name__ == "AIMessage"
+
+
+def _is_summary_message(message: Any) -> bool:
+    extra = getattr(message, "additional_kwargs", None)
+    return isinstance(extra, dict) and extra.get("lc_source") == "summarization"
+
+
+def _reported_context_tokens(
+    messages: list[Any],
+    estimated_total: int,
+    token_counter: Callable[[list[Any]], int] | None,
+) -> int:
+    """Estimate current context pressure from the latest AI usage_metadata + newer tail."""
+    if not messages:
+        return 0
+    last_summary_idx = -1
+    for idx, msg in enumerate(messages):
+        if _is_summary_message(msg):
+            last_summary_idx = idx
+
+    last_ai_idx = -1
+    last_usage: dict[str, int] | None = None
+    for idx in range(len(messages) - 1, last_summary_idx, -1):
+        msg = messages[idx]
+        if not _is_ai_message(msg):
+            continue
+        usage = extract_usage_from_message(msg)
+        if usage is not None and usage["input_tokens"] > 0:
+            last_ai_idx = idx
+            last_usage = usage
+            break
+
+    if last_usage is None:
+        return 0
+
+    reported = last_usage["input_tokens"] + last_usage["output_tokens"]
+    if last_summary_idx >= 0 and estimated_total > 0 and reported > estimated_total * _STALE_USAGE_RATIO:
+        return 0
+
+    tail = messages[last_ai_idx + 1 :]
+    tail_tokens = int(token_counter(tail)) if tail and callable(token_counter) else 0
+    return reported + tail_tokens
 
 
 def _is_context_overflow(exc: Exception) -> bool:

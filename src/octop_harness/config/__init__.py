@@ -48,28 +48,38 @@ else:
 
 ProtocolName = Literal["openai", "anthropic", "bedrock"]
 InputModality = Literal["text", "image", "audio", "video"]
-MediaProviderName = Literal["volcengine", "dashscope", "minimax"]
+MediaProviderName = Literal["volcengine", "dashscope", "minimax", "tencent-tokenhub"]
 
 DEFAULT_CONFIG_FILENAME = "octop-harness.json"
 
-_MEDIA_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str, str]] = {
+_MEDIA_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str, str, str]] = {
     "volcengine": (
         "ARK_API_KEY",
         "https://ark.cn-beijing.volces.com/api/v3",
         "doubao-seedream-5-0-lite-260128",
         "doubao-seedance-2-0-mini-260615",
+        "",
     ),
     "dashscope": (
         "DASHSCOPE_API_KEY",
         "https://dashscope.aliyuncs.com/api/v1",
         "wan2.7-image-pro",
         "wan3.0-video-prime",
+        "",
     ),
     "minimax": (
         "MINIMAX_API_KEY",
         "https://api.minimax.cn",
         "image-01",
         "MiniMax-H3",
+        "",
+    ),
+    "tencent-tokenhub": (
+        "TENCENT_TOKENHUB_API_KEY",
+        "https://tokenhub.tencentmaas.com/v1",
+        "hy-image-v3.5-preview",
+        "hy-video-v1.5",
+        "hy-3d-3.6",
     ),
 }
 
@@ -90,9 +100,11 @@ class MediaProviderConfig:
     base_url: str = ""
     image_model: str = ""
     video_model: str = ""
+    three_d_model: str = ""
     enabled: bool = True
     image_enabled: bool = True
     video_enabled: bool = True
+    three_d_enabled: bool = False
     request_timeout_seconds: float = 120.0
     video_poll_interval_seconds: float = 5.0
     video_timeout_seconds: float = 600.0
@@ -112,10 +124,14 @@ class MediaProviderConfig:
             self.image_model = defaults[2]
         if not self.video_model:
             self.video_model = defaults[3]
+        if not self.three_d_model:
+            self.three_d_model = defaults[4]
         if not self.base_url.startswith(("https://", "http://")):
             raise ValueError(f"MediaProviderConfig({self.id}).base_url must be an HTTP(S) URL")
-        if self.enabled and not self.image_enabled and not self.video_enabled:
-            raise ValueError(f"MediaProviderConfig({self.id}) must enable image or video generation")
+        if self.enabled and not self.image_enabled and not self.video_enabled and not self.three_d_enabled:
+            raise ValueError(f"MediaProviderConfig({self.id}) must enable image, video, or 3D generation")
+        if self.enabled and self.three_d_enabled and not self.three_d_model:
+            raise ValueError(f"MediaProviderConfig({self.id}).three_d_model is required when 3D generation is enabled")
         if self.request_timeout_seconds <= 0:
             raise ValueError(f"MediaProviderConfig({self.id}).request_timeout_seconds must be positive")
         if self.video_poll_interval_seconds <= 0:
@@ -147,9 +163,11 @@ class MediaProviderConfig:
             "base_url": self.base_url,
             "image_model": self.image_model,
             "video_model": self.video_model,
+            "three_d_model": self.three_d_model,
             "enabled": self.enabled,
             "image_enabled": self.image_enabled,
             "video_enabled": self.video_enabled,
+            "three_d_enabled": self.three_d_enabled,
             "request_timeout_seconds": self.request_timeout_seconds,
             "video_poll_interval_seconds": self.video_poll_interval_seconds,
             "video_timeout_seconds": self.video_timeout_seconds,
@@ -164,11 +182,11 @@ class MediaProviderConfig:
 
 @dataclass
 class MediaGenerationConfig:
-    """Configuration for the built-in image and video generation tools.
+    """Configuration for the built-in image, video, and 3D generation tools.
 
-    Built-in adapters cover Volcengine Ark, Alibaba Cloud Model Studio and
-    MiniMax. Model identifiers remain explicit so deployments can upgrade
-    versions without changing octop-harness.
+    Built-in adapters cover Volcengine Ark, Alibaba Cloud Model Studio,
+    MiniMax, and Tencent Cloud TokenHub. Model identifiers remain explicit so
+    deployments can upgrade versions without changing octop-harness.
     """
 
     provider: MediaProviderName = "volcengine"
@@ -177,8 +195,10 @@ class MediaGenerationConfig:
     base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
     image_model: str = "doubao-seedream-5-0-lite-260128"
     video_model: str = "doubao-seedance-2-0-mini-260615"
+    three_d_model: str = ""
     image_enabled: bool = True
     video_enabled: bool = True
+    three_d_enabled: bool = False
     output_dir: str = "generated"
     defer_tools: bool = True
     request_timeout_seconds: float = 120.0
@@ -187,6 +207,7 @@ class MediaGenerationConfig:
     providers: list[MediaProviderConfig] = field(default_factory=list)
     default_image_provider: str | None = None
     default_video_provider: str | None = None
+    default_three_d_provider: str | None = None
 
     def __post_init__(self) -> None:
         if self.provider not in _MEDIA_PROVIDER_DEFAULTS:
@@ -202,16 +223,20 @@ class MediaGenerationConfig:
                 self.image_model = provider_defaults[2]
             if self.video_model == volcengine_defaults[3]:
                 self.video_model = provider_defaults[3]
+            if self.three_d_model == volcengine_defaults[4]:
+                self.three_d_model = provider_defaults[4]
         if not self.api_key_env:
             raise ValueError("MediaGenerationConfig.api_key_env is required")
         if not self.base_url.startswith(("https://", "http://")):
             raise ValueError("MediaGenerationConfig.base_url must be an HTTP(S) URL")
-        if not self.providers and not self.image_enabled and not self.video_enabled:
-            raise ValueError("MediaGenerationConfig must enable image or video generation")
+        if not self.providers and not self.image_enabled and not self.video_enabled and not self.three_d_enabled:
+            raise ValueError("MediaGenerationConfig must enable image, video, or 3D generation")
         if not self.providers and self.image_enabled and not self.image_model:
             raise ValueError("MediaGenerationConfig.image_model is required")
         if not self.providers and self.video_enabled and not self.video_model:
             raise ValueError("MediaGenerationConfig.video_model is required")
+        if not self.providers and self.three_d_enabled and not self.three_d_model:
+            raise ValueError("MediaGenerationConfig.three_d_model is required when 3D generation is enabled")
         output = Path(self.output_dir)
         if output.is_absolute() or ".." in output.parts or not self.output_dir.strip("/."):
             raise ValueError("MediaGenerationConfig.output_dir must stay inside the workspace")
@@ -233,16 +258,17 @@ class MediaGenerationConfig:
         if not enabled:
             raise ValueError("MediaGenerationConfig.providers must enable at least one provider")
         by_id = {item.id: item for item in enabled}
-        for kind, route in (
-            ("image", self.default_image_provider),
-            ("video", self.default_video_provider),
+        for kind, attr, route in (
+            ("image", "image_enabled", self.default_image_provider),
+            ("video", "video_enabled", self.default_video_provider),
+            ("3D", "three_d_enabled", self.default_three_d_provider),
         ):
             if route is None:
                 continue
             provider = by_id.get(route)
             if provider is None:
                 raise ValueError(f"Default {kind} provider {route!r} is missing or disabled")
-            if not getattr(provider, f"{kind}_enabled"):
+            if not getattr(provider, attr):
                 raise ValueError(f"Default {kind} provider {route!r} does not enable {kind} generation")
 
     def to_dict(self) -> dict[str, Any]:
@@ -253,8 +279,10 @@ class MediaGenerationConfig:
             "base_url": self.base_url,
             "image_model": self.image_model,
             "video_model": self.video_model,
+            "three_d_model": self.three_d_model,
             "image_enabled": self.image_enabled,
             "video_enabled": self.video_enabled,
+            "three_d_enabled": self.three_d_enabled,
             "output_dir": self.output_dir,
             "defer_tools": self.defer_tools,
             "request_timeout_seconds": self.request_timeout_seconds,
@@ -267,6 +295,8 @@ class MediaGenerationConfig:
             result["default_image_provider"] = self.default_image_provider
         if self.default_video_provider is not None:
             result["default_video_provider"] = self.default_video_provider
+        if self.default_three_d_provider is not None:
+            result["default_three_d_provider"] = self.default_three_d_provider
         return result
 
     def configured_providers(self) -> list[MediaProviderConfig]:
@@ -282,8 +312,10 @@ class MediaGenerationConfig:
                 base_url=self.base_url,
                 image_model=self.image_model,
                 video_model=self.video_model,
+                three_d_model=self.three_d_model,
                 image_enabled=self.image_enabled,
                 video_enabled=self.video_enabled,
+                three_d_enabled=self.three_d_enabled,
                 request_timeout_seconds=self.request_timeout_seconds,
                 video_poll_interval_seconds=self.video_poll_interval_seconds,
                 video_timeout_seconds=self.video_timeout_seconds,
@@ -310,6 +342,10 @@ class MediaGenerationConfig:
     def has_video_provider(self) -> bool:
         """Return whether a usable video route is configured."""
         return any(item.enabled and item.video_enabled and item.has_api_key() for item in self.configured_providers())
+
+    def has_three_d_provider(self) -> bool:
+        """Return whether a usable 3D route is configured."""
+        return any(item.enabled and item.three_d_enabled and item.has_api_key() for item in self.configured_providers())
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MediaGenerationConfig:
@@ -468,6 +504,28 @@ def _optional_session_header(raw: Any) -> str | None:
     return header or None
 
 
+def _normalize_unsupported_params(raw: Any) -> tuple[str, ...]:
+    """Return unique request-field names, preserving the caller's order."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: tuple[Any, ...] | list[Any] = (raw,)
+    elif isinstance(raw, list | tuple):
+        items = raw
+    else:
+        raise ValueError("unsupported_params must be a sequence of parameter names")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"unsupported_params contains an invalid name: {item!r}")
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
+
+
 @dataclass
 class ProviderConfig:
     """Connection info for an LLM provider plus its catalog of models."""
@@ -488,6 +546,23 @@ class ProviderConfig:
     # most OpenAI-compatible vendors omit usage from streams without it.
     # Disable for relays that reject the ``stream_options`` field.
     stream_usage: bool = True
+    # openai protocol only. Requests use the Responses API as a stateless
+    # stream: ``store`` is false, ``previous_response_id`` is omitted, and the
+    # call always streams. The leading system message becomes ``instructions``;
+    # later system roles are sent as ``developer``. Encrypted reasoning is
+    # included so it can be replayed without server-side response state.
+    # Chat Completions fallback is not used. Which parameters the endpoint
+    # rejects is ``unsupported_params``, not part of this flag.
+    stateless_responses: bool = False
+    # openai protocol only. Request fields, including the same names inside
+    # ``extra_body``, that this endpoint rejects. Hosts name them; harness
+    # does not infer an endpoint or a credential type from the list.
+    unsupported_params: tuple[str, ...] = ()
+    # Optional per-request credential source. When set, the OpenAI client calls
+    # it before each request instead of reusing ``api_key``, so hosts can renew
+    # short-lived credentials without rebuilding agents. ``api_key`` stays
+    # required as the initial credential. Not serialized.
+    api_key_provider: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -498,6 +573,11 @@ class ProviderConfig:
             raise ValueError("ProviderConfig.api_key is required")
         if self.protocol not in ("openai", "anthropic", "bedrock"):
             raise ValueError(f"Unsupported provider protocol: {self.protocol!r}")
+        if not isinstance(self.stateless_responses, bool):
+            raise ValueError("stateless_responses must be a bool")
+        self.unsupported_params = _normalize_unsupported_params(self.unsupported_params)
+        if self.protocol != "openai" and (self.stateless_responses or self.unsupported_params):
+            raise ValueError("stateless_responses and unsupported_params require protocol='openai'")
         if self.protocol == "bedrock" and any(model.native_tool_search for model in self.models):
             raise ValueError("native_tool_search is only supported for openai and anthropic protocols")
         if self.session_header is not None:
@@ -539,6 +619,8 @@ class ProviderConfig:
             "session_header": self.session_header,
             "models": [m.to_dict() for m in self.models],
             "stream_usage": self.stream_usage,
+            "stateless_responses": self.stateless_responses,
+            "unsupported_params": list(self.unsupported_params),
         }
 
     @classmethod
@@ -554,6 +636,8 @@ class ProviderConfig:
             session_header=_optional_session_header(data.get("session_header")),
             models=[ModelConfig.from_dict(m) for m in data.get("models") or []],
             stream_usage=bool(data.get("stream_usage", True)),
+            stateless_responses=bool(data.get("stateless_responses", False)),
+            unsupported_params=_normalize_unsupported_params(data.get("unsupported_params")),
         )
 
 
@@ -741,9 +825,9 @@ class HarnessAgentConfig:
     media_offload_min_bytes: int = 4 * 1024  # skip blocks below this size
     media_offload_dir: str = ".media-cache"  # root-relative fragment or complete storage path
 
-    # Automatic conversation compaction. ``None`` keeps deepagents' defaults
-    # (85% of the context window to trigger, 10% kept, when the model profile
-    # exposes ``max_input_tokens``). ``summarization_enabled=False`` turns off
+    # Automatic conversation compaction. ``None`` uses the harness default:
+    # trigger at 80% of the window or 200k tokens, whichever comes first, and
+    # keep the smaller of 10% and 15k tokens. ``summarization_enabled=False`` turns off
     # that trigger and tool-argument truncation. The middleware stays installed
     # so ``/compact`` and a real context-window overflow can still summarize,
     # and an earlier summary stays applied on later turns.
@@ -768,6 +852,8 @@ class HarnessAgentConfig:
     # —— i18n ——
     language: Literal["en", "zh"] = "zh"
     default_timezone: str | None = None
+    # Include the local turn start time only in outgoing chat requests.
+    inject_current_time: bool = True
 
     # —— Optional web-search builtin tools ——
     # Auto by default: every provider whose required env vars are set is
@@ -783,6 +869,10 @@ class HarnessAgentConfig:
     #     ``ValueError``; missing env vars raise ``RuntimeError`` so
     #     misconfiguration surfaces at agent construction time.
     web_search_tools: bool | Literal["auto", "all"] | Sequence[str] = "auto"
+    # Optional Kimi Search endpoint region passed through by hosts ("cn" →
+    # api.moonshot.cn, "intl" → api.moonshot.ai; None falls back to
+    # MOONSHOT_SEARCH_REGION and defaults to "cn").
+    kimi_search_region: Literal["cn", "intl"] | None = None
 
     # —— MCP servers (langchain-mcp-adapters) ——
     # Connection specs keyed by server name. When created via
@@ -858,6 +948,11 @@ class HarnessAgentConfig:
     # ``extraction.max_tokens`` — the extractor always sends its own
     # ``max_tokens``, so a client-side fallback cannot override it.
     memory_extract_max_tokens: int | None = None
+    # User/admin retention preferences forwarded into octop-memory's
+    # ``extraction.keep_rules`` / ``extraction.skip_rules`` (TencentCloud/Octop#2963).
+    # ``None`` leaves the built-in extraction prompts untouched.
+    memory_extract_keep_rules: str | None = None
+    memory_extract_skip_rules: str | None = None
     # How long one auxiliary request may block. ``None`` keeps
     # ``HarnessAgentLLMClient`` defaults (light 120s, heavy 300s). These are
     # not the idle/interval trigger: those decide when extraction starts.
@@ -883,6 +978,9 @@ class HarnessAgentConfig:
     memory_aux_max_retries: int = 2
     # Exponential delay: base * 2**attempt, capped at 60 seconds.
     memory_aux_retry_backoff_s: float = 1.0
+    # Optional runtime hook notified when background/auxiliary LLM calls
+    # (such as memory extraction) finish with token usage metadata.
+    on_aux_usage: Callable[[Any], None] | None = None
 
     # ------------------------------------------------------------------
     # Validation
@@ -907,18 +1005,15 @@ class HarnessAgentConfig:
                 seen_ids.add(p.id)
         if self.session_log_max_bytes <= 0:
             raise ValueError("session_log_max_bytes must be positive")
+        if not isinstance(self.inject_current_time, bool):
+            raise ValueError("inject_current_time must be a boolean")
 
         if self.memory_aux_max_tokens is not None and self.memory_aux_max_tokens < 1:
             raise ValueError(f"memory_aux_max_tokens must be >= 1, got {self.memory_aux_max_tokens!r}")
         if self.memory_aux_extra_body is not None and not isinstance(self.memory_aux_extra_body, dict):
             raise ValueError("memory_aux_extra_body must be a dict when set")
 
-        if self.manual_document_policy not in ("auto", "user", "agent"):
-            raise ValueError(
-                f"manual_document_policy must be 'auto', 'user', or 'agent', got {self.manual_document_policy!r}",
-            )
-        if self.language not in ("en", "zh"):
-            raise ValueError(f"language must be 'en' or 'zh', got {self.language!r}")
+        _validate_enum_choices(self)
         if self.tool_search_mode not in ("client", "native", "eager"):
             raise ValueError(
                 f"tool_search_mode must be 'client', 'native', or 'eager', got {self.tool_search_mode!r}",
@@ -942,6 +1037,16 @@ class HarnessAgentConfig:
         if isinstance(backoff, bool) or not isinstance(backoff, int | float) or not 0 <= backoff <= 60:
             raise ValueError("memory_aux_retry_backoff_s must be between 0 and 60 seconds")
         _validate_extract_max_tokens(self.memory_extract_max_tokens)
+        object.__setattr__(
+            self,
+            "memory_extract_keep_rules",
+            _normalize_extract_rule("memory_extract_keep_rules", self.memory_extract_keep_rules),
+        )
+        object.__setattr__(
+            self,
+            "memory_extract_skip_rules",
+            _normalize_extract_rule("memory_extract_skip_rules", self.memory_extract_skip_rules),
+        )
         _validate_aux_timeout("memory_aux_light_timeout_s", self.memory_aux_light_timeout_s)
         _validate_aux_timeout("memory_aux_heavy_timeout_s", self.memory_aux_heavy_timeout_s)
         _validate_summarization_settings(self)
@@ -1067,6 +1172,7 @@ class HarnessAgentConfig:
             "permissions",
             "interrupt_on",
             "response_format",
+            "on_aux_usage",
         },
     )
 
@@ -1130,6 +1236,7 @@ class HarnessAgentConfig:
             "summarization_trim_tokens": self.summarization_trim_tokens,
             "media_generation": self.media_generation.to_dict() if self.media_generation is not None else None,
             "web_search_tools": _web_search_tools_to_jsonable(self.web_search_tools),
+            "kimi_search_region": self.kimi_search_region,
             "mcp_server_configs": dict(self.mcp_server_configs),
             "mcp_default_servers": list(self.mcp_default_servers) if self.mcp_default_servers else None,
             "acp_runners": _acp_runners_to_jsonable(self.acp_runners),
@@ -1156,6 +1263,8 @@ class HarnessAgentConfig:
             "memory_extract_idle_seconds": self.memory_extract_idle_seconds,
             "memory_extract_interval_seconds": self.memory_extract_interval_seconds,
             "memory_extract_max_tokens": self.memory_extract_max_tokens,
+            "memory_extract_keep_rules": self.memory_extract_keep_rules,
+            "memory_extract_skip_rules": self.memory_extract_skip_rules,
             "memory_aux_light_timeout_s": self.memory_aux_light_timeout_s,
             "memory_aux_heavy_timeout_s": self.memory_aux_heavy_timeout_s,
             "memory_aux_thinking": self.memory_aux_thinking,
@@ -1168,6 +1277,7 @@ class HarnessAgentConfig:
             "debug": self.debug,
             "language": self.language,
             "default_timezone": self.default_timezone,
+            "inject_current_time": self.inject_current_time,
             "decision": self.decision.to_dict() if self.decision is not None else None,
         }
         # Backend: serialize only if it's a string or dict spec; live instances skipped.
@@ -1326,6 +1436,19 @@ def _coerce_config_field(
     return coerced
 
 
+def _validate_enum_choices(config: HarnessAgentConfig) -> None:
+    if config.manual_document_policy not in ("auto", "user", "agent"):
+        raise ValueError(
+            f"manual_document_policy must be 'auto', 'user', or 'agent', got {config.manual_document_policy!r}",
+        )
+    if config.kimi_search_region is not None and config.kimi_search_region not in ("cn", "intl"):
+        raise ValueError(
+            f"kimi_search_region must be 'cn', 'intl', or None, got {config.kimi_search_region!r}",
+        )
+    if config.language not in ("en", "zh"):
+        raise ValueError(f"language must be 'en' or 'zh', got {config.language!r}")
+
+
 def _validate_summarization_settings(config: HarnessAgentConfig) -> None:
     config.summarization_trigger = _validate_summarization_size("summarization_trigger", config.summarization_trigger)
     config.summarization_keep = _validate_summarization_size("summarization_keep", config.summarization_keep)
@@ -1371,6 +1494,22 @@ def _validate_summarization_trim(value: int | None) -> None:
         return
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError("summarization_trim_tokens must be a positive int, or None")
+
+
+_MAX_EXTRACT_RULE_CHARS = 2000
+
+
+def _normalize_extract_rule(name: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string or None")
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > _MAX_EXTRACT_RULE_CHARS:
+        raise ValueError(f"{name} must be at most {_MAX_EXTRACT_RULE_CHARS} characters")
+    return text
 
 
 def _validate_extract_max_tokens(value: int | None) -> None:

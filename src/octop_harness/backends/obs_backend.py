@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 from deepagents.backends.protocol import FileData, FileInfo
 
-from octop_harness.backends.cloud_storage_base import CloudStorageBackend
+from octop_harness.backends.cloud_storage_base import (
+    _HEAD_UNSUPPORTED,
+    CloudStorageBackend,
+    _UnsupportedSentinel,
+    parse_content_range_total,
+)
 
 if TYPE_CHECKING:
     from obs import ObsClient
@@ -125,6 +130,64 @@ class ObsBackend(CloudStorageBackend):
     # ------------------------------------------------------------------
     # SDK primitives
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _obs_header_value(headers: Any, name: str) -> str | None:
+        target = name.lower()
+        if isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).lower() == target:
+                    return str(v)
+            return None
+        if isinstance(headers, list | tuple):
+            for item in headers:
+                if isinstance(item, list | tuple) and len(item) >= 2 and str(item[0]).lower() == target:
+                    return str(item[1])
+        return None
+
+    def _get_object_range(self, key: str, start: int, end: int) -> tuple[bytes, int | None] | None:
+        max_bytes = max(0, end - start + 1)
+        try:
+            from obs import GetObjectHeader
+
+            headers: Any = GetObjectHeader()
+            headers.range = f"{start}-{end}"
+        except ImportError:
+            from types import SimpleNamespace
+
+            headers = SimpleNamespace(range=f"{start}-{end}")
+
+        resp = self._client.getObject(
+            bucketName=self._config.bucket,
+            objectKey=key,
+            headers=headers,
+            loadStreamInMemory=True,
+        )
+        if self._is_not_found(resp):
+            return None
+        if resp.status == 416:
+            return (b"", 0)
+        self._check_resp(resp, "getObject")
+        raw = bytes(resp.body.buffer)[:max_bytes]
+        total = parse_content_range_total(self._obs_header_value(getattr(resp, "header", None), "content-range"))
+        return (raw, total)
+
+    def _head_object_size(self, key: str) -> int | None | _UnsupportedSentinel:
+        meta_fn = getattr(self._client, "getObjectMetadata", None)
+        if not callable(meta_fn):
+            return _HEAD_UNSUPPORTED
+        resp = meta_fn(bucketName=self._config.bucket, objectKey=key)
+        if self._is_not_found(resp):
+            return None
+        self._check_resp(resp, "getObjectMetadata")
+        raw_len = getattr(getattr(resp, "body", None), "contentLength", None)
+        if raw_len is None:
+            return None
+        try:
+            size = int(raw_len)
+        except (TypeError, ValueError):
+            return None
+        return size if size >= 0 else None
 
     def _get_file_data(self, path: str) -> FileData | None:
         resp = self._client.getObject(
