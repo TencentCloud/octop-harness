@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from langchain_core.messages import AnyMessage, HumanMessage
-from langchain_core.messages.utils import MessageLikeRepresentation, convert_to_messages, count_tokens_approximately
+from langchain_core.messages.utils import MessageLikeRepresentation, convert_to_messages
+
+from octop_harness.context_usage import estimate_messages_tokens
 
 RECALL_SNAPSHOT_KEY = "_octop_memory_recall"
 
@@ -223,7 +225,13 @@ def replay_recall_snapshots(messages: list[AnyMessage]) -> list[AnyMessage]:
     return replayed
 
 
-def count_tokens_with_recall(messages: Iterable[MessageLikeRepresentation], **kwargs: Any) -> int:
-    """Include durable recall when upstream compaction counts clean state messages."""
+def count_tokens_with_recall(
+    messages: Iterable[MessageLikeRepresentation],
+    *,
+    tools: Iterable[Any] | None = None,
+    **kwargs: Any,
+) -> int:
+    """Count message + recall tokens with non-ASCII/JSON-aware estimation."""
+    del kwargs
     normalized = cast(list[AnyMessage], convert_to_messages(messages))
-    return count_tokens_approximately(replay_recall_snapshots(normalized), **kwargs)
+    return estimate_messages_tokens(replay_recall_snapshots(normalized), tools=tools)

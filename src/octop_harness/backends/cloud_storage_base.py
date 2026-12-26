@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
+import contextlib
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
@@ -49,9 +52,113 @@ from deepagents.backends.utils import (
 from wcmatch import glob as wcglob
 
 from octop_harness.backends.storage_errors import format_storage_error, wrap_io_error
-from octop_harness.backends.utils import relative_virtual_path
+from octop_harness.backends.utils import MAX_REMOTE_READ_BYTES, relative_virtual_path
 
 logger = logging.getLogger(__name__)
+
+
+class _UnsupportedSentinel:
+    """Sentinel indicating a subclass/client does not implement an optional primitive."""
+
+
+_HEAD_UNSUPPORTED = _UnsupportedSentinel()
+_RANGE_UNSUPPORTED = _UnsupportedSentinel()
+
+_JSON_SIMPLE_ESCAPES: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+_ENVELOPE_CONTENT_FIRST_RE = re.compile(r'^\s*\{\s*"content"\s*:\s*"')
+_ENVELOPE_ENCODING_FIRST_RE = re.compile(r'^\s*\{\s*"encoding"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"')
+_ENVELOPE_TAIL_ENCODING_RE = re.compile(r'"encoding"\s*:\s*"([^"]+)"')
+
+
+def parse_content_range_total(header: object) -> int | None:
+    """Parse total byte length from an HTTP ``Content-Range`` header value."""
+    if not isinstance(header, str) or "/" not in header:
+        return None
+    total_str = header.rsplit("/", 1)[-1].strip()
+    if not total_str or total_str == "*":
+        return None
+    try:
+        total = int(total_str)
+    except ValueError:
+        return None
+    return total if total >= 0 else None
+
+
+def read_stream_bounded(stream: Any, max_bytes: int) -> bytes:
+    """Read at most *max_bytes* bytes from *stream* and close it."""
+    try:
+        try:
+            data = stream.read(max_bytes)
+        except TypeError:
+            data = stream.read()[:max_bytes]
+        return bytes(data)[:max_bytes]
+    finally:
+        closer = getattr(stream, "close", None)
+        if callable(closer):
+            with contextlib.suppress(Exception):
+                closer()
+
+
+def _decode_json_unicode_escape(text: str, idx: int) -> tuple[str, int] | None:
+    n = len(text)
+    if idx + 6 > n:
+        return None
+    try:
+        code = int(text[idx + 2 : idx + 6], 16)
+    except ValueError:
+        return None
+    if not (0xD800 <= code <= 0xDBFF):
+        return chr(code), 6
+    if idx + 12 <= n and text[idx + 6 : idx + 8] == "\\u":
+        try:
+            low = int(text[idx + 8 : idx + 12], 16)
+        except ValueError:
+            low = 0
+        if 0xDC00 <= low <= 0xDFFF:
+            return chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)), 12
+    return None
+
+
+def _decode_json_string_prefix(text: str, start_idx: int, limit: int) -> str:
+    """Unescape up to *limit* chars from a (possibly truncated) JSON string body."""
+    out: list[str] = []
+    i = start_idx
+    n = len(text)
+    while i < n and len(out) < limit:
+        ch = text[i]
+        if ch == '"':
+            break
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        esc = text[i + 1]
+        if esc in _JSON_SIMPLE_ESCAPES:
+            out.append(_JSON_SIMPLE_ESCAPES[esc])
+            i += 2
+            continue
+        if esc == "u":
+            decoded = _decode_json_unicode_escape(text, i)
+            if decoded is None:
+                break
+            char, step = decoded
+            out.append(char)
+            i += step
+            continue
+        break
+    return "".join(out)
+
 
 _BASE_STORAGE_ERRORS: tuple[type[BaseException], ...] = (
     OSError,
@@ -187,6 +294,31 @@ class CloudStorageBackend(BackendProtocol, ABC):
     def delete_prefix(self, path: str) -> int:
         """Delete every object under ``path``; return count removed."""
 
+    def _get_object_range(
+        self,
+        key: str,
+        start: int,
+        end: int,
+    ) -> tuple[bytes, int | None] | None | _UnsupportedSentinel:
+        """Fetch inclusive byte range ``[start, end]`` for raw storage *key*.
+
+        Subclasses implementing HTTP range reads return ``(chunk, total_size)``
+        (with ``(b"", 0)`` on HTTP 416 / empty object), or ``None`` when the
+        key does not exist. The default sentinel tells callers range reads are
+        unsupported by this subclass.
+        """
+        del key, start, end
+        return _RANGE_UNSUPPORTED
+
+    def _head_object_size(self, key: str) -> int | None | _UnsupportedSentinel:
+        """Return exact ``ContentLength`` in bytes via HEAD, or ``None`` if 404.
+
+        Returns ``_HEAD_UNSUPPORTED`` when HEAD is not available on this subclass
+        or client so :meth:`stat_file` can fall back to parent ``ls``.
+        """
+        del key
+        return _HEAD_UNSUPPORTED
+
     # ------------------------------------------------------------------
     # JSON envelope helpers (shared)
     # ------------------------------------------------------------------
@@ -232,6 +364,176 @@ class CloudStorageBackend(BackendProtocol, ABC):
         if encoding == "base64":
             return base64.standard_b64decode(str(content))
         return str(content).encode("utf-8")
+
+    # ------------------------------------------------------------------
+    # Bounded read & metadata probing (never reuses LLM-facing read())
+    # ------------------------------------------------------------------
+
+    def _stat_via_ls(self, virtual: str) -> dict[str, Any] | None:
+        cleaned = virtual.strip().replace("\\", "/").rstrip("/")
+        if not cleaned:
+            return {"size": 0, "is_dir": True}
+        parent = (cleaned.rsplit("/", 1)[0] if "/" in cleaned else "/") or "/"
+        basename = cleaned.rsplit("/", 1)[-1]
+        result = self.ls(parent)
+        if result.error:
+            return None
+        for entry in result.entries or []:
+            entry_path = entry.get("path")
+            if not entry_path:
+                continue
+            norm_entry = str(entry_path).strip().replace("\\", "/").rstrip("/")
+            if norm_entry != cleaned and norm_entry.rsplit("/", 1)[-1] != basename:
+                continue
+            if entry.get("is_dir"):
+                return {"size": 0, "is_dir": True}
+            raw_size = entry.get("size")
+            size = (
+                int(raw_size)
+                if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+                else None
+            )
+            return {"size": size, "is_dir": False}
+        return None
+
+    def stat_file(self, path: str) -> dict[str, Any] | None:
+        """Return object byte size / directory metadata without downloading body."""
+        virtual = self._virtual(path)
+        if virtual in ("", "/"):
+            return {"size": 0, "is_dir": True}
+        try:
+            head_size = self._head_object_size(self._key(virtual))
+            if head_size is _HEAD_UNSUPPORTED:
+                return self._stat_via_ls(virtual)
+            if isinstance(head_size, int):
+                return {"size": head_size, "is_dir": False}
+            if self._prefix_has_objects(virtual):
+                return {"size": 0, "is_dir": True}
+            return None
+        except self._storage_error_types():
+            logger.debug("CloudStorageBackend.stat_file failed for %s", path, exc_info=True)
+            return None
+
+    def _object_exists_for_zero_range(self, path: str, key: str) -> bool:
+        head = self._head_object_size(key)
+        if isinstance(head, int):
+            return True
+        probe = self._get_object_range(key, 0, 0)
+        if probe is _RANGE_UNSUPPORTED:
+            return self._get_file_data(path) is not None
+        return probe is not None
+
+    def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        """Read at most *max_bytes* raw bytes starting at *offset* via range GET."""
+        start = max(0, int(offset))
+        count = max(0, int(max_bytes))
+        key = self._key(path)
+        try:
+            if count == 0:
+                return b"" if self._object_exists_for_zero_range(path, key) else None
+            range_res = self._get_object_range(key, start, start + count - 1)
+            if range_res is _RANGE_UNSUPPORTED:
+                fd = self._get_file_data(path)
+                return None if fd is None else self._file_data_to_bytes(fd)[start : start + count]
+            if isinstance(range_res, tuple):
+                return bytes(range_res[0][:count])
+            return None
+        except self._storage_error_types():
+            logger.debug("CloudStorageBackend.read_bytes_range failed for %s", path, exc_info=True)
+            return None
+
+    def _decode_complete_object_text(self, raw: bytes, char_limit: int) -> str | None:
+        if not raw:
+            return ""
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return text[:char_limit]
+        if not (isinstance(data, dict) and "content" in data and "encoding" in data):
+            return text[:char_limit]
+        if str(data.get("encoding") or "utf-8").lower() == "base64":
+            return None
+        content = data.get("content")
+        if isinstance(content, list):
+            content = "\n".join(str(line) for line in content)
+        return content[:char_limit] if isinstance(content, str) else None
+
+    def _peek_envelope_tail_encoding(self, key: str, raw_len: int, total_size: int | None) -> str | None:
+        obj_total = total_size
+        if obj_total is None:
+            head = self._head_object_size(key)
+            if isinstance(head, int):
+                obj_total = head
+        if obj_total is None or obj_total <= raw_len:
+            return None
+        tail_start = max(0, obj_total - 512)
+        tail_res = self._get_object_range(key, tail_start, obj_total - 1)
+        if not isinstance(tail_res, tuple):
+            return None
+        tail_text = tail_res[0].decode("utf-8", errors="ignore")
+        match = _ENVELOPE_TAIL_ENCODING_RE.search(tail_text)
+        return match.group(1).lower() if match is not None else None
+
+    def _decode_truncated_object_text(
+        self,
+        key: str,
+        raw: bytes,
+        total_size: int | None,
+        char_limit: int,
+    ) -> str | None:
+        try:
+            text = codecs.getincrementaldecoder("utf-8")().decode(raw, final=False)
+        except UnicodeDecodeError:
+            return None
+
+        enc_first = _ENVELOPE_ENCODING_FIRST_RE.match(text)
+        if enc_first is not None:
+            if enc_first.group(1).lower() == "base64":
+                return None
+            return _decode_json_string_prefix(text, enc_first.end(), char_limit)
+
+        content_first = _ENVELOPE_CONTENT_FIRST_RE.match(text)
+        if content_first is not None:
+            tail_encoding = self._peek_envelope_tail_encoding(key, len(raw), total_size)
+            if tail_encoding == "base64":
+                return None
+            if tail_encoding is not None:
+                return _decode_json_string_prefix(text, content_first.end(), char_limit)
+
+        return text[:char_limit]
+
+    def _read_text_from_file_data(self, path: str, char_limit: int) -> str | None:
+        fd = self._get_file_data(path)
+        if fd is None or str(fd.get("encoding") or "utf-8").lower() == "base64":
+            return None
+        content = fd.get("content", "")
+        return content[:char_limit] if isinstance(content, str) else None
+
+    def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters using bounded HTTP byte ranges."""
+        char_limit = max(0, int(limit))
+        key = self._key(path)
+        max_bytes = min(max(char_limit * 4 + 256, 512), MAX_REMOTE_READ_BYTES)
+        try:
+            range_res = self._get_object_range(key, 0, max_bytes - 1)
+            if range_res is _RANGE_UNSUPPORTED:
+                return self._read_text_from_file_data(path, char_limit)
+            if not isinstance(range_res, tuple):
+                return None
+            raw, total_size = range_res
+            is_complete = (total_size is not None and total_size <= len(raw)) or (
+                total_size is None and len(raw) < max_bytes
+            )
+            if is_complete:
+                return self._decode_complete_object_text(raw, char_limit)
+            return self._decode_truncated_object_text(key, raw, total_size, char_limit)
+        except self._storage_error_types():
+            logger.debug("CloudStorageBackend.read_text_bounded failed for %s", path, exc_info=True)
+            return None
 
     # ------------------------------------------------------------------
     # BackendProtocol — read
@@ -514,6 +816,15 @@ class CloudStorageBackend(BackendProtocol, ABC):
 
     async def adelete_prefix(self, path: str) -> int:
         return await _to_thread(self.delete_prefix, path)
+
+    async def astat_file(self, path: str) -> dict[str, Any] | None:
+        return await _to_thread(self.stat_file, path)
+
+    async def aread_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        return await _to_thread(lambda: self.read_bytes_range(path, offset=offset, max_bytes=max_bytes))
+
+    async def aread_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        return await _to_thread(lambda: self.read_text_bounded(path, limit=limit))
 
 
 # ---------------------------------------------------------------------------

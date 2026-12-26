@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 from deepagents.backends.protocol import FileData, FileInfo
 
-from octop_harness.backends.cloud_storage_base import CloudStorageBackend
+from octop_harness.backends.cloud_storage_base import (
+    _HEAD_UNSUPPORTED,
+    CloudStorageBackend,
+    _UnsupportedSentinel,
+    parse_content_range_total,
+    read_stream_bounded,
+)
 
 if TYPE_CHECKING:
     from oss2 import Bucket as OssBucket
@@ -99,6 +105,45 @@ class OssBackend(CloudStorageBackend):
     # ------------------------------------------------------------------
     # SDK primitives
     # ------------------------------------------------------------------
+
+    def _get_object_range(self, key: str, start: int, end: int) -> tuple[bytes, int | None] | None:
+        import oss2 as _oss2
+
+        max_bytes = max(0, end - start + 1)
+        try:
+            result = self._bucket.get_object(key, byte_range=(start, end))
+        except _oss2.exceptions.NoSuchKey:
+            return None
+        except _oss2.exceptions.ServerError as exc:
+            if exc.status == 404:
+                return None
+            if exc.status == 416:
+                return (b"", 0)
+            raise
+
+        data = read_stream_bounded(result, max_bytes)
+        headers = getattr(result, "headers", None) or {}
+        total = parse_content_range_total(headers.get("Content-Range") or headers.get("content-range"))
+        return (data, total)
+
+    def _head_object_size(self, key: str) -> int | None | _UnsupportedSentinel:
+        head_fn = getattr(self._bucket, "head_object", None)
+        if not callable(head_fn):
+            return _HEAD_UNSUPPORTED
+        import oss2 as _oss2
+
+        try:
+            result = head_fn(key)
+        except _oss2.exceptions.NoSuchKey:
+            return None
+        except _oss2.exceptions.ServerError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        raw_len = getattr(result, "content_length", None)
+        if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0:
+            return raw_len
+        return None
 
     def _get_file_data(self, path: str) -> FileData | None:
         import oss2 as _oss2

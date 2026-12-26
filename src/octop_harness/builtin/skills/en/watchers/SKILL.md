@@ -23,22 +23,6 @@ metadata:
 
 # Watchers
 
-## Harness-agent tools
-
-This skill was ported from Octop. Use these harness/deepagents tools:
-
-| Concept | Tool |
-|---------|------|
-| Shell | `execute` |
-| Read / write / edit files | `read_file`, `write_file`, `edit_file` |
-| Find files / search content | `glob`, `grep` |
-| Fetch URLs | `web_fetch` |
-| Browser automation | `browser_use` |
-| Subagent work | `task` |
-| Memory | `memory_store`, `memory_recall`, `memory_search` |
-
-Builtin skill files live under `/_builtin_skills/<name>/`. User-installed skills live under `/skills/<name>/`.
-
 Poll external sources on an interval and react only to new items. Three ready-made scripts plus a shared watermark helper; wire them into a cron job (or run them ad-hoc from the terminal).
 
 ## When to Use

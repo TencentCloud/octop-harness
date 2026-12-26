@@ -27,6 +27,22 @@ def _apply_request_hooks(client: httpx.Client, request: httpx.Request) -> None:
         hook(request)
 
 
+def _timeout_bounds(timeout: object) -> tuple[float, float, float, float]:
+    """Return the ``(connect, read, write, pool)`` bounds of any timeout shape.
+
+    The shared policy is a plain tuple; an httpx client stores its own
+    ``Timeout`` object. Compare the effective bounds, not the container type.
+    """
+    if isinstance(timeout, tuple):
+        return (float(timeout[0]), float(timeout[1]), float(timeout[2]), float(timeout[3]))
+    return (
+        float(timeout.connect),
+        float(timeout.read),
+        float(timeout.write),
+        float(timeout.pool),
+    )
+
+
 def test_session_header_scope_uses_thread_id() -> None:
     with session_header_scope("thread-abc"):
         assert current_session_id() == "thread-abc"
@@ -188,7 +204,7 @@ async def test_openai_factory_passes_dedicated_clients_when_session_header_set()
     try:
         assert isinstance(sync_client, httpx.Client)
         assert isinstance(async_client, httpx.AsyncClient)
-        assert sync_client.timeout == LLM_HTTP_TIMEOUT
+        assert _timeout_bounds(sync_client.timeout) == _timeout_bounds(LLM_HTTP_TIMEOUT)
         # SDK request timeout must be set even with a custom http_client;
         # otherwise OpenAI writes timeout=None onto the request and ignores
         # the client's Timeout.
@@ -288,8 +304,8 @@ def test_session_http_clients_set_explicit_timeout() -> None:
     holder = SimpleNamespace()
     attach_session_http_clients(holder, sync_client, async_client)
     try:
-        assert sync_client.timeout == LLM_HTTP_TIMEOUT
-        assert async_client.timeout == LLM_HTTP_TIMEOUT
+        assert _timeout_bounds(sync_client.timeout) == _timeout_bounds(LLM_HTTP_TIMEOUT)
+        assert _timeout_bounds(async_client.timeout) == _timeout_bounds(LLM_HTTP_TIMEOUT)
         assert sync_client.timeout.read == 600.0
         assert sync_client.timeout.connect == 5.0
     finally:

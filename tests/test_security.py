@@ -26,6 +26,40 @@ def test_disabled_hitl_returns_none() -> None:
     assert policy.resolve_interrupt_on() is None
 
 
+def test_apply_to_config_keeps_caller_when_and_extra_tools() -> None:
+    policy = SecurityPolicy.from_dict({"hitl": {"enabled": True, "tools": ["execute"]}})
+
+    def session_when(_req: object) -> bool:
+        return False
+
+    cfg = HarnessAgentConfig(
+        name="demo",
+        workspace_dir="/tmp/demo",
+        interrupt_on={
+            "execute": {
+                "allowed_decisions": ["approve", "reject"],
+                "when": session_when,
+            },
+            "custom_tool": {"allowed_decisions": ["approve", "reject"]},
+        },
+    )
+    applied = policy.apply_to_config(cfg)
+    assert applied.interrupt_on is not None
+    assert applied.interrupt_on["execute"]["when"] is session_when
+    assert applied.interrupt_on["custom_tool"]["allowed_decisions"] == ["approve", "reject"]
+
+
+def test_disabled_hitl_clears_caller_interrupts() -> None:
+    policy = SecurityPolicy.from_dict({"hitl": {"enabled": False}})
+    cfg = HarnessAgentConfig(
+        name="demo",
+        workspace_dir="/tmp/demo",
+        interrupt_on={"execute": {"allowed_decisions": ["approve", "reject"]}},
+    )
+    applied = policy.apply_to_config(cfg)
+    assert applied.interrupt_on is None
+
+
 def test_apply_to_config_sets_pii_and_permissions() -> None:
     policy = SecurityPolicy.defaults()
     cfg = HarnessAgentConfig(

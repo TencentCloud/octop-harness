@@ -24,6 +24,7 @@ from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES
 from octop_harness.config import HarnessAgentConfig, ModelConfig, ProviderConfig
 from octop_harness.memory.policy import render_memory_policy_prompt
 from octop_harness.middleware.bootstrap import BOOTSTRAP_FILENAME, BOOTSTRAPPED_MARKER
+from octop_harness.middleware.current_time import TURN_TIME_KEY
 from octop_harness.middleware.skill_filter import render_slash_skill_prompt
 from octop_harness.observability.logging import _HANDLER_NAME, _log_agent_id
 from octop_harness.request import ChatRequest
@@ -1887,10 +1888,14 @@ async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
     mock_model_factory: Callable[[], Any],
     stub_create_deep_agent: Any,
     close_on_pause: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import contextlib
     from copy import deepcopy
     from types import SimpleNamespace
+
+    times = iter(["morning", "unrelated", "afternoon", "evening"])
+    monkeypatch.setattr("octop_harness.agent.turn_time_reference", lambda *args, **kwargs: next(times))
 
     seen: list[dict[str, Any]] = []
     closed: list[str] = []
@@ -1940,7 +1945,7 @@ async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
             _ = [c async for c in nested]
         assert closed == ["stream", "stream", "resume"]
         _ = [c async for c in agent.resume_hitl("design-thread", [{"type": "approve"}])]
-        assert seen == [expected, expected]
+        assert seen == [{**expected, TURN_TIME_KEY: time} for time in ("afternoon", "evening")]
         assert "design-thread" not in agent._hitl_resume_configs
         assert "other-thread" in agent._hitl_resume_configs
     finally:
@@ -2007,3 +2012,122 @@ def test_summarization_factory_patch_is_exclusive() -> None:
     second.join(timeout=2)
     assert second_in.is_set()
     assert graph.create_summarization_middleware is original
+
+
+@pytest.mark.asyncio
+async def test_resume_hitl_cancel_releases_in_flight(cfg: HarnessAgentConfig) -> None:
+    """Cancelling a hung resume_hitl stream must exit promptly and release _in_flight."""
+    import asyncio
+    import threading
+
+    started = asyncio.Event()
+
+    async def _hung_resume(*_args: object, **_kwargs: object):
+        started.set()
+        yield {"type": "token", "content": "before hang"}
+        await asyncio.Event().wait()
+
+    agent = object.__new__(HarnessAgent)
+    agent._config = cfg
+    agent._lifecycle_lock = threading.Lock()
+    agent._in_flight = 0
+    agent._close_pending = False
+    agent._cancel_events = {}
+    agent._hitl_resume_configs = {}
+    agent._file_changes = MagicMock()
+    agent._file_change_scope_alias = {}
+    agent._capture_scope_for = MagicMock(return_value=None)
+    agent._get_protocol = MagicMock(return_value=MagicMock(resume_stream=_hung_resume))
+
+    received: list[Any] = []
+
+    async def _consume() -> None:
+        async for chunk in agent.resume_hitl("t-hung", [{"type": "approve"}]):
+            received.append(chunk)
+
+    task = asyncio.create_task(_consume())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)
+    assert agent._in_flight == 1
+
+    agent.cancel("t-hung")
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert received == [{"type": "token", "content": "before hang"}]
+    assert agent._in_flight == 0
+    assert "t-hung" not in agent._cancel_events
+
+
+@pytest.mark.asyncio
+async def test_iter_until_cancelled_bounds_uninterruptible_next_and_close() -> None:
+    """Even if __anext__ or aclose ignores cancellation, _iter_until_cancelled exits within timeout."""
+    import asyncio
+
+    entered = asyncio.Event()
+
+    class _StubbornStream:
+        def __aiter__(self) -> _StubbornStream:
+            return self
+
+        async def __anext__(self) -> dict[str, Any]:
+            entered.set()
+            while True:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    # Simulate an uninterruptible await that swallows cancellation.
+                    await asyncio.sleep(10.0)
+
+        async def aclose(self) -> None:
+            await asyncio.Event().wait()
+
+    agent = object.__new__(HarnessAgent)
+    agent._CANCEL_DRAIN_TIMEOUT_S = 0.05  # type: ignore[misc]
+
+    # Case 1: cancel_event.set()
+    cancel_event = asyncio.Event()
+    task = asyncio.create_task(agent._iter_until_cancelled(_StubbornStream(), cancel_event).__anext__())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    cancel_event.set()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(task, timeout=1.0)
+
+    # Case 2: outer task.cancel()
+    entered.clear()
+    cancel_event2 = asyncio.Event()
+    task2 = asyncio.create_task(agent._iter_until_cancelled(_StubbornStream(), cancel_event2).__anext__())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task2, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event(cfg: HarnessAgentConfig) -> None:
+    """An exiting stream must not remove a newer stream's cancel_event for the same thread_id."""
+    import asyncio
+    import threading
+
+    newer_event = asyncio.Event()
+
+    async def _quick_resume(*_args: object, **_kwargs: object):
+        agent._cancel_events["t-race"] = newer_event
+        yield {"type": "token", "content": "ok"}
+
+    agent = object.__new__(HarnessAgent)
+    agent._config = cfg
+    agent._lifecycle_lock = threading.Lock()
+    agent._in_flight = 0
+    agent._close_pending = False
+    agent._cancel_events = {}
+    agent._hitl_resume_configs = {}
+    agent._file_changes = MagicMock()
+    agent._file_change_scope_alias = {}
+    agent._capture_scope_for = MagicMock(return_value=None)
+    agent._get_protocol = MagicMock(return_value=MagicMock(resume_stream=_quick_resume))
+
+    chunks = [c async for c in agent.resume_hitl("t-race", [{"type": "approve"}])]
+
+    assert chunks == [{"type": "token", "content": "ok"}]
+    assert agent._cancel_events.get("t-race") is newer_event
+    assert agent._in_flight == 0

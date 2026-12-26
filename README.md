@@ -62,6 +62,16 @@ Add `workspace_backup` (a nested backend spec such as `{"type": "cos", "bucket":
 to mirror the sandbox workspace into object storage: it is copied into every freshly
 created sandbox, and `archive_workspace()` pushes it back before the sandbox goes away.
 
+### E2B-compatible sandbox
+
+Install `octop-harness[e2b_compat]`. Resolve a backend with
+`{"type": "e2b_compat", "template": "...", "octop_user": "...", "octop_agent": "..."}`.
+Set at least one of `E2B_API_URL`, `E2B_API_KEY`, or `E2B_DOMAIN` on the harness host.
+The default lifecycle is `ephemeral` (destroyed on close). `persistent` reconnects by
+metadata; several processes creating those sandboxes need `OCTOP_E2B_COMPAT_LOCK_DSN`
+and `octop-harness[remote-backends]`. The default `octop_scope` of `agent` reuses a
+sandbox per agent. Use `user` to share it across that user's agents.
+
 
 ## Why Octop Harness?
 
@@ -88,6 +98,11 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
 #### Agent runtime
 - `HarnessAgentManager` — a registry that creates, lists, and streams many agents in one process.
 - `HarnessAgent` — exposes `call`, `stream`, `stream_events`, `aget_history`, `aappend_messages`, and `cancel`.
+- Each chat turn includes its local start date, weekday, time and UTC offset in a
+  request-only note. It uses `default_timezone` or the system timezone, stays
+  stable during tool calls and refreshes on explicit resume. Set
+  `HarnessAgentConfig(inject_current_time=False)` to omit the note and keep
+  the `current_time` tool.
 - Checkpointing via LangGraph `AsyncSqliteSaver` (or a octop-memory saver) for resumable chats.
 
 #### Model routing & providers
@@ -127,6 +142,7 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
 - Eligible conversation content is captured as **L0 raw events**, then distilled asynchronously into **L2 atoms** (`AtomCard`s) and **L3 entity pages**. Runtime failures are excluded; normal troubleshooting knowledge and explicit remember requests remain eligible.
 - Model failures raise after retries; retry eligibility follows LangChain's defaults, with the existing retry budget and backoff settings. Callers must handle exceptions from `call()` / streaming. Checkpoints retain failed tasks without adding a synthetic assistant reply. Hosts display errors separately; automatic team failure notifications use `configurable.octop_memory_capture_exclude=true` to keep diagnostics out of memory.
 - Powered by the octop-memory middleware; memory travels with the workspace.
+- Pass `on_aux_usage` on `HarnessAgentConfig` to receive `AuxUsageEvent` token telemetry from background memory LLM calls.
 - Recall is frozen once per user turn as a quoted historical reference appended
   **after** the original user text and attachments, with explicit source/role
   markers. This keeps the shared request prefix intact through the current user
@@ -210,13 +226,14 @@ config = HarnessAgentConfig(
 )
 ```
 
-Generated files are stored under `generated/images/` and `generated/videos/` in the agent workspace. The tools
-are deferred by default and become visible through the configured tool-search strategy only when needed.
-Expected provider failures return a structured, model-visible error envelope with retry guidance instead of
-terminating the agent stream.
+Generated files are stored under `generated/images/`, `generated/videos/`, and `generated/3d/` in the agent
+workspace. The tools (`generate_image`, `generate_video`, `generate_3d`) are deferred by default and become visible
+through the configured tool-search strategy only when needed. Expected provider failures return a structured,
+model-visible error envelope with retry guidance instead of terminating the agent stream.
 
-For separate image and video routes, configure named providers. Built-in adapters cover Volcengine Ark
-(Seedream/Seedance), Alibaba Cloud Model Studio (Wan), and MiniMax (image-01/H3):
+For separate image, video, and 3D routes, configure named providers. Built-in adapters cover Volcengine Ark
+(Seedream/Seedance), Alibaba Cloud Model Studio (Wan), MiniMax (image-01/H3), and Tencent Cloud TokenHub
+(Hy-Image / Hy-Video / Hy3D 3.6):
 
 ```python
 from octop_harness import HarnessAgentConfig, MediaGenerationConfig, MediaProviderConfig
@@ -263,7 +280,7 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
 
 ## How to Use
 
-Current release: **1.0.13**. See the [release notes](CHANGELOG.md).
+Current release: **1.0.17**. See the [release notes](CHANGELOG.md).
 
 ### Prerequisites
 - **Python 3.12+**
@@ -391,6 +408,22 @@ HITL `resume_hitl(thread_id, decisions)` retains the paused stream's user, tool
 selections and other request configuration across nested approvals. The host must
 authorize the resume caller. This context is process-local, isolated by thread,
 and released when the resumed stream finishes or the agent closes.
+
+### Continue a failed model call
+
+Hosts using the LangGraph protocol can set a unique server-generated
+`request.metadata["octop_turn_id"]` and pass `on_model_failure` to
+`agent.stream`. The synchronous callback receives the exception and a
+checkpoint descriptor. Return a delay in seconds to retry a transient
+failure or `None` to propagate it. Bound retries per logical turn in the
+host. The protocol checks the pending model task again after waiting and
+continues with no new graph input. The host receives `turn.retrying` frames.
+
+For a separate, user-initiated continuation, validate ownership and tool
+permissions again. Use the same thread with a fresh turn ID, an empty
+message list and the saved descriptor as `resume_checkpoint`. Never accept
+a descriptor directly from the client. Approval decisions still use
+`resume_hitl`. This feature requires a checkpointer and a single writer per thread.
 
 ### Scheduled SQLite checkpoint backups
 
