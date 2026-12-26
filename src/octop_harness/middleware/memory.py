@@ -32,9 +32,10 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import AgentState, PrivateStateAttr
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from octop_harness.middleware.checkpoint_backup import (
@@ -333,7 +334,12 @@ def _bg_pool() -> _BackgroundExecutor:
         return _BG_POOL
 
 
-class MemoryMiddleware(AgentMiddleware[Any, Any]):
+class _MemoryState(AgentState[Any]):
+    # Keep the pre-model boundary with its graph execution, including across retries.
+    memory_step_cursor: NotRequired[Annotated[int, PrivateStateAttr]]
+
+
+class MemoryMiddleware(AgentMiddleware[_MemoryState, Any]):
     """Wire ``MemoryService`` / JSONL into the agent loop.
 
     Args:
@@ -374,6 +380,8 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
     def name(self) -> str:
         """Distinct name to avoid collision with deepagents' MemoryMiddleware."""
         return "HarnessMemoryMiddleware"
+
+    state_schema = _MemoryState
 
     def __init__(
         self,
@@ -437,11 +445,6 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         self._maintenance_lock = threading.Lock()
         self._maintenance_stopped = False
         self._maintenance_running = threading.Lock()
-        # Per-thread snapshot of the message count at ``before_model`` time
-        # so ``after_model`` can record only the messages produced this turn.
-        # Keyed by thread id rather than ``self`` to stay correct under parallel
-        # subagents.
-        self._cursors: dict[int, int] = {}
         # Track session_id -> set of thread_ids seen, for ``end_session``.
         # We treat one langgraph thread_id as one logical session for now;
         # callers wanting cross-thread sessions can pass an explicit one in
@@ -490,9 +493,10 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         and legacy history are never retroactively filled with today's memories.
         LangGraph's add_messages reducer replaces the stamped message by ID.
         """
+        update: dict[str, Any] = {}
         try:
             messages = _extract_messages(state)
-            self._cursors[threading.get_ident()] = len(messages)
+            update["memory_step_cursor"] = len(messages)
             if (
                 self._service is not None
                 and self._recall_inject_enabled
@@ -506,10 +510,10 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                     if str(path).replace("\\", "/").rsplit("/", 1)[-1] in {"USER.md", "MEMORY.md"}
                 }
                 stamped = self._prepare_recall(messages[-1], runtime, manual_context=manual_context or None)
-                return {"messages": [stamped]}
+                update["messages"] = [stamped]
         except Exception:  # pragma: no cover - never raise into the user turn; pylint: disable=broad-except
             logger.warning("MemoryMiddleware before_model failed", exc_info=True)
-        return None
+        return update or None
 
     def wrap_model_call(
         self,
@@ -544,7 +548,15 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         """
         try:
             messages = _extract_messages(state)
-            cursor = self._cursors.pop(threading.get_ident(), 0)
+            # Older checkpoints lack the cursor. Only consume the latest model
+            # response in that case, never replay the full conversation.
+            cursor = (
+                state.get("memory_step_cursor")
+                if isinstance(state, dict)
+                else getattr(state, "memory_step_cursor", None)
+            )
+            if cursor is None:
+                cursor = max(0, len(messages) - 1)
             new_messages: list[BaseMessage] = list(messages[cursor:]) if cursor <= len(messages) else []
             if not new_messages:
                 return
