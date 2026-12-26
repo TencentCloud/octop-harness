@@ -139,6 +139,24 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
   `memory_search` / `memory_get` retrieve additional history.
   CI checks released-library compatibility separately from the classified-save
   source contract pinned to the companion memory PR revision.
+- Trusted Python hosts can enable local vector recall with
+  `HarnessAgentConfig(memory_embedding_config={"enabled": True, "provider": "onnx", "model": "/path/to/encoder", "dimensions": 768, "directory": "/path/to/private/index"})`.
+  Use an ONNX-capable build of `octop-memory[chroma]` with `onnxruntime`, `tokenizers`
+  and `numpy`. Version 1.0.9 lacks the ONNX provider. Set `dimensions` to the encoder's
+  output size. Supply a trusted local directory for each model containing
+  `tokenizer.json` and either `model.onnx` or `onnx/model.onnx`. The loader reads only
+  local files. The option defaults to off. JSON import and export omit
+  it, so supply it on each startup. Unsupported providers and memory versions
+  without ONNX support fail at startup. When replacing the encoder, change its
+  `revision`. To index existing memories, run `agent.memory.managed_embedding.sync()`
+  during maintenance, then check `sync(status_only=True)` for pending or stale entries.
+  For encoders that require the first token, set `pooling="cls"`. The default is `"mean"`.
+  Harness checks support for CLS pooling, `contextual_query=True` and a configured
+  `reranker={"model": "/path/to/local/ranker", "threads": 2}` before opening the model
+  or index. Startup errors list unsupported options. Older ONNX builds still support
+  mean pooling with contextual queries and reranking disabled.
+  Use a new runtime after changing the configuration. The last shared runtime to close
+  releases the index.
 - Eligible conversation content is captured as **L0 raw events**, then distilled asynchronously into **L2 atoms** (`AtomCard`s) and **L3 entity pages**. Runtime failures are excluded; normal troubleshooting knowledge and explicit remember requests remain eligible.
 - Model failures raise after retries; retry eligibility follows LangChain's defaults, with the existing retry budget and backoff settings. Callers must handle exceptions from `call()` / streaming. Checkpoints retain failed tasks without adding a synthetic assistant reply. Hosts display errors separately; automatic team failure notifications use `configurable.octop_memory_capture_exclude=true` to keep diagnostics out of memory.
 - Powered by the octop-memory middleware; memory travels with the workspace.

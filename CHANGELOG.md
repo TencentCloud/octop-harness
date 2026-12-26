@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- Python 宿主可用 `memory_embedding_config` 显式启用本地 ONNX 召回。共享实例按模型配置隔离，最后一个引用释放后由记忆库关闭索引。默认关闭，JSON 不导入也不导出该选项。
+
+### 修复
+
+- 本地 ONNX 启动时检查上下文查询、重排和 CLS 池化所需的记忆库能力，避免旧版静默忽略配置。启动失败的实例不会释放其他实例持有的共享记忆。
+- 关闭记忆运行时后，等待已接收的后台任务结束再解除核对回调，避免循环引用使本地分词器延迟到后续请求时才回收。
+
 ## [1.0.17] - 2026-12-24
 
 ### 新增
