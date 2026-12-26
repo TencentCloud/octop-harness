@@ -11,6 +11,7 @@ Requires ``opensandbox>=0.1.16``. Install with::
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import shlex
@@ -28,6 +29,12 @@ from deepagents.backends.protocol import (
     FileUploadResponse,
 )
 from deepagents.backends.sandbox import BaseSandbox
+
+from octop_harness.backends.utils import (
+    sandbox_read_bytes_range,
+    sandbox_read_text_bounded,
+    sandbox_stat_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +175,27 @@ class OpenSandbox(BaseSandbox):
             exit_code=int(getattr(execution, "exit_code", 0) or 0),
             truncated=False,
         )
+
+    def stat_file(self, path: str) -> dict[str, Any] | None:
+        """Probe exact byte size, directory flag, and mtime inside the sandbox."""
+        return sandbox_stat_file(self, path)
+
+    async def astat_file(self, path: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.stat_file, path)
+
+    def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        """Read at most *max_bytes* bytes starting at *offset* from a sandbox file."""
+        return sandbox_read_bytes_range(self, path, offset=offset, max_bytes=max_bytes)
+
+    async def aread_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        return await asyncio.to_thread(lambda: self.read_bytes_range(path, offset=offset, max_bytes=max_bytes))
+
+    def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters from a sandbox file without full-file loads."""
+        return sandbox_read_text_bounded(self, path, limit=limit)
+
+    async def aread_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        return await asyncio.to_thread(lambda: self.read_text_bounded(path, limit=limit))
 
     def mkdir_path(self, path: str) -> None:
         """Create a directory inside the sandbox.

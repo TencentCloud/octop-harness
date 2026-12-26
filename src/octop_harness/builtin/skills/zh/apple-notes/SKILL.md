@@ -23,22 +23,6 @@ prerequisites:
 
 # Apple Notes
 
-## Harness-agent 工具
-
-本技能从 Octop 移植。使用以下 harness/deepagents 工具：
-
-| 概念 | 工具 |
-|---------|------|
-| Shell | `execute` |
-| 读/写/编辑文件 | `read_file`, `write_file`, `edit_file` |
-| 查找文件/搜索内容 | `glob`, `grep` |
-| 获取 URL | `web_fetch` |
-| 浏览器自动化 | `browser_use` |
-| 子代理工作 | `task` |
-| 记忆 | `memory_store`, `memory_recall`, `memory_search` |
-
-内置技能文件位于 `/_builtin_skills/<name>/`。用户安装的技能位于 `/skills/<name>/`。
-
 使用 `memo` 直接从终端管理 Apple Notes。笔记通过 iCloud 在所有 Apple 设备间同步。
 
 ## 先决条件
@@ -58,7 +42,7 @@ prerequisites:
 
 - Obsidian  vault 管理 → 使用 `obsidian` 技能
 - Bear Notes → 独立应用（此处不支持）
-- 快速仅代理笔记 → 改用 `memory_store`
+- 只需助手记住的信息 → 按系统提示中的记忆规则处理
 
 ## 快速参考
 
@@ -110,5 +94,5 @@ memo notes -ex                    # 导出为 HTML/Markdown
 ## 规则
 
 1. 当用户需要跨设备同步时，优先使用 Apple Notes（iPhone/iPad/Mac）
-2. 对于不需要同步的代理内部笔记，使用 `memory_store`
+2. 用户希望长期保留信息时，按记忆规则使用可用的 `memory_save`，成功后再确认。
 3. 对于 Markdown 原生知识管理，使用 `obsidian` 技能

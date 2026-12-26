@@ -18,7 +18,7 @@ metadata:
 
 Where memory is written is decided by the Memory section in the system prompt. This skill does not override that section. If workspace `AGENTS.md` still contains an older memory policy, the system prompt wins.
 
-When structured memory is on, these tools are available:
+When structured memory is on, use only the tools available for this request.
 
 - `memory_save(content, topic)`: one concise fact, preserving its scope. Confirm only after the tool succeeds.
 - `memory_search`: look up history.

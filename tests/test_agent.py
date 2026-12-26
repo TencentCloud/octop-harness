@@ -11,9 +11,10 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -23,6 +24,7 @@ from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES
 from octop_harness.config import HarnessAgentConfig, ModelConfig, ProviderConfig
 from octop_harness.memory.policy import render_memory_policy_prompt
 from octop_harness.middleware.bootstrap import BOOTSTRAP_FILENAME, BOOTSTRAPPED_MARKER
+from octop_harness.middleware.current_time import TURN_TIME_KEY
 from octop_harness.middleware.skill_filter import render_slash_skill_prompt
 from octop_harness.observability.logging import _HANDLER_NAME, _log_agent_id
 from octop_harness.request import ChatRequest
@@ -805,7 +807,7 @@ class TestHarnessAgentModelFactory:
 class TestAgetHistory:
     """Tests for HarnessAgent.aget_history()."""
 
-    def _make_agent(self, tmp_path: Path, checkpointer: Any) -> HarnessAgent:
+    def _make_agent(self, tmp_path: Path, checkpointer: Any, **overrides: Any) -> HarnessAgent:
         cfg = HarnessAgentConfig(
             name="hist-agent",
             workspace_dir=tmp_path,
@@ -821,6 +823,7 @@ class TestAgetHistory:
             default_model="p/text",
             checkpointer=checkpointer,
             memory_enabled=False,
+            **overrides,
         )
         with (
             patch("langchain_openai.ChatOpenAI", return_value=MagicMock()),
@@ -1185,6 +1188,110 @@ class TestAdeleteThread:
             await agent.adelete_thread("thread-1")
 
 
+class TestFileChangeLifecycle:
+    """Per-turn capture windows: pop/discard semantics and purge on teardown."""
+
+    def _make_agent(self, tmp_path: Path) -> HarnessAgent:
+        return TestAgetHistory()._make_agent(tmp_path, checkpointer=False)
+
+    def _record(self, agent: HarnessAgent, path: str, scope: str) -> None:
+        agent._file_changes.record(path, "old", "new", scope=scope)
+
+    def test_pop_drains_scope_once(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        self._record(agent, "a.md", "t1")
+        self._record(agent, "b.md", "t2")
+        drained = agent.pop_file_changes("t1")
+        assert [c["path"] for c in drained] == ["a.md"]
+        assert agent.pop_file_changes("t1") == []
+        # The other scope is untouched by the t1 drain.
+        assert [c["path"] for c in agent.pop_file_changes("t2")] == ["b.md"]
+
+    def test_discard_drops_scope(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        self._record(agent, "a.md", "t1")
+        agent.discard_file_changes("t1")
+        assert agent.pop_file_changes("t1") == []
+
+    def test_discard_all_clears_every_scope(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        self._record(agent, "a.md", "t1")
+        self._record(agent, "b.md", "t2")
+        agent.discard_all_file_changes()
+        assert agent.pop_file_changes("t1") == []
+        assert agent.pop_file_changes("t2") == []
+
+    def test_new_window_drops_stale_captures(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        self._record(agent, "a.md", "t1")
+        agent._start_file_change_window("t1", "t1")
+        assert agent.pop_file_changes("t1") == []
+
+    def test_pop_resolves_capture_scope_alias(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        # An override makes captures land under a different scope than the
+        # request's thread id; drain must follow the alias.
+        agent._start_file_change_window("t-req", "t-override")
+        self._record(agent, "a.md", "t-override")
+        drained = agent.pop_file_changes("t-req")
+        assert [c["path"] for c in drained] == ["a.md"]
+        assert agent.pop_file_changes("t-req") == []
+
+    @pytest.mark.asyncio
+    async def test_adelete_thread_purges_scope(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        self._record(agent, "a.md", "thread-1")
+        await agent.adelete_thread("thread-1")
+        assert agent.pop_file_changes("thread-1") == []
+
+    def test_close_clears_all_scopes(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        self._record(agent, "a.md", "t1")
+        self._record(agent, "b.md", "t2")
+        agent.close()
+        assert agent.pop_file_changes("t1") == []
+        assert agent.pop_file_changes("t2") == []
+
+
+class TestSubagentFileCaptureWiring:
+    """The shared capture middleware must ride every subagent spec."""
+
+    def _make_agent(self, tmp_path: Path, **overrides: Any) -> HarnessAgent:
+        spec = {
+            "name": "helper",
+            "description": "helps",
+            "prompt": "You help.",
+        }
+        return TestAgetHistory()._make_agent(
+            tmp_path,
+            checkpointer=False,
+            subagents=[spec],
+            **overrides,
+        )
+
+    def test_parent_chain_contains_capture_middleware(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)
+        assert agent._file_capture in agent._build_middleware()
+
+    def test_config_specs_get_capture_middleware(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path, subagents_auto_load=False)
+        specs = agent._resolve_subagents()
+        assert len(specs) == 1
+        middleware = specs[0]["middleware"]
+        assert agent._file_capture in middleware
+        # Resolution is idempotent and never mutates the config's own list.
+        again = agent._resolve_subagents()
+        assert again[0]["middleware"].count(agent._file_capture) == 1
+        assert "middleware" not in agent._config.subagents[0]
+
+    def test_workspace_merged_specs_get_capture_middleware(self, tmp_path: Path) -> None:
+        agent = self._make_agent(tmp_path)  # subagents_auto_load defaults True
+        specs = agent._resolve_subagents()
+        assert specs
+        for spec in specs:
+            assert agent._file_capture in spec["middleware"]
+
+
 class TestMcpIntegration:
     def test_loads_mcp_tools_and_middleware_when_configured(
         self,
@@ -1228,6 +1335,39 @@ class TestMcpIntegration:
         assert "github_search" in tool_names
         middleware_types = [type(m) for m in captured["middleware"]]
         assert MCPToolMiddleware in middleware_types
+
+    def test_first_runtime_server_obeys_turn_selection(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        from langchain.agents.middleware import ModelRequest
+        from langchain_core.tools import StructuredTool
+
+        from octop_harness.middleware.mcp_tools import MCPToolMiddleware
+
+        def recall(query: str) -> str:
+            """Look up a memory."""
+            return query
+
+        tool = StructuredTool.from_function(recall, name="memory_memory_search")
+        assert not cfg.mcp_server_configs
+        with mock_model_factory(), stub_create_deep_agent as build:
+            agent = HarnessAgent(cfg)
+            try:
+                agent.append_mcp_tools([tool])
+                agent.config.mcp_server_configs["memory"] = {"transport": "http", "url": "http://localhost/mcp/"}
+                middleware = next(m for m in build.call_args.kwargs["middleware"] if isinstance(m, MCPToolMiddleware))
+                for selection, expected in (([], []), (["memory"], [tool])):
+                    runtime = MagicMock()
+                    runtime.context = {"mcp_servers": selection}
+                    request = ModelRequest(model=MagicMock(), messages=[], tools=[tool], runtime=runtime)
+                    handler = MagicMock()
+                    middleware.wrap_model_call(request, handler)
+                    assert handler.call_args.args[0].tools == expected
+            finally:
+                agent.close()
 
     def test_mcp_default_servers_unknown_raises_at_init(
         self,
@@ -1748,10 +1888,14 @@ async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
     mock_model_factory: Callable[[], Any],
     stub_create_deep_agent: Any,
     close_on_pause: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import contextlib
     from copy import deepcopy
     from types import SimpleNamespace
+
+    times = iter(["morning", "unrelated", "afternoon", "evening"])
+    monkeypatch.setattr("octop_harness.agent.turn_time_reference", lambda *args, **kwargs: next(times))
 
     seen: list[dict[str, Any]] = []
     closed: list[str] = []
@@ -1781,6 +1925,7 @@ async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
         user="7",
         agent_id="designer",
         mcp_servers=["open-design__one"],
+        allowed_tools=["ask_user_question"],
         configurable={"locale": "zh", "session_key": "session", "knowledge_base_ids": ["kb"]},
     )
     expected = request.to_runnable_config()["configurable"]
@@ -1800,12 +1945,34 @@ async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
             _ = [c async for c in nested]
         assert closed == ["stream", "stream", "resume"]
         _ = [c async for c in agent.resume_hitl("design-thread", [{"type": "approve"}])]
-        assert seen == [expected, expected]
+        assert seen == [{**expected, TURN_TIME_KEY: time} for time in ("afternoon", "evening")]
         assert "design-thread" not in agent._hitl_resume_configs
         assert "other-thread" in agent._hitl_resume_configs
     finally:
         await agent.aclose()
     assert agent._hitl_resume_configs == {}
+
+
+@pytest.mark.parametrize("auto_load", [False, True])
+def test_managed_subagents_receive_turn_tool_filter(
+    cfg: HarnessAgentConfig,
+    mock_model_factory: Callable[[], AbstractContextManager[MagicMock]],
+    stub_create_deep_agent: AbstractContextManager[MagicMock],
+    auto_load: bool,
+) -> None:
+    from octop_harness.middleware.tools_filter import ToolsFilterMiddleware
+
+    cfg.subagents_auto_load = auto_load
+    cfg.subagents = [
+        {"name": "reader", "description": "Read public files", "system_prompt": "Read only requested files."}
+    ]
+    with mock_model_factory(), stub_create_deep_agent as create, HarnessAgent(cfg):
+        assert create.call_args is not None
+        specs = cast(list[dict[str, object]], create.call_args.kwargs["subagents"])
+        spec = next(spec for spec in specs if spec["name"] == "reader")
+        middleware = spec["middleware"]
+        assert isinstance(middleware, list)
+        assert any(isinstance(item, ToolsFilterMiddleware) for item in cast(list[object], middleware))
 
 
 def test_summarization_factory_patch_is_exclusive() -> None:
@@ -1845,3 +2012,122 @@ def test_summarization_factory_patch_is_exclusive() -> None:
     second.join(timeout=2)
     assert second_in.is_set()
     assert graph.create_summarization_middleware is original
+
+
+@pytest.mark.asyncio
+async def test_resume_hitl_cancel_releases_in_flight(cfg: HarnessAgentConfig) -> None:
+    """Cancelling a hung resume_hitl stream must exit promptly and release _in_flight."""
+    import asyncio
+    import threading
+
+    started = asyncio.Event()
+
+    async def _hung_resume(*_args: object, **_kwargs: object):
+        started.set()
+        yield {"type": "token", "content": "before hang"}
+        await asyncio.Event().wait()
+
+    agent = object.__new__(HarnessAgent)
+    agent._config = cfg
+    agent._lifecycle_lock = threading.Lock()
+    agent._in_flight = 0
+    agent._close_pending = False
+    agent._cancel_events = {}
+    agent._hitl_resume_configs = {}
+    agent._file_changes = MagicMock()
+    agent._file_change_scope_alias = {}
+    agent._capture_scope_for = MagicMock(return_value=None)
+    agent._get_protocol = MagicMock(return_value=MagicMock(resume_stream=_hung_resume))
+
+    received: list[Any] = []
+
+    async def _consume() -> None:
+        async for chunk in agent.resume_hitl("t-hung", [{"type": "approve"}]):
+            received.append(chunk)
+
+    task = asyncio.create_task(_consume())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)
+    assert agent._in_flight == 1
+
+    agent.cancel("t-hung")
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert received == [{"type": "token", "content": "before hang"}]
+    assert agent._in_flight == 0
+    assert "t-hung" not in agent._cancel_events
+
+
+@pytest.mark.asyncio
+async def test_iter_until_cancelled_bounds_uninterruptible_next_and_close() -> None:
+    """Even if __anext__ or aclose ignores cancellation, _iter_until_cancelled exits within timeout."""
+    import asyncio
+
+    entered = asyncio.Event()
+
+    class _StubbornStream:
+        def __aiter__(self) -> _StubbornStream:
+            return self
+
+        async def __anext__(self) -> dict[str, Any]:
+            entered.set()
+            while True:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    # Simulate an uninterruptible await that swallows cancellation.
+                    await asyncio.sleep(10.0)
+
+        async def aclose(self) -> None:
+            await asyncio.Event().wait()
+
+    agent = object.__new__(HarnessAgent)
+    agent._CANCEL_DRAIN_TIMEOUT_S = 0.05  # type: ignore[misc]
+
+    # Case 1: cancel_event.set()
+    cancel_event = asyncio.Event()
+    task = asyncio.create_task(agent._iter_until_cancelled(_StubbornStream(), cancel_event).__anext__())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    cancel_event.set()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(task, timeout=1.0)
+
+    # Case 2: outer task.cancel()
+    entered.clear()
+    cancel_event2 = asyncio.Event()
+    task2 = asyncio.create_task(agent._iter_until_cancelled(_StubbornStream(), cancel_event2).__anext__())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task2, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event(cfg: HarnessAgentConfig) -> None:
+    """An exiting stream must not remove a newer stream's cancel_event for the same thread_id."""
+    import asyncio
+    import threading
+
+    newer_event = asyncio.Event()
+
+    async def _quick_resume(*_args: object, **_kwargs: object):
+        agent._cancel_events["t-race"] = newer_event
+        yield {"type": "token", "content": "ok"}
+
+    agent = object.__new__(HarnessAgent)
+    agent._config = cfg
+    agent._lifecycle_lock = threading.Lock()
+    agent._in_flight = 0
+    agent._close_pending = False
+    agent._cancel_events = {}
+    agent._hitl_resume_configs = {}
+    agent._file_changes = MagicMock()
+    agent._file_change_scope_alias = {}
+    agent._capture_scope_for = MagicMock(return_value=None)
+    agent._get_protocol = MagicMock(return_value=MagicMock(resume_stream=_quick_resume))
+
+    chunks = [c async for c in agent.resume_hitl("t-race", [{"type": "approve"}])]
+
+    assert chunks == [{"type": "token", "content": "ok"}]
+    assert agent._cancel_events.get("t-race") is newer_event
+    assert agent._in_flight == 0

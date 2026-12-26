@@ -70,6 +70,32 @@ def test_tool_guard_round_trip_dict() -> None:
     assert restored.tool_guard.mode == "warn"
 
 
+def test_readonly_shell_command_accepts_plain_reads() -> None:
+    from octop_harness.security.tool_guard import is_readonly_shell_command
+
+    assert is_readonly_shell_command("ls -la")
+    assert is_readonly_shell_command("cat README.md")
+    assert is_readonly_shell_command("git status --short")
+    assert is_readonly_shell_command("rg TODO src")
+    assert is_readonly_shell_command("find . -name '*.py'") is False  # glob char is not plain
+
+
+def test_readonly_shell_command_rejects_writes_and_chains() -> None:
+    from octop_harness.security.tool_guard import is_readonly_shell_command
+
+    assert is_readonly_shell_command("ls; rm -rf /") is False
+    assert is_readonly_shell_command("cat a > b") is False
+    assert is_readonly_shell_command("ls | wc -l") is False
+    assert is_readonly_shell_command("echo $(whoami)") is False
+    assert is_readonly_shell_command("find . -delete") is False
+    assert is_readonly_shell_command("find . -exec rm {} +") is False
+    assert is_readonly_shell_command("git branch new-topic") is False
+    assert is_readonly_shell_command("python script.py") is False
+    assert is_readonly_shell_command("FOO=bar ls") is False
+    assert is_readonly_shell_command("") is False
+    assert is_readonly_shell_command(None) is False
+
+
 def test_list_guard_rule_catalog_nonempty() -> None:
     from octop_harness.security.tool_guard import list_guard_rule_catalog
 

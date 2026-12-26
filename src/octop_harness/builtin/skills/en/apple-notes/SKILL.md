@@ -23,22 +23,6 @@ prerequisites:
 
 # Apple Notes
 
-## Harness-agent tools
-
-This skill was ported from Octop. Use these harness/deepagents tools:
-
-| Concept | Tool |
-|---------|------|
-| Shell | `execute` |
-| Read / write / edit files | `read_file`, `write_file`, `edit_file` |
-| Find files / search content | `glob`, `grep` |
-| Fetch URLs | `web_fetch` |
-| Browser automation | `browser_use` |
-| Subagent work | `task` |
-| Memory | `memory_store`, `memory_recall`, `memory_search` |
-
-Builtin skill files live under `/_builtin_skills/<name>/`. User-installed skills live under `/skills/<name>/`.
-
 Use `memo` to manage Apple Notes directly from the terminal. Notes sync across all Apple devices via iCloud.
 
 ## Prerequisites
@@ -58,7 +42,7 @@ Use `memo` to manage Apple Notes directly from the terminal. Notes sync across a
 
 - Obsidian vault management → use the `obsidian` skill
 - Bear Notes → separate app (not supported here)
-- Quick agent-only notes → use `memory_store` instead
+- Notes for the assistant alone → follow the memory policy in the system prompt
 
 ## Quick Reference
 
@@ -110,5 +94,5 @@ memo notes -ex                    # Export to HTML/Markdown
 ## Rules
 
 1. Prefer Apple Notes when user wants cross-device sync (iPhone/iPad/Mac)
-2. Use `memory_store` for agent-internal notes that don't need to sync
+2. For durable facts, use `memory_save` when available and permitted by the memory policy. Confirm only after it succeeds.
 3. Use the `obsidian` skill for Markdown-native knowledge management
