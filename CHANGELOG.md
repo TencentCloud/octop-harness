@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 记忆采集按图状态保存模型调用前的消息位置，避免并发会话互相覆盖位置，或从检查点恢复时将历史提问合并到当前轮。
+- 修复从旧检查点恢复后使用 `ToolStrategy` 时 JSONL 会话日志漏记本轮问答的问题。
+
 ## [1.0.17] - 2026-12-24
 
 ### 新增
