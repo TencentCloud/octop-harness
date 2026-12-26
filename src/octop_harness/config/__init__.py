@@ -902,6 +902,9 @@ class HarnessAgentConfig:
     manual_document_policy: Literal["auto", "user", "agent"] = "auto"
     memory_backend: str | dict[str, Any] | Any = "sqlite"
     memory_backend_config: dict[str, Any] | None = None  # backend-specific settings
+    # Trusted, Python-only local model settings. Memory owns indexing and persistence.
+    # Require enabled=True and provider="onnx" to opt in. Never read from agent JSON.
+    memory_embedding_config: dict[str, Any] | None = field(default=None, kw_only=True, repr=False)
     memory_jsonl_enabled: bool = True
     memory_jsonl_dir: str | Path | None = None  # None → {workspace}/sessions
 
@@ -1173,6 +1176,7 @@ class HarnessAgentConfig:
             "interrupt_on",
             "response_format",
             "on_aux_usage",
+            "memory_embedding_config",
         },
     )
 

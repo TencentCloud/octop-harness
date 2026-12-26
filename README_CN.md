@@ -102,6 +102,10 @@
 - 普通记忆写入和自动晋升后，通过 `BackendWorkspace` 读取当前手动文档做核对，不刷新聊天快照。明确冲突以手动文档为准：旧 Atom 软停用，替代事实转 candidate，原证据保留；`memory_save` 会提示冲突或检查未完成。重复 Atom 保留，仅对已包含相同信息的会话快照抑制召回。语义不确定/模型不可用时不强制停用，宿主应展示待核对状态。文件工具防护不替代宿主的 shell/OS 权限策略。
 - 用户说「记住」时，Agent 使用 `memory_save(content, topic, kind)` 直接保存到 octop-memory；当前对话模型选择 Fact、Preference、Decision 或 Task，不增加分类模型调用。省略仍为 Fact，类别与主题、实体类型分别处理。分类保存依赖配套且尚未发布的 memory `save(kind=...)` API；连接旧版时会明确提示升级，不静默降级为事实。应先发布并接入 memory；在支持该 API 的版本发布前，依赖声明保留现有正式版。历史事实不变，保存 Task 不创建定时提醒。`memory_search` / `memory_get` 用于补充历史召回。
   CI 分别验证已发布记忆库的兼容行为，以及固定到配套 memory PR 源码 revision 的分类契约。
+- 可信 Python 宿主可用 `HarnessAgentConfig(memory_embedding_config={"enabled": True, "provider": "onnx", "model": "/本地编码器目录", "dimensions": 768, "directory": "/私有索引目录"})` 启用本地向量召回。
+  需要支持 ONNX 的 `octop-memory[chroma]` 以及 `onnxruntime`、`tokenizers` 和 `numpy`。1.0.9 版尚未提供 ONNX 编码器。`dimensions` 按编码器实际输出维数填写。每个模型都应使用可信本地目录，内含 `tokenizer.json` 和 `model.onnx` 或 `onnx/model.onnx`。加载时不会自动下载文件。
+  选项默认关闭，JSON 不导入也不导出，每次启动需由宿主传入。不支持的提供方或缺少 ONNX 支持的记忆库会在启动时报错。替换编码器时更新 `revision`。已有记忆可在维护窗口运行 `agent.memory.managed_embedding.sync()` 建索引，随后用 `sync(status_only=True)` 检查待处理及过期条目。
+  按模型要求选取池化方式，默认 `pooling="mean"`，需要首个词元时设为 `pooling="cls"`。启用 CLS 池化、`contextual_query=True` 或 `reranker={"model": "/本地重排器目录", "threads": 2}` 时，宿主会在打开模型和索引前检查记忆库能力，并在启动错误中列出缺失项。旧版 ONNX 仍可使用均值池化并关闭上下文查询和重排。变更配置后需新建运行时，最后一个共享实例关闭时释放索引。
 - 自动召回在每轮首次调用模型前冻结，以带 source/role 标记的历史引用追加在当前用户原文和附件之后，让公共请求前缀尽可能延伸到完整用户输入。系统规则禁止把引用里的旧问题当成新请求；系统提示在各轮保持稳定，工具续跑和后续轮次复用历史快照，不刷新先前的召回。checkpoint 精确重放已有 v1 快照，聊天历史和记忆采集仍保留用户原文。
 - 排查召回时，将 `octop_harness.middleware.memory` 日志级别设为 DEBUG。`recall_inject` 会记录 `query_chars` 和 `query_sha256`：对实际传入 recall 的完整查询去除首尾空白后，以 UTF-8 计算 SHA-256，取前 16 位十六进制字符。按同样方法计算疑似查询的指纹即可检索、对账；长查询不会在计算前被截断，日志不输出查询原文。
 - `HarnessAgentConfig(memory_recall_inject_enabled=False)` 可关闭新的自动召回，保留记忆工具和旧回合快照的精确重放。
