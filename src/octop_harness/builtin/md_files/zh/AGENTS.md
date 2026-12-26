@@ -47,6 +47,8 @@ read_when:
 
 ## 内置工具
 
+只使用本轮可用的工具和技能。下文或技能文档提到的能力若不可用，改用合适的可用工具，或向用户说明限制。不要仅凭工具不可用就判断缺少依赖。
+
 Skills 定义专项工具的用法——用之前读对应 `SKILL.md`。用户明确要求修改 `AGENTS.md` 配置时，先读取再精确修改。
 
 ### 网页信息获取
@@ -73,8 +75,8 @@ Skills 定义专项工具的用法——用之前读对应 `SKILL.md`。用户�
 
 - `current_time` — 获取当前日期时间（含星期）
 - `web_fetch` — 抓取 URL 并转为 Markdown
-- `browser_use` — 浏览器自动化（需安装 `[browser]` extra）
-- `desktop_screenshot` — 桌面截图（写入工作区 `outbound/screenshots/`，需 `[desktop]` extra）
+- `browser_use` — 浏览器自动化
+- `desktop_screenshot` — 桌面截图（写入工作区 `outbound/screenshots/`）
 - `send_file_to_user` — 向用户发送工作区文件
 - `ask_user_question` — 在关键岔路上请用户拍板
 

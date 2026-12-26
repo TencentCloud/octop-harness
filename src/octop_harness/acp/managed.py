@@ -375,7 +375,18 @@ def _hitl_payload(permission: Any) -> dict[str, Any]:
         summary = ""
     elif not summary and name != "external-agent":
         summary = name
-    request: dict[str, Any] = {"name": name, "args": {"summary": summary} if summary else {}}
+    args: dict[str, str] = {}
+    if summary:
+        args["summary"] = summary
+    command = getattr(permission, "command", None)
+    if isinstance(command, str) and command.strip():
+        args["command"] = command.strip()
+    paths = getattr(permission, "paths", None)
+    if isinstance(paths, list):
+        shown = [str(path).strip() for path in paths if str(path).strip()]
+        if shown:
+            args["path"] = "\n".join(shown)
+    request: dict[str, Any] = {"name": name, "args": args}
     if summary:
         request["description"] = summary
     return {

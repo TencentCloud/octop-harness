@@ -54,9 +54,7 @@ GitHub (or any HTTPS-accessible Git server) is enough.
 
 ### 1. Identify the workspace skills directory
 
-The user's installable Skills live at ``{workspace}/skills/``. Use
-``current_time`` or ``execute_shell_command pwd`` to get oriented if
-the path is ambiguous, then:
+The user's installable Skills live at ``{workspace}/skills/``. If the path is unclear and `execute` is available, run `pwd` to check the working directory. Then create the skills directory if needed.
 
 ```bash
 SKILLS_DIR="<workspace>/skills"

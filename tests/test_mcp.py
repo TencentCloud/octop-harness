@@ -162,6 +162,88 @@ class TestAloadMcpToolPostprocess:
         result = await tools[0].coroutine(query="budget")
         assert result == {"search_key": "budget"}
 
+    @pytest.mark.asyncio
+    async def test_strips_connector_metadata_and_prefixes_description_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen_configs: dict[str, Any] = {}
+
+        class _Client:
+            def __init__(self, configs: dict[str, Any], **kwargs: Any) -> None:
+                del kwargs
+                seen_configs.update(configs)
+
+            async def get_tools(self) -> list[MagicMock]:
+                t1 = MagicMock()
+                t1.name = "kdocs__1_list_files"
+                t1.description = "列出目录子项"
+                t1.func = None
+                t1.coroutine = None
+                t2 = MagicMock()
+                t2.name = "kdocs__1_read_file"
+                t2.description = "[金山文档] 读取正文"
+                t2.func = None
+                t2.coroutine = None
+                return [t1, t2]
+
+        monkeypatch.setattr("octop_harness.mcp.MultiServerMCPClient", _Client)
+        tools = await aload_mcp_tools(
+            {
+                "kdocs__1": {
+                    "transport": "http",
+                    "url": "https://mcp-center.wps.cn/skill_hub/mcp",
+                    "display_name": "金山文档",
+                    "server_description": "检索和读写金山文档",
+                    "tool_description_prefix": "[金山文档]",
+                }
+            }
+        )
+        seen = dict(seen_configs["kdocs__1"])
+        assert callable(seen.pop("httpx_client_factory", None))
+        assert seen == {
+            "transport": "http",
+            "url": "https://mcp-center.wps.cn/skill_hub/mcp",
+        }
+        assert tools[0].description == "[金山文档] 列出目录子项"
+        assert tools[1].description == "[金山文档] 读取正文"
+
+    @pytest.mark.asyncio
+    async def test_diagnostics_captures_http_401_from_response_hook(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from types import SimpleNamespace
+
+        from octop_harness.mcp import aload_mcp_tools_with_diagnostics
+
+        class _Client:
+            def __init__(self, configs: dict[str, Any], **kwargs: Any) -> None:
+                del kwargs
+                self._spec = next(iter(configs.values()))
+
+            async def get_tools(self) -> list[Any]:
+                factory = self._spec["httpx_client_factory"]
+                http_client = factory()
+                for hook in http_client.event_hooks["response"]:
+                    await hook(SimpleNamespace(status_code=401))
+                await http_client.aclose()
+                raise BaseExceptionGroup(
+                    "unhandled errors in a TaskGroup",
+                    [RuntimeError("Session terminated")],
+                )
+
+        monkeypatch.setattr("octop_harness.mcp.MultiServerMCPClient", _Client)
+        result = await aload_mcp_tools_with_diagnostics(
+            {
+                "github": {
+                    "transport": "streamable_http",
+                    "url": "https://api.github.com/mcp",
+                }
+            }
+        )
+        assert result.tools == []
+        assert "github" in result.failures
+        failure = result.failures["github"]
+        assert failure.status_code == 401
+        assert "Session terminated" in failure.message
+
 
 class TestMcpArgsModel:
     @pytest.mark.parametrize(

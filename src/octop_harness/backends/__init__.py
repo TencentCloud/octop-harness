@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -70,9 +71,15 @@ _BUILTIN_TYPES: frozenset[str] = frozenset(
         "obs",  # Huawei Cloud OBS (uses official esdk-obs-python)
         "docker",  # agent-scoped Docker sandbox ([docker] extra)
         "cubesandbox",  # remote CubeSandbox ([cubesandbox] extra)
+        "e2b_compat",  # remote E2B-compatible sandbox ([e2b_compat] extra)
         "opensandbox",  # remote OpenSandbox ([opensandbox] extra)
     },
 )
+
+EXECUTION_BACKEND_TYPES: frozenset[str] = frozenset(
+    {"local_shell", "docker", "opensandbox", "cubesandbox", "e2b_compat"}
+)
+_REMOTE_SANDBOX_TYPES: frozenset[str] = frozenset({"opensandbox", "cubesandbox", "e2b_compat"})
 
 # Host-wide virtual root. deepagents middleware writes conversation history
 # under ``{artifacts_root}/conversation_history``; without a workspace-scoped
@@ -195,6 +202,8 @@ def resolve_backend(
         return _build_opensandbox(kwargs)
     if backend_type == "cubesandbox":
         return _build_cubesandbox(kwargs)
+    if backend_type == "e2b_compat":
+        return _build_e2b_compat(kwargs)
     # Unreachable: ``backend_type`` was already validated against ``_BUILTIN_TYPES``.
     raise AssertionError(f"unhandled backend type {backend_type!r}")  # pragma: no cover
 
@@ -451,7 +460,7 @@ def _build_composite(
     return MountedCompositeBackend(default=resolved_default, routes=resolved_routes, **kwargs)
 
 
-def spec_supports_execution(spec: Any) -> bool:
+def spec_supports_execution(spec: Any, *, include_routes: bool = False) -> bool:
     """Predict ``deepagents.supports_execution`` for a backend *spec*.
 
     Answers "would the resolved backend run shell commands?" without
@@ -459,25 +468,114 @@ def spec_supports_execution(spec: Any) -> bool:
     need the capability, not a live backend.
 
     Mirrors the deepagents rule: a ``composite`` spec delegates to its
-    ``default`` sub-spec (routes are ignored, as in ``CompositeBackend``), and
-    ``local_shell`` / ``docker`` / ``opensandbox`` / ``cubesandbox`` are the shell-capable builtins. Pre-built
-    backend instances are inspected directly.
+    ``default`` sub-spec (routes are ignored unless ``include_routes=True``),
+    and ``local_shell`` / ``docker`` / ``opensandbox`` / ``cubesandbox`` /
+    ``e2b_compat`` are the shell-capable builtins. Pre-built backend instances
+    are inspected directly.
     """
     if spec is None:
         spec = DEFAULT_BACKEND_SPEC
 
     if isinstance(spec, str):
-        spec = {"type": spec}
+        spec = {"type": spec.strip().lower()}
 
     if not isinstance(spec, dict):
         from deepagents.middleware.filesystem import supports_execution
 
         return supports_execution(cast("BackendProtocol", spec))
 
-    if spec.get("type") == "composite":
+    kind = str(spec.get("type") or "").strip().lower()
+    if kind == "composite":
         default = spec.get("default")
-        return default is not None and spec_supports_execution(default)
-    return spec.get("type") in {"local_shell", "docker", "opensandbox", "cubesandbox"}
+        if default is not None and spec_supports_execution(default, include_routes=include_routes):
+            return True
+        if include_routes:
+            routes = spec.get("routes")
+            if isinstance(routes, dict):
+                return any(spec_supports_execution(route, include_routes=True) for route in routes.values())
+        return False
+    return kind in EXECUTION_BACKEND_TYPES
+
+
+def _iter_spec_leaves(spec: Any) -> list[Any]:
+    """Flatten a spec tree (recursing into composite ``default`` and ``routes``)."""
+    if isinstance(spec, dict) and str(spec.get("type") or "").strip().lower() == "composite":
+        leaves: list[Any] = []
+        if "default" in spec:
+            leaves.extend(_iter_spec_leaves(spec.get("default")))
+        routes = spec.get("routes")
+        if isinstance(routes, dict):
+            for route in routes.values():
+                leaves.extend(_iter_spec_leaves(route))
+        return leaves
+    return [spec]
+
+
+def spec_has_ephemeral_sandbox(spec: Any) -> bool:
+    """True when *spec* (or any composite child) creates an ephemeral remote sandbox."""
+    for leaf in _iter_spec_leaves(spec):
+        if isinstance(leaf, str):
+            if leaf.strip().lower() in {"opensandbox", "e2b_compat"}:
+                return True
+        elif isinstance(leaf, dict):
+            kind = str(leaf.get("type") or "").strip().lower()
+            if kind == "opensandbox":
+                return True
+            if kind == "e2b_compat" and e2b_compat_spec_lifecycle(leaf) == "ephemeral":
+                return True
+    return False
+
+
+def spec_has_remote_sandbox(spec: Any) -> bool:
+    """True when *spec* (or any composite child) resolves to a remote sandbox backend."""
+    for leaf in _iter_spec_leaves(spec):
+        if isinstance(leaf, str):
+            if leaf.strip().lower() in _REMOTE_SANDBOX_TYPES:
+                return True
+        elif isinstance(leaf, dict):
+            kind = str(leaf.get("type") or "").strip().lower()
+            if kind in _REMOTE_SANDBOX_TYPES:
+                return True
+    return False
+
+
+def destroy_persistent_sandbox(
+    spec: Any,
+    *,
+    scopes: Collection[str] | None = None,
+) -> int:
+    """Destroy persistent remote sandboxes described by *spec*.
+
+    Recurses through ``composite`` specs so every matching leaf is terminated.
+    When *scopes* is provided (e.g. ``("agent",)``), only persistent sandboxes
+    whose effective scope is in *scopes* are destroyed. Returns the number of
+    remote sandboxes destroyed.
+    """
+    allowed_scopes = {s.strip().lower() for s in scopes} if scopes is not None else None
+    destroyed = 0
+    for leaf in _iter_spec_leaves(spec):
+        if not isinstance(leaf, dict):
+            continue
+        kind = str(leaf.get("type") or "").strip().lower()
+        if kind == "e2b_compat":
+            if e2b_compat_spec_lifecycle(leaf) != "persistent":
+                continue
+            if allowed_scopes is not None and e2b_compat_spec_scope(leaf) not in allowed_scopes:
+                continue
+            if destroy_e2b_compat_sandbox(leaf):
+                destroyed += 1
+        elif kind == "cubesandbox":
+            cube_scope = "agent"
+            for key in ("sandbox_scope", "octop_scope"):
+                raw_scope = str(leaf.get(key) or "").strip().lower()
+                if raw_scope in {"agent", "user"}:
+                    cube_scope = raw_scope
+                    break
+            if allowed_scopes is not None and cube_scope not in allowed_scopes:
+                continue
+            if destroy_cube_sandbox(leaf):
+                destroyed += 1
+    return destroyed
 
 
 def _looks_like_backend_instance(obj: Any) -> bool:
@@ -639,23 +737,45 @@ def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:
     return CubeSandbox(**spec)
 
 
+def _build_e2b_compat(kwargs: dict[str, Any]) -> BackendProtocol:
+    """Build a remote E2B-compatible sandbox using its optional ``[e2b_compat]`` extra."""
+    from octop_harness.backends.e2b_compat_sandbox import e2b_compat_backend_from_spec
+
+    return e2b_compat_backend_from_spec(kwargs)
+
+
 __all__ = [
     "DEFAULT_BACKEND_SPEC",
+    "EXECUTION_BACKEND_TYPES",
     "BackendWorkspace",
     "BubbledLocalShellBackend",
     "CubeSandbox",
+    "E2BCompatSandbox",
     "HarnessLocalShellBackend",
     "MountedCompositeBackend",
     "ProbeResult",
     "anchor_at_backend_root",
     "cos_spec_to_s3_compat",
+    "destroy_cube_sandbox",
+    "destroy_e2b_compat_sandbox",
+    "destroy_persistent_sandbox",
+    "e2b_compat_spec_lifecycle",
+    "e2b_compat_spec_scope",
     "probe_backend",
     "resolve_backend",
+    "spec_has_ephemeral_sandbox",
+    "spec_has_remote_sandbox",
     "spec_supports_execution",
 ]
 
 from octop_harness.backends.bwrap_shell import BubbledLocalShellBackend
-from octop_harness.backends.cube_sandbox import CubeSandbox
+from octop_harness.backends.cube_sandbox import CubeSandbox, destroy_cube_sandbox
+from octop_harness.backends.e2b_compat_sandbox import (
+    E2BCompatSandbox,
+    destroy_e2b_compat_sandbox,
+    e2b_compat_spec_lifecycle,
+    e2b_compat_spec_scope,
+)
 from octop_harness.backends.local_shell import HarnessLocalShellBackend
 from octop_harness.backends.probe import ProbeResult, probe_backend
 from octop_harness.backends.s3_backend import cos_spec_to_s3_compat

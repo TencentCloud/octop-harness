@@ -902,3 +902,425 @@ class TestSystemFilesPath:
         ws = BackendWorkspace(fs_backend, tmp_path, system_files_path=".octop")
         ws.init_workspace(include_md_files=False, include_skills=False, include_agents=False)
         assert (tmp_path / ".octop").is_dir()
+
+
+class TestBoundedReadAndStat:
+    """Bounded read_text, stat/astat, and non-downloading local_file_path (#3229)."""
+
+    def test_read_text_reads_bounded_without_full_file_load(
+        self, fs_backend: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "huge.log"
+        target.write_text("A" * 1024 + "B" * 1024, encoding="utf-8")
+
+        def _forbid_full_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+            raise AssertionError("read_text must stream bounded chars, not call Path.read_text")
+
+        monkeypatch.setattr(Path, "read_text", _forbid_full_read_text)
+        ws = BackendWorkspace(fs_backend, tmp_path)
+        assert ws.read_text("huge.log", limit=16) == "A" * 16
+
+    def test_read_text_skips_invalid_utf8_on_local_file(self, fs_backend: Any, tmp_path: Path) -> None:
+        (tmp_path / "binary.dat").write_bytes(b"\xff\xfe\xfd" * 64)
+        ws = BackendWorkspace(fs_backend, tmp_path)
+        assert ws.read_text("binary.dat", limit=100) is None
+
+    def test_read_text_remote_backend_does_not_download_full_file(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        from deepagents.backends.protocol import ReadResult
+
+        backend = MagicMock()
+        backend.virtual_mode = True
+        backend.cwd = None
+        backend.root_dir = None
+        backend.read.return_value = ReadResult(file_data={"content": "hello world"}, error=None)
+        backend.download_files.side_effect = AssertionError("must not download full file in read_text")
+
+        ws = BackendWorkspace(backend, tmp_path)
+        assert ws.read_text("notes.txt", limit=5) == "hello"
+        backend.read.assert_called_once()
+        backend.download_files.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stat_and_astat_local_and_remote(self, fs_backend: Any, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        from deepagents.backends.protocol import LsResult
+
+        (tmp_path / "sample.txt").write_bytes(b"1234567890")
+        ws = BackendWorkspace(fs_backend, tmp_path)
+
+        st = ws.stat("sample.txt")
+        assert st is not None
+        assert st.size == 10
+        assert st.is_dir is False
+        assert st.local_path == (tmp_path / "sample.txt").resolve()
+        assert ws.local_file_path("sample.txt") == (tmp_path / "sample.txt").resolve()
+
+        ast = await ws.astat("sample.txt")
+        assert ast == st
+
+        # Remote backend: stat reads parent ls metadata without calling download_files.
+        remote = MagicMock()
+        remote.virtual_mode = True
+        remote.cwd = None
+        remote.root_dir = None
+        remote.ls.return_value = LsResult(
+            entries=[{"path": "/big.log", "is_dir": False, "size": 5_000_000_000}],
+            error=None,
+        )
+        remote.download_files.side_effect = AssertionError("stat must not download remote file")
+
+        remote_ws = BackendWorkspace(remote, tmp_path)
+        remote_st = remote_ws.stat("big.log")
+        assert remote_st is not None
+        assert remote_st.size == 5_000_000_000
+        assert remote_st.is_dir is False
+        assert remote_st.local_path is None
+        assert remote_ws.local_file_path("big.log") is None
+        remote.download_files.assert_not_called()
+
+    def test_sandbox_fs_never_stats_or_reads_same_named_host_file(self, tmp_path: Path) -> None:
+        """Non-mounted sandbox_fs backends must not probe host files even if root_dir/cwd is set."""
+        from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
+        from deepagents.backends.sandbox import BaseSandbox
+
+        host_dir = tmp_path / "host_ws"
+        host_dir.mkdir()
+        (host_dir / "secret.txt").write_text("HOST-SECRET", encoding="utf-8")
+
+        class _FakeMountedLookingSandbox(BaseSandbox):
+            sandbox_fs = True
+            virtual_mode = True
+            root_dir = str(host_dir)
+            cwd = host_dir
+
+            @property
+            def id(self) -> str:
+                return "fake-sandbox"
+
+            def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+                del command, timeout
+                return ExecuteResponse(output='{"error": "file_not_found"}', exit_code=0, truncated=False)
+
+            def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> Any:
+                raise AssertionError("read_text must not call BaseSandbox.read()")
+
+            def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+                return []
+
+            def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+                raise AssertionError("must not call download_files")
+
+        ws = BackendWorkspace(_FakeMountedLookingSandbox(), host_dir)
+        assert ws.local_file_path("secret.txt") is None
+        assert ws.stat("secret.txt") is None
+        assert ws.read_text("secret.txt") is None
+
+    @pytest.mark.asyncio
+    async def test_base_sandbox_bounded_read_and_stat(self, tmp_path: Path) -> None:
+        """BaseSandbox read_text and stat use bounded exec probes, never BaseSandbox.read()."""
+        import shlex
+        import subprocess
+        import sys
+
+        from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
+        from deepagents.backends.sandbox import BaseSandbox
+
+        sandbox_root = tmp_path / "sandbox_fs"
+        sandbox_root.mkdir()
+        host_ws = tmp_path / "host_ws"
+        host_ws.mkdir()
+
+        (sandbox_root / "empty.txt").write_bytes(b"")
+        (sandbox_root / "multi.txt").write_text("世界🌍" * 20_000, encoding="utf-8")
+        (sandbox_root / "binary.bin").write_bytes(b"\xff\xfe\x00\x89PNG" * 20_000)
+        (sandbox_root / "sub").mkdir()
+
+        class _SubprocessSandbox(BaseSandbox):
+            sandbox_fs = True
+            virtual_mode = True
+
+            def __init__(self) -> None:
+                self.commands: list[str] = []
+
+            @property
+            def id(self) -> str:
+                return "subprocess-sandbox"
+
+            def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+                self.commands.append(command)
+                rewritten = command.replace("python3 ", f"{shlex.quote(sys.executable)} ", 1)
+                proc = subprocess.run(
+                    rewritten,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout or 15,
+                    check=False,
+                )
+                return ExecuteResponse(
+                    output=proc.stdout + proc.stderr,
+                    exit_code=proc.returncode,
+                    truncated=False,
+                )
+
+            def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> Any:
+                raise AssertionError("BackendWorkspace.read_text must never call BaseSandbox.read()")
+
+            def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+                raise AssertionError("read_text / stat must never call download_files()")
+
+            def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+                return []
+
+        sandbox = _SubprocessSandbox()
+        ws = BackendWorkspace(sandbox, host_ws)
+
+        empty_path = str(sandbox_root / "empty.txt")
+        multi_path = str(sandbox_root / "multi.txt")
+        bin_path = str(sandbox_root / "binary.bin")
+        sub_path = str(sandbox_root / "sub")
+        missing_path = str(sandbox_root / "missing.txt")
+
+        # Empty file must return "" (never deepagents' empty-file system reminder).
+        assert ws.read_text(empty_path) == ""
+        assert ws.read_text(empty_path, limit=0) == ""
+
+        # Multi-byte UTF-8 bounded read: exact char limit and safe mid-char byte boundary.
+        assert ws.read_text(multi_path, limit=10) == ("世界🌍" * 4)[:10]
+
+        # Multi-chunk bounded read (> 48KB chunk size) decodes seamlessly across chunk boundaries.
+        chunked = ws.read_text(multi_path, limit=16_000)
+        assert chunked is not None
+        assert len(chunked) == 16_000
+        assert chunked == ("世界🌍" * 20_000)[:16_000]
+
+        # Binary file fails fast on chunk 1 and returns None (never base64 garbage).
+        cmds_before = len(sandbox.commands)
+        assert ws.read_text(bin_path, limit=10_000_000) is None
+        assert len(sandbox.commands) - cmds_before == 1
+
+        # Directory and missing file return None.
+        assert ws.read_text(sub_path) is None
+        assert ws.read_text(missing_path) is None
+
+        # Accurate byte size via stat / astat (BaseSandbox.ls does not include size).
+        st_multi = ws.stat(multi_path)
+        assert st_multi is not None
+        assert st_multi.size == (sandbox_root / "multi.txt").stat().st_size
+        assert st_multi.is_dir is False
+        assert st_multi.local_path is None
+        assert st_multi.mtime is not None
+
+        st_empty = await ws.astat(empty_path)
+        assert st_empty is not None
+        assert st_empty.size == 0
+        assert st_empty.is_dir is False
+
+        st_dir = ws.stat(sub_path)
+        assert st_dir is not None
+        assert st_dir.is_dir is True
+        assert st_dir.size == 0
+
+        assert ws.stat(missing_path) is None
+        assert ws.local_file_path(multi_path) is None
+
+    def test_cloud_storage_bounded_range_read_and_head_stat(self, tmp_path: Path) -> None:
+        """CloudStorageBackend uses bounded HTTP ranges and HEAD ContentLength."""
+        import base64
+        import json
+
+        from octop_harness.backends.cloud_storage_base import CloudStorageBackend
+        from octop_harness.backends.workspace import remote_workspace_virtual_root
+
+        class _RangeCloudBackend(CloudStorageBackend):
+            def __init__(self) -> None:
+                self.objects: dict[str, bytes] = {}
+                self.range_calls: list[tuple[str, int, int]] = []
+                self.head_calls: list[str] = []
+
+            @property
+            def _prefix(self) -> str:
+                return ""
+
+            def _get_object_range(self, key: str, start: int, end: int) -> tuple[bytes, int | None] | None:
+                self.range_calls.append((key, start, end))
+                raw = self.objects.get(key)
+                if raw is None:
+                    return None
+                if len(raw) == 0 or start >= len(raw):
+                    return (b"", 0)
+                return (raw[start : end + 1], len(raw))
+
+            def _head_object_size(self, key: str) -> int | None:
+                self.head_calls.append(key)
+                raw = self.objects.get(key)
+                return len(raw) if raw is not None else None
+
+            def _get_file_data(self, path: str) -> Any:
+                raise AssertionError("bounded read / stat must never call _get_file_data()")
+
+            def _put_file_data(self, path: str, file_data: Any) -> None:
+                self.objects[self._key(path)] = self._encode_file_data(file_data)
+
+            def _ls_entries(self, path: str) -> list[Any]:
+                raise AssertionError("stat_file with HEAD must not call _ls_entries()")
+
+            def _collect_recursive(self, path: str) -> dict[str, Any]:
+                return {}
+
+            def _iter_prefix_object_keys(self, path: str) -> Any:
+                return iter(())
+
+            def _prefix_has_objects(self, path: str) -> bool:
+                prefix = self._prefix_key(path)
+                return any(k.startswith(prefix) for k in self.objects)
+
+            def _copy_object(self, src: str, dest: str) -> None:
+                return None
+
+            def _put_dir_marker(self, virtual_dir: str) -> None:
+                return None
+
+            def delete_object(self, path: str) -> None:
+                return None
+
+            def delete_prefix(self, path: str) -> int:
+                return 0
+
+        cloud = _RangeCloudBackend()
+        ws_dir = tmp_path / "agent1"
+        ws_dir.mkdir()
+        virt = remote_workspace_virtual_root(ws_dir).lstrip("/")
+
+        # Populate raw empty, enveloped empty, huge raw UTF-8, huge enveloped text,
+        # huge enveloped base64 binary, and huge raw binary objects.
+        cloud.objects[f"{virt}/raw_empty.txt"] = b""
+        cloud.objects[f"{virt}/env_empty.txt"] = json.dumps(
+            {"content": "", "encoding": "utf-8", "created_at": "t", "modified_at": "t"}
+        ).encode("utf-8")
+        cloud.objects[f"{virt}/huge_raw.txt"] = ("你好🌍" * 100_000).encode("utf-8")
+        huge_env_body = 'line1\nline2 "quoted" \\\\ \u4e2d\U0001f600 ' + ("X" * 100_000)
+        cloud.objects[f"{virt}/huge_env.txt"] = json.dumps(
+            {"content": huge_env_body, "encoding": "utf-8", "created_at": "t", "modified_at": "t"},
+            ensure_ascii=True,
+        ).encode("utf-8")
+        cloud.objects[f"{virt}/huge_env_bin.dat"] = json.dumps(
+            {
+                "content": base64.standard_b64encode(b"\x89PNG\r\n" * 50_000).decode("ascii"),
+                "encoding": "base64",
+                "created_at": "t",
+                "modified_at": "t",
+            }
+        ).encode("utf-8")
+        cloud.objects[f"{virt}/huge_raw_bin.dat"] = b"\xff\xfe\xfd\x00" * 100_000
+        cloud.objects[f"{virt}/nested/a.txt"] = b"ok"
+
+        ws = BackendWorkspace(cloud, ws_dir)
+
+        # Empty files return "".
+        assert ws.read_text("raw_empty.txt") == ""
+        assert ws.read_text("env_empty.txt") == ""
+
+        # Huge raw UTF-8 file: bounded range read, handles multi-byte boundary cleanly.
+        cloud.range_calls.clear()
+        assert ws.read_text("huge_raw.txt", limit=10) == ("你好🌍" * 4)[:10]
+        assert len(cloud.range_calls) == 1
+        assert cloud.range_calls[0][1] == 0
+        assert cloud.range_calls[0][2] < 1024
+
+        # Huge JSON-enveloped text with escapes + surrogate pair: prefix + 512B tail only.
+        cloud.range_calls.clear()
+        assert ws.read_text("huge_env.txt", limit=24) == huge_env_body[:24]
+        assert len(cloud.range_calls) == 2  # prefix + 512B tail
+        assert cloud.range_calls[0][2] < 1024
+
+        # Huge JSON-enveloped binary (base64): returns None, never base64 garbage.
+        assert ws.read_text("huge_env_bin.dat", limit=100) is None
+        # Huge raw binary: returns None.
+        assert ws.read_text("huge_raw_bin.dat", limit=100) is None
+
+        # stat() uses HEAD ContentLength for files and prefix probe for directories.
+        st_raw = ws.stat("huge_raw.txt")
+        assert st_raw is not None
+        assert st_raw.size == len(cloud.objects[f"{virt}/huge_raw.txt"])
+        assert st_raw.is_dir is False
+        assert st_raw.local_path is None
+
+        st_dir = ws.stat("nested")
+        assert st_dir is not None
+        assert st_dir.is_dir is True
+        assert st_dir.size == 0
+
+        assert ws.stat("does_not_exist.txt") is None
+        assert ws.local_file_path("huge_raw.txt") is None
+
+    def test_custom_read_bytes_range_backend_handles_utf8_boundary_and_empty(self, tmp_path: Path) -> None:
+        """Custom backends implementing read_bytes_range decode safely without calling read()."""
+
+        class _RangeOnlyBackend:
+            virtual_mode = True
+            cwd = None
+            root_dir = None
+
+            def __init__(self) -> None:
+                self.files: dict[str, bytes] = {
+                    "/empty.txt": b"",
+                    "/emoji.txt": ("😀界" * 500).encode("utf-8"),
+                    "/bin.dat": b"\xff\xfe\xfd",
+                }
+                self.calls: list[tuple[str, int, int]] = []
+
+            def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+                self.calls.append((path, offset, max_bytes))
+                raw = self.files.get(path)
+                if raw is None:
+                    return None
+                return raw[offset : offset + max_bytes]
+
+            def read(self, *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("must not call backend.read() when read_bytes_range is available")
+
+        backend = _RangeOnlyBackend()
+        ws = BackendWorkspace(backend, tmp_path)
+        assert ws.read_text("empty.txt") == ""
+        assert ws.read_text("emoji.txt", limit=5) == ("😀界" * 3)[:5]
+        assert ws.read_text("bin.dat", limit=10) is None
+        assert ws.read_text("missing.txt") is None
+
+    def test_composite_backend_routes_bounded_read_and_stat_to_target(self, tmp_path: Path) -> None:
+        """CompositeBackend unwraps to the matching route for stat() and read_text()."""
+        from deepagents.backends import CompositeBackend, FilesystemBackend
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        (local_dir / "local.txt").write_text("local-body", encoding="utf-8")
+
+        class _RemoteRoute:
+            def stat_file(self, path: str) -> dict[str, Any] | None:
+                if path == "/doc.txt":
+                    return {"size": 4096, "is_dir": False}
+                return None
+
+            def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+                if path == "/doc.txt":
+                    return "remote-content"[:limit]
+                return None
+
+            def read(self, *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("composite route must not call backend.read()")
+
+        comp = CompositeBackend(
+            default=FilesystemBackend(root_dir=str(local_dir), virtual_mode=True),
+            routes={"/remote/": _RemoteRoute()},  # type: ignore[dict-item]
+        )
+        ws = BackendWorkspace(comp, local_dir)
+
+        st = ws.stat("/remote/doc.txt")
+        assert st is not None
+        assert st.size == 4096
+        assert st.local_path is None
+        assert ws.read_text("/remote/doc.txt", limit=6) == "remote"
+        assert ws.local_file_path("/remote/doc.txt") is None

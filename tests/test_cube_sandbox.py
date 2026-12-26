@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import dataclasses
 import json
 import multiprocessing
 import os
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier, Lock
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import Mock, call
 
 import pytest
@@ -50,7 +54,8 @@ def test_resolve_and_run(sandbox: Mock) -> None:
     sandbox.commands.run.return_value = SimpleNamespace(stdout="out\n", stderr="err\n", exit_code=3)
     response = remote.execute("test command")
     assert (response.output, response.exit_code) == ("out\nerr", 3)
-    sandbox.commands.run.assert_called_once_with("test command", timeout=45)
+    assert sandbox.commands.run.call_args_list[0] == call("mkdir -p -- /workspace", timeout=45)
+    assert sandbox.commands.run.call_args_list[-1] == call("cd -- /workspace || exit $?\ntest command", timeout=45)
 
 
 def test_binary_io_and_path_errors(sandbox: Mock) -> None:
@@ -59,11 +64,23 @@ def test_binary_io_and_path_errors(sandbox: Mock) -> None:
         None,
         INVALID_PATH,
     ]
-    sandbox.files.write.assert_called_once_with("/a/b.png", b"\x89\x00")
+    sandbox.files.write.assert_called_once_with("/workspace/a/b.png", b"\x89\x00")
     response = remote.download_files(["/a/b.png", "/a/../etc", "//a", "/a\x00z"])
     assert response[0].content == b"\x89\x00"
     assert [r.error for r in response] == [None, INVALID_PATH, INVALID_PATH, INVALID_PATH]
-    sandbox.files.read.assert_called_once_with("/a/b.png", format="bytes")
+    sandbox.files.read.assert_called_once_with("/workspace/a/b.png", format="bytes")
+
+
+def test_uploads_land_in_the_guest_workspace(sandbox: Mock) -> None:
+    remote = CubeSandbox(sandbox=sandbox)
+    uploaded = remote.upload_files([("/inbound/note.txt", b"hi"), ("/workspace/keep.txt", b"ok")])
+    assert [item.error for item in uploaded] == [None, None]
+    assert sandbox.files.write.call_args_list == [
+        call("/workspace/inbound/note.txt", b"hi"),
+        call("/workspace/keep.txt", b"ok"),
+    ]
+    assert remote.download_files(["/inbound/note.txt"])[0].content == b"\x89\x00"
+    sandbox.files.read.assert_called_with("/workspace/inbound/note.txt", format="bytes")
 
 
 def test_file_errors_and_quoted_mutations(sandbox: Mock) -> None:
@@ -80,17 +97,23 @@ def test_file_errors_and_quoted_mutations(sandbox: Mock) -> None:
     remote.move_path("/a b/x", "/new dir/y")
     remote.delete_path("/new dir")
     assert sandbox.commands.run.call_args_list[-3:] == [
-        call("mkdir -p -- '/a b'", timeout=120),
-        call("mkdir -p -- '/new dir' && mv -- '/a b/x' '/new dir/y'", timeout=120),
-        call("rm -rf -- '/new dir'", timeout=120),
+        call("cd -- /workspace || exit $?\nmkdir -p -- '/workspace/a b'", timeout=120),
+        call(
+            "cd -- /workspace || exit $?\n"
+            "mkdir -p -- '/workspace/new dir' && mv -- '/workspace/a b/x' '/workspace/new dir/y'",
+            timeout=120,
+        ),
+        call("cd -- /workspace || exit $?\nrm -rf -- '/workspace/new dir'", timeout=120),
     ]
-    with pytest.raises(ValueError, match=r"sandbox root"):
+    with pytest.raises(ValueError, match=r"workspace root"):
         remote.delete_path("/")
 
 
 def test_native_missing_optional_file(sandbox: Mock) -> None:
     remote = CubeSandbox(sandbox=sandbox)
-    sandbox.files.read.side_effect = RuntimeError("Failed to read /SOUL.md: path '/SOUL.md' does not exist")
+    sandbox.files.read.side_effect = RuntimeError(
+        "Failed to read /workspace/SOUL.md: path '/workspace/SOUL.md' does not exist"
+    )
     sandbox.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=1)
     assert remote.download_files(["/SOUL.md"])[0].error == FILE_NOT_FOUND
 
@@ -216,11 +239,15 @@ def _postgres_worker(dsn: str, state: Path, barrier: Barrier) -> None:
         records = discover()
         records.append({"sandboxID": "cube-test", "metadata": kwargs["metadata"]})
         state.write_text(json.dumps(records), encoding="utf-8")
-        return Mock(sandbox_id="cube-test")
+        created = Mock(sandbox_id="cube-test")
+        created.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=0)
+        return created
 
     sdk.Sandbox.list_v2.side_effect = discover
     sdk.Sandbox.create.side_effect = create
-    sdk.Sandbox.connect.return_value = Mock(sandbox_id="cube-test")
+    connected = Mock(sandbox_id="cube-test")
+    connected.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=0)
+    sdk.Sandbox.connect.return_value = connected
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(backend, "_load_sdk", lambda _: sdk)
         barrier.wait(timeout=10)
@@ -248,3 +275,222 @@ def test_postgres_lock_serializes_processes(tmp_path: Path) -> None:
             if worker.is_alive():
                 worker.terminate()
                 worker.join()
+
+
+def test_execute_guards_compound_commands_on_cd_failure(sandbox: Mock, tmp_path: Path) -> None:
+    remote = CubeSandbox(sandbox=sandbox)
+    for compound in ("echo one; echo two", "false || echo fallback", "echo bg & wait", "echo a\necho b"):
+        remote.execute(compound)
+        assert sandbox.commands.run.call_args == call(f"cd -- /workspace || exit $?\n{compound}", timeout=120)
+
+    # Verify the wrapper aborts before executing compound tails when cd fails.
+    missing_dir = tmp_path / "does-not-exist"
+    marker = tmp_path / "ran.txt"
+    script = f"cd -- {missing_dir} || exit $?\nfalse || echo leaked > {marker}; echo also > {marker}"
+    proc = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode != 0
+    assert not marker.exists()
+
+
+def test_map_path_and_to_virtual_path_edge_cases(sandbox: Mock) -> None:
+    remote = CubeSandbox(sandbox=sandbox)
+
+    assert remote._map_path(".env") == "/workspace/.env"
+    assert remote._map_path("./.env") == "/workspace/.env"
+    assert remote._map_path("././.gitignore") == "/workspace/.gitignore"
+    assert remote._map_path("/.env") == "/workspace/.env"
+    assert remote._map_path(".") == "/workspace"
+    assert remote._map_path("./") == "/workspace"
+    assert remote._map_path("./.") == "/workspace"
+    assert remote._map_path("/") == "/workspace"
+    assert remote._map_path("/workspace") == "/workspace"
+    assert remote._map_path("/workspace/") == "/workspace"
+    assert remote._map_path("/workspace/sub/file.txt") == "/workspace/sub/file.txt"
+    assert remote._map_path("/workspace2/file.txt") == "/workspace/workspace2/file.txt"
+
+    for invalid in ("../escape", "/a/../b", "//a", "/a\x00b", "a\\b"):
+        with pytest.raises(ValueError, match="Invalid sandbox path"):
+            remote._map_path(invalid)
+
+    assert remote._to_virtual_path(".env") == "/.env"
+    assert remote._to_virtual_path("./.env") == "/.env"
+    assert remote._to_virtual_path("././.gitignore") == "/.gitignore"
+    assert remote._to_virtual_path("/workspace/.env") == "/.env"
+    assert remote._to_virtual_path("/workspace") == "/"
+    assert remote._to_virtual_path("/workspace/") == "/"
+    assert remote._to_virtual_path(".") == "/"
+    assert remote._to_virtual_path("./") == "/"
+    assert remote._to_virtual_path("./.") == "/"
+    assert remote._to_virtual_path("") == "/"
+    assert remote._to_virtual_path("/workspace/dir/file.txt") == "/dir/file.txt"
+    assert remote._to_virtual_path("/etc/hosts") == "/etc/hosts"
+    assert remote._to_virtual_path("/workspace2/file.txt") == "/workspace2/file.txt"
+
+
+def test_rewrite_entry_path_handles_mutable_and_immutable_entries(sandbox: Mock) -> None:
+    @dataclasses.dataclass(frozen=True)
+    class FrozenEntry:
+        path: str
+        is_dir: bool = False
+
+    class NamedEntry(NamedTuple):
+        path: str
+        line: int
+
+    class ReadOnlyEntry:
+        @property
+        def path(self) -> str:
+            return "/workspace/.env"
+
+    remote = CubeSandbox(sandbox=sandbox)
+
+    assert remote._rewrite_entry_path({"path": "/workspace/.env", "is_dir": False}) == {
+        "path": "/.env",
+        "is_dir": False,
+    }
+    ns = SimpleNamespace(path="/workspace/sub/a.txt", is_dir=False)
+    rewritten_ns = remote._rewrite_entry_path(ns)
+    assert rewritten_ns is ns
+    assert rewritten_ns.path == "/sub/a.txt"
+
+    frozen = FrozenEntry(path="/workspace/.gitignore", is_dir=False)
+    assert remote._rewrite_entry_path(frozen) == FrozenEntry(path="/.gitignore", is_dir=False)
+
+    named = NamedEntry(path="/workspace/src/main.py", line=3)
+    assert remote._rewrite_entry_path(named) == NamedEntry(path="/src/main.py", line=3)
+
+    with pytest.raises(AttributeError):
+        remote._rewrite_entry_path(ReadOnlyEntry())
+
+
+@pytest.mark.asyncio
+async def test_ls_glob_grep_and_async_wrappers_rewrite_paths(sandbox: Mock) -> None:
+    remote = CubeSandbox(sandbox=sandbox)
+
+    # ls / als
+    sandbox.commands.run.return_value = SimpleNamespace(
+        stdout='{"path": "/workspace/.env", "is_dir": false}\n{"path": "/workspace/sub", "is_dir": true}\n',
+        stderr="",
+        exit_code=0,
+    )
+    ls_res = remote.ls("/")
+    assert ls_res.error is None
+    assert ls_res.entries == [{"path": "/.env", "is_dir": False}, {"path": "/sub", "is_dir": True}]
+    assert "cd -- /workspace || exit $?\n" in sandbox.commands.run.call_args.args[0]
+
+    als_res = await remote.als("/sub")
+    assert als_res.entries == [{"path": "/.env", "is_dir": False}, {"path": "/sub", "is_dir": True}]
+
+    sandbox.commands.run.return_value = SimpleNamespace(
+        stdout='{"error": "not_found"}\n',
+        stderr="",
+        exit_code=0,
+    )
+    ls_err = remote.ls("/missing")
+    assert ls_err.entries is None
+    assert ls_err.error is not None
+
+    # glob / aglob (including truncated metadata preservation)
+    sandbox.commands.run.return_value = SimpleNamespace(
+        stdout=(
+            '{"path": ".env", "is_dir": false}\n{"path": "src/app.py", "is_dir": false}\n{"warning": "time_limit"}\n'
+        ),
+        stderr="",
+        exit_code=0,
+    )
+    glob_res = remote.glob("*", "/")
+    assert glob_res.error is None
+    assert glob_res.matches == [{"path": "/.env", "is_dir": False}, {"path": "/src/app.py", "is_dir": False}]
+    assert glob_res.truncated is True
+    assert glob_res.truncation_reason == "budget"
+
+    aglob_res = await remote.aglob("*.py", "/src")
+    assert aglob_res.matches == [{"path": "/src/.env", "is_dir": False}, {"path": "/src/src/app.py", "is_dir": False}]
+
+    sandbox.commands.run.return_value = SimpleNamespace(
+        stdout='{"error": "permission_denied"}\n',
+        stderr="",
+        exit_code=0,
+    )
+    glob_err = remote.glob("*", "/secret")
+    assert glob_err.matches is None
+    assert glob_err.error is not None
+
+    # grep / agrep
+    sandbox.commands.run.return_value = SimpleNamespace(
+        stdout="/workspace/.env\x001:KEY=VAL\n/workspace/src/app.py\x004:KEY = 1\n",
+        stderr="",
+        exit_code=0,
+    )
+    grep_res = remote.grep("KEY", max_count=1)
+    assert grep_res.error is None
+    assert grep_res.truncated is True
+    assert grep_res.matches == [{"path": "/.env", "line": 1, "text": "KEY=VAL"}]
+    assert "/workspace" in sandbox.commands.run.call_args.args[0]
+
+    agrep_res = await remote.agrep("KEY", path="/src")
+    assert agrep_res.error is None
+    assert agrep_res.truncated is False
+    assert agrep_res.matches == [
+        {"path": "/.env", "line": 1, "text": "KEY=VAL"},
+        {"path": "/src/app.py", "line": 4, "text": "KEY = 1"},
+    ]
+    assert "/workspace/src" in sandbox.commands.run.call_args.args[0]
+
+    sandbox.commands.run.return_value = SimpleNamespace(stdout="", stderr="No such file or directory", exit_code=2)
+    grep_err = remote.grep("KEY", path="/missing")
+    assert grep_err.matches is None
+    assert grep_err.error is not None
+
+
+@pytest.mark.asyncio
+async def test_delete_and_adelete_map_workspace_paths(sandbox: Mock) -> None:
+    remote = CubeSandbox(sandbox=sandbox)
+    sandbox.commands.run.return_value = SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+    del_res = remote.delete("/.env")
+    assert del_res.error is None
+    assert del_res.path == "/workspace/.env"
+    assert sandbox.commands.run.call_args_list[-2:] == [
+        call("cd -- /workspace || exit $?\ntest -e /workspace/.env || test -L /workspace/.env", timeout=120),
+        call("cd -- /workspace || exit $?\nrm -rf /workspace/.env", timeout=120),
+    ]
+
+    adel_res = await remote.adelete("./notes/a.txt")
+    assert adel_res.error is None
+    assert adel_res.path == "/workspace/notes/a.txt"
+    assert sandbox.commands.run.call_args_list[-2:] == [
+        call(
+            "cd -- /workspace || exit $?\ntest -e /workspace/notes/a.txt || test -L /workspace/notes/a.txt",
+            timeout=120,
+        ),
+        call("cd -- /workspace || exit $?\nrm -rf /workspace/notes/a.txt", timeout=120),
+    ]
+
+
+def test_stat_and_bounded_reads_map_workspace_paths(sandbox: Mock) -> None:
+    remote = CubeSandbox(sandbox=sandbox)
+    expected_b64 = base64.b64encode(b"/workspace/inbound/note.txt").decode("ascii")
+
+    sandbox.commands.run.return_value = SimpleNamespace(
+        stdout=json.dumps({"size": 5, "is_dir": False, "mtime": 1.0}),
+        stderr="",
+        exit_code=0,
+    )
+    assert remote.stat_file("/inbound/note.txt") == {"size": 5, "is_dir": False, "mtime": 1.0}
+    assert expected_b64 in sandbox.commands.run.call_args.args[0]
+
+    payload_b64 = base64.b64encode(b"hello").decode("ascii")
+    sandbox.commands.run.return_value = SimpleNamespace(
+        stdout=json.dumps({"b64": payload_b64, "eof": True, "size": 5}),
+        stderr="",
+        exit_code=0,
+    )
+    assert remote.read_bytes_range("./inbound/note.txt", max_bytes=16) == b"hello"
+    assert expected_b64 in sandbox.commands.run.call_args.args[0]
+    assert remote.read_text_bounded("/inbound/note.txt", limit=100) == "hello"
+    assert expected_b64 in sandbox.commands.run.call_args.args[0]
+
+    assert remote.stat_file("../escape") is None
+    assert remote.read_bytes_range("../escape", max_bytes=16) is None
+    assert remote.read_text_bounded("../escape") is None

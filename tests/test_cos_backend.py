@@ -637,3 +637,73 @@ class TestRealCosCompositeMount:
                     "totally-bogus-kwarg": 42,
                 },
             )
+
+
+class TestCosBoundedReadAndHeadStat:
+    """Offline tests for CosBackend HTTP Range reads and HEAD Content-Length stat."""
+
+    @pytest.mark.usefixtures("_patch_cos_exception")
+    def test_range_read_and_head_stat_via_workspace(self, tmp_path: Path) -> None:
+        from octop_harness.backends.workspace import BackendWorkspace, remote_workspace_virtual_root
+
+        class _RangeCosClient(FakeCosClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ranges: list[tuple[str, str | None]] = []
+                self.heads: list[str] = []
+
+            def get_object(self, **kwargs: Any) -> dict[str, Any]:
+                key = str(kwargs["Key"])
+                rng = kwargs.get("Range")
+                self.ranges.append((key, rng))
+                if key not in self.objects:
+                    raise _FakeCosServiceError(status_code=404, error_code="NoSuchKey")
+                raw = self.objects[key]
+                if not rng:
+                    raise AssertionError("bounded read_text must pass HTTP Range header")
+                start_s, end_s = str(rng).removeprefix("bytes=").split("-", 1)
+                start, end = int(start_s), int(end_s)
+                if len(raw) == 0 or start >= len(raw):
+                    raise _FakeCosServiceError(status_code=416, error_code="InvalidRange")
+                chunk = raw[start : end + 1]
+                return {
+                    "Body": _FakeBody(chunk),
+                    "Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{len(raw)}",
+                }
+
+            def head_object(self, **kwargs: Any) -> dict[str, Any]:
+                key = str(kwargs["Key"])
+                self.heads.append(key)
+                if key not in self.objects:
+                    raise _FakeCosServiceError(status_code=404, error_code="NoSuchKey")
+                return {"Content-Length": str(len(self.objects[key]))}
+
+        client = _RangeCosClient()
+        cfg = CosConfig(
+            bucket="demo-1250000000",
+            region="ap-guangzhou",
+            secret_id=_test_credential(),
+            secret_key=_test_credential(),
+            prefix="agents",
+        )
+        backend = CosBackend(cfg, client=client)  # type: ignore[arg-type]
+        ws_dir = tmp_path / "cos_agent"
+        ws_dir.mkdir()
+        virt = remote_workspace_virtual_root(ws_dir).lstrip("/")
+
+        client.objects[f"agents/{virt}/empty.txt"] = b""
+        client.objects[f"agents/{virt}/big.log"] = ("你好世界" * 50_000).encode("utf-8")
+        client.objects[f"agents/{virt}/big.bin"] = b"\xff\xfe\x00\x01" * 50_000
+
+        ws = BackendWorkspace(backend, ws_dir)
+
+        assert ws.read_text("empty.txt") == ""
+        assert ws.read_text("big.log", limit=8) == "你好世界你好世界"
+        assert ws.read_text("big.bin", limit=100) is None
+        assert all(rng is not None for _, rng in client.ranges)
+
+        st = ws.stat("big.log")
+        assert st is not None
+        assert st.size == len(client.objects[f"agents/{virt}/big.log"])
+        assert st.is_dir is False
+        assert f"agents/{virt}/big.log" in client.heads

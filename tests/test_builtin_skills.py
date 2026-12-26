@@ -81,6 +81,19 @@ class TestSkillsPackaged:
         assert re.search(r"^name:\s*\S", fm, re.MULTILINE), f"{skill_name}: missing name"
         assert re.search(r"^description:", fm, re.MULTILINE), f"{skill_name}: missing description"
 
+    @pytest.mark.parametrize("language", ["en", "zh"])
+    def test_skills_avoid_obsolete_tool_names_and_copied_tool_tables(self, language: str) -> None:
+        obsolete = re.compile(
+            r"\b(memory_store|memory_recall|execute_shell_command|execute_code|append_file|file_preview)\b"
+        )
+        for _, path, content, _ in iter_builtin_skills(language):
+            if not path.endswith("/SKILL.md"):
+                continue
+            text = content.decode("utf-8")
+            assert not obsolete.findall(text), path
+            assert "## Harness-agent tools" not in text, path
+            assert "## Harness-agent 工具" not in text, path
+
     def test_jupyter_live_kernel_ships_script(self) -> None:
         script = (
             resources.files(_SKILLS_PACKAGE)

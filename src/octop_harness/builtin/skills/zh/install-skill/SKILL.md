@@ -46,7 +46,7 @@ Skill 位于 ``{workspace}/skills/<skill-name>/``，并在下一次代理会话�
 
 ### 1. 识别工作区 skills 目录
 
-用户可安装的 Skill 位于 ``{workspace}/skills/``。使用 ``current_time`` 或 ``execute_shell_command pwd`` 来确定路径是否模糊，然后：
+用户可安装的 Skill 位于 ``{workspace}/skills/``。若路径不明确且 `execute` 可用，先运行 `pwd` 确认当前目录，再按需创建技能目录。
 
 ```bash
 SKILLS_DIR="<workspace>/skills"
