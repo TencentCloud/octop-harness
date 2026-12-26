@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- Inbox 后台 worker 在空的 contextvars 上下文中启动，不再继承触发 `enqueue()` 的那一轮运行上下文，避免任务事件泄漏进该轮流式输出、以及相关 token 无法回收。
+
 ## [1.0.17] - 2026-12-24
 
 ### 新增
