@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import AgentState, PrivateStateAttr
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
 from octop_harness.middleware.checkpoint_backup import (
     checkpoint_backup_policy_from_env,
@@ -556,7 +556,7 @@ class MemoryMiddleware(AgentMiddleware[_MemoryState, Any]):
                 else getattr(state, "memory_step_cursor", None)
             )
             if cursor is None:
-                cursor = max(0, len(messages) - 1)
+                cursor = _legacy_response_start(messages)
             new_messages: list[BaseMessage] = list(messages[cursor:]) if cursor <= len(messages) else []
             if not new_messages:
                 return
@@ -1402,6 +1402,21 @@ def _extract_usage(msg: BaseMessage) -> dict[str, int] | None:
                 ),
             }
     return None
+
+
+def _legacy_response_start(messages: list[BaseMessage]) -> int:
+    """ToolStrategy can return an AI message and its tool results in a single model step."""
+    result_ids: set[str] = set()
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if isinstance(message, ToolMessage):
+            result_ids.add(message.tool_call_id)
+            continue
+        # Never look past the preceding message or pair unrelated tool traffic.
+        if isinstance(message, AIMessage) and result_ids.issubset(call.get("id") for call in message.tool_calls):
+            return i
+        break
+    return max(0, len(messages) - 1)
 
 
 def _find_turn_trigger_user(messages: list[BaseMessage], cursor: int) -> BaseMessage | None:

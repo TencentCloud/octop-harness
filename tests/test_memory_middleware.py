@@ -997,3 +997,34 @@ def test_legacy_checkpoint_does_not_replay_old_prompts(mw: MemoryMiddleware, ser
     mw.after_model(state, _make_runtime())
     with mw.pause_background():
         assert [(c["user"], c["assistant"]) for c in service.capture_calls] == [("new", "answer")]
+
+
+@pytest.mark.parametrize(
+    ("call_ids", "result_ids", "logged"),
+    [
+        (("report",), ("report",), True),
+        (("report", "summary"), ("summary", "report"), True),
+        (("report",), ("unrelated",), False),
+    ],
+    ids=["single", "multiple", "unrelated"],
+)
+def test_legacy_checkpoint_logs_structured_response(
+    mw: MemoryMiddleware, tmp_path: Path, call_ids: tuple[str, ...], result_ids: tuple[str, ...], logged: bool
+) -> None:
+    import json
+
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    # ToolStrategy can append tool results in the same model step as the AI message.
+    reply = AIMessage("done", tool_calls=[{"name": "Report", "args": {}, "id": call_id} for call_id in call_ids])
+    results = [ToolMessage("structured output", tool_call_id=call_id) for call_id in result_ids]
+    state = _make_state([HumanMessage("old"), AIMessage("earlier"), HumanMessage("status?"), reply, *results])
+    mw.after_model(state, _make_runtime())
+
+    rows = [
+        json.loads(line)
+        for path in (tmp_path / "logs").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    expected = [("user", "status?"), ("assistant", "done")] if logged else []
+    assert [(row["role"], row["content"]) for row in rows] == expected
