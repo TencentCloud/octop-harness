@@ -36,6 +36,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
+from langchain_core.runnables.config import ensure_config, set_config_context
 from octop_memory.ports.llm import LLMClientError, LLMTier
 
 from octop_harness.llm.invoke_helpers import bind_call_options, build_text_messages, stringify_content
@@ -253,7 +254,7 @@ class HarnessAgentLLMClient:
                 extra_body=_aux_extra_body(ref, self._thinking, extra_body),
             )
             try:
-                response = bound_model.invoke(messages, config={"callbacks": []})
+                response = _invoke_detached(bound_model, messages)
                 self._emit_aux_usage(ref, response)
                 return stringify_content(response.content)
             except Exception as exc:
@@ -302,6 +303,19 @@ class HarnessAgentLLMClient:
             self._on_aux_usage(event)
         except Exception:  # pragma: no cover - defensive host hook isolation
             logger.debug("on_aux_usage callback failed for ref=%s", ref, exc_info=True)
+
+
+def _invoke_detached(model: Any, messages: list[Any]) -> Any:
+    """Invoke *model* without inheriting the enclosing LangChain callback tree.
+
+    RunnableBinding merges explicit callbacks with inherited ones. Replace
+    only callbacks in a copied context so runtime settings and the separate
+    session header survive, even when the auxiliary model raises.
+    """
+    config = ensure_config()
+    config["callbacks"] = []
+    with set_config_context(config) as context:
+        return context.run(model.invoke, messages, config={"callbacks": []})
 
 
 def _is_temperature_rejection(exc: BaseException) -> bool:
