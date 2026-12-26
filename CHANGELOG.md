@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 技能清单和系统提示只保留当前平台兼容的 skill：读取 SKILL.md 的 `compatibility`（如 `macos only`），不再把 macOS 专属内置技能默认暴露给 Linux/Windows。不会写入 `skills_disabled`，磁盘上的技能文件仍保留。
+
 ## [1.0.17] - 2026-12-24
 
 ### 新增
