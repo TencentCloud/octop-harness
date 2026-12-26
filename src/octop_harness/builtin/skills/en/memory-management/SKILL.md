@@ -24,4 +24,6 @@ When structured memory is on, use only the tools available for this request.
 - `memory_search`: look up history.
 - `memory_get`: read a source returned by `memory_search`.
 
+For an explicit correction, verify one `atom/<id>.md` and use `memory_save(content, replace_path=...)` with its full revised text. The previous version is archived. If the target is unclear, the tool lacks `replace_path`, or the edit fails, tell the user and stop. Never save a second entry or edit storage directly.
+
 Do not store passwords, keys, or tokens. Leave session-only context in the chat history.

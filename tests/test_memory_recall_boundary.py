@@ -29,6 +29,15 @@ def test_structured_memory_prompt_asks_for_kind_without_another_model(language: 
     assert "kind" in prompt
 
 
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize("policy", ["auto", "user", "agent"])
+def test_corrections_require_a_target_only_with_structured_memory(language: str, policy: str) -> None:
+    prompt = render_memory_policy_prompt(language=language, memory_enabled=True, policy=policy)
+    assert "replace_path" in prompt
+    assert "atom/<id>.md" in prompt
+    assert "replace_path" not in render_memory_policy_prompt(language=language, memory_enabled=False, policy=policy)
+
+
 def test_current_request_is_an_unchanged_prefix_before_quoted_historical_questions() -> None:
     current = "What is the weather today?"
     historical = "User previously asked: Is DSHA supported on all models?"
