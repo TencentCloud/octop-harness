@@ -9,8 +9,8 @@ The agent exposes service-backed tools:
   :class:`MemoryService` ranker (atom + page + raw).
 * ``memory_get(path, start, lines)`` resolves a virtual path returned by
   ``memory_search``.
-* ``memory_save(content, topic, kind)`` explicitly persists a typed memory through
-  :meth:`MemoryService.save`.
+* ``memory_save(content, topic, kind, replace_path)`` saves a typed memory through
+  :meth:`MemoryService.save` or corrects a specific atom via :meth:`Memory.replace_atom`.
 
 ``MEMORY.md`` is user-maintained strong memory, loaded in full into chat
 context. Remember requests use ``memory_save`` and never edit that file.
@@ -112,6 +112,28 @@ def _format_memory_get(result: object, *, path: str, start: int | None) -> str:
     return content if isinstance(content, str) else str(result)
 
 
+def _correct_memory(service: MemoryService, path: str, content: str, topic: str | None, kind: str) -> str:
+    from octop_memory.application.path_projection import PathError, atom_to_path, parse_path
+
+    if topic is not None or kind != "Fact":
+        return "memory_save failed: corrections change text only. Omit topic and kind and keep replace_path."
+    try:
+        ref = parse_path(path)
+    except PathError:
+        ref = None
+    if ref is None or ref.kind != "atom" or not ref.id:
+        return "memory_save failed: only an atom/<id>.md fact can be corrected. Do not create a second entry."
+    memory = getattr(service, "memory", None)
+    if memory is None or not callable(getattr(memory, "replace_atom", None)):
+        return "memory_save failed: corrections are unavailable. Do not create a second entry."
+    updated = memory.replace_atom(ref.id, assertion=content, actor="auto", note="Corrected via memory_save.")
+    if updated is None:
+        return "memory_save failed: the fact is missing or no longer active. Do not create a second entry."
+    if updated.id == ref.id:
+        return "Memory unchanged. The stored assertion is equivalent."
+    return f"Memory corrected. The previous version is archived. Current fact: {atom_to_path(updated)}"
+
+
 def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
     """Build :class:`MemoryService`-backed LLM tools.
 
@@ -123,8 +145,8 @@ def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
     * ``memory_get(path, start, lines)`` — resolve a virtual path to its
       source markdown excerpt.
 
-    * ``memory_save(content, topic, kind)`` — persist canonical memory through the
-      service, independently of the user-maintained ``MEMORY.md``.
+    * ``memory_save(content, topic, kind, replace_path)`` — save a new memory or
+      correct one active fact, independently of the user-maintained ``MEMORY.md``.
 
     Args:
         service: A :class:`MemoryService` to bind the tools to.
@@ -203,8 +225,15 @@ def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
         content: str,
         topic: str | None = None,
         kind: Literal["Fact", "Preference", "Decision", "Task"] = "Fact",
+        replace_path: str | None = None,
     ) -> str:
-        """Save a durable memory with its semantic kind to octop-memory.
+        """Save a new memory or correct a specific existing fact in octop-memory.
+
+        For an explicit edit, verify the exact atom with memory_search and
+        memory_get. Pass its path as replace_path and the full corrected text.
+        This keeps one active fact and archives the previous version. If the
+        target is unclear or editing fails, tell the user and stop. Never
+        retry an edit as a new save or modify storage directly.
 
         Use when the user asks you to remember something. Store one concise
         memory per call; choose its kind in this tool call, without another
@@ -214,25 +243,30 @@ def build_memory_tools(service: MemoryService) -> list[StructuredTool]:
 
         Args:
             content: The memory to save, preserving its scope and qualifiers.
-            topic: Optional topic used to organize the memory.
+            topic: Optional topic for a new memory.
             kind: Preference for stable likes/communication habits, Decision
                 for an agreed choice, Task for a commitment/to-do, Fact for
                 other factual knowledge or uncertain classification. A Task
                 does not create a scheduled reminder. Topic is not a kind.
                 Do not retry a typed save as Fact after an upgrade error.
+            replace_path: For corrections only, the exact atom/<id>.md to
+                supersede. Omit topic and kind when correcting text.
         """
         if not content.strip():
             return "memory_save failed: content is empty"
-        if kind != "Fact" and not supports_kind:
-            return "memory_save failed: upgrade octop-memory to a version supporting MemoryService.save(kind=...)"
         try:
+            if replace_path is not None:
+                return _correct_memory(service, replace_path, content.strip(), topic, kind)
+            if kind != "Fact" and not supports_kind:
+                return "memory_save failed: upgrade octop-memory to a version supporting MemoryService.save(kind=...)"
             if kind == "Fact":
                 service.save(content.strip(), topic=topic)
             else:
                 service.save(content.strip(), topic=topic, kind=kind)
         except Exception as exc:  # pragma: no cover - fail softly at the tool boundary; pylint: disable=broad-except
-            logger.warning("memory_save failed: %s", exc, exc_info=True)
-            return f"memory_save failed: {exc.__class__.__name__}"
+            logger.warning("memory_save failed: %s", exc.__class__.__name__)
+            hint = ". Do not create a second entry." if replace_path is not None else ""
+            return f"memory_save failed: {exc.__class__.__name__}{hint}"
         return "Memory saved to octop-memory."
 
     return [memory_search, memory_get, memory_save]  # type: ignore[list-item]

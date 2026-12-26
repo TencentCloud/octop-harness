@@ -263,5 +263,15 @@ def render_memory_policy_prompt(
             "待办或承诺用 Task, 其他事实或分类不确定时用 Fact。topic 和实体类型与 kind 分开。"
             "保留作用范围和限定条件, 不为分类额外调用模型。保存 Task 不代表创建定时提醒。"
         )
-        prompt += "\n\n" + classification
+        correction = (
+            "For an explicit correction to a stored fact, verify one atom/<id>.md with memory_search and memory_get. "
+            "Use memory_save with replace_path and the full corrected text only. This archives the previous version. "
+            "If the target is ambiguous, replace_path is unavailable, or the edit fails, tell the user and stop. "
+            "Never substitute a new entry or edit storage directly."
+            if language == "en"
+            else "用户明确要求更正已有事实时, 先用 memory_search 和 memory_get 核实唯一的 atom/<id>.md。"
+            "调用 memory_save 时只传 replace_path 和更正后的完整 content, 旧版本会归档。"
+            "目标不明确、工具不支持 replace_path 或更正失败时, 告知用户并停止。不得另存一条或直接改存储。"
+        )
+        prompt += "\n\n" + classification + "\n\n" + correction
     return prompt + "\n\n" + recall_boundary
