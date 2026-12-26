@@ -385,3 +385,32 @@ def test_call_llm_restores_parent_runnable_config_after_failure(
         assert collector.names == ["on_chat_model_start"]
     finally:
         factory.close()
+
+
+def test_detached_invoke_preserves_parent_settings_and_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    from langchain_core.runnables import RunnableLambda
+    from langchain_core.runnables.config import ensure_config
+
+    from octop_harness.llm.session_header import session_header_scope
+
+    def send(self: httpx.Client, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        assert request.headers["x-session"] == "thread-42"
+        assert ensure_config()["configurable"]["tenant"] == "demo"
+        return _response(request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    provider = ProviderConfig(
+        id="local",
+        base_url="https://local.example/v1",
+        api_key="test",
+        session_header="x-session",
+        models=[ModelConfig(id="Qwen3")],
+    )
+    factory = ChatModelFactory([provider])
+    client = HarnessAgentLLMClient(factory, default_model="local/Qwen3")
+    try:
+        with session_header_scope("thread-42"):
+            step = RunnableLambda(lambda _: client.call_llm("memory"))
+            assert step.invoke({}, config={"configurable": {"tenant": "demo"}}) == "ok"
+    finally:
+        factory.close()

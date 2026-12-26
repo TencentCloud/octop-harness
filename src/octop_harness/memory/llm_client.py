@@ -36,7 +36,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
-from langchain_core.runnables.config import var_child_runnable_config
+from langchain_core.runnables.config import ensure_config, set_config_context
 from octop_memory.ports.llm import LLMClientError, LLMTier
 
 from octop_harness.llm.invoke_helpers import bind_call_options, build_text_messages, stringify_content
@@ -286,17 +286,14 @@ class HarnessAgentLLMClient:
 def _invoke_detached(model: Any, messages: list[Any]) -> Any:
     """Invoke *model* without inheriting the enclosing LangChain callback tree.
 
-    ``RunnableBinding`` merges ``config={"callbacks": []}`` into the parent
-    ``var_child_runnable_config``, so an empty callbacks list does not detach
-    an in-turn auxiliary call. Clearing the context var for the duration of
-    the invoke keeps reconciliation JSON out of the chat transcript.
-    ``session_header`` uses a separate context var and is unaffected.
+    RunnableBinding merges explicit callbacks with inherited ones. Replace
+    only callbacks in a copied context so runtime settings and the separate
+    session header survive, even when the auxiliary model raises.
     """
-    token = var_child_runnable_config.set(None)
-    try:
-        return model.invoke(messages, config={"callbacks": []})
-    finally:
-        var_child_runnable_config.reset(token)
+    config = ensure_config()
+    config["callbacks"] = []
+    with set_config_context(config) as context:
+        return context.run(model.invoke, messages, config={"callbacks": []})
 
 
 def _is_temperature_rejection(exc: BaseException) -> bool:
