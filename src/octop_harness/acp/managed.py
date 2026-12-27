@@ -502,6 +502,15 @@ class AcpRunnerChatModel(BaseChatModel):
             await task
 
 
+def _managed_turn_cwd(config: RunnableConfig, fallback: str) -> str:
+    configurable = config.get("configurable")
+    if isinstance(configurable, dict):
+        raw = configurable.get("workspace_cwd")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return fallback
+
+
 def build_managed_graph(
     *,
     runner: str,
@@ -518,7 +527,7 @@ def build_managed_graph(
         option_id = (state.get("resume_option") or "").strip() or None
         model = AcpRunnerChatModel(
             runner=runner,
-            cwd=cwd,
+            cwd=_managed_turn_cwd(config, cwd),
             thread_id=thread_id,
             service=bound,
             option_id=option_id,

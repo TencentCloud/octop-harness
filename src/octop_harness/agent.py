@@ -697,6 +697,7 @@ class HarnessAgent:
         *,
         protocol: str | None = None,
         durability: Durability | None = None,
+        configurable: dict[str, Any] | None = None,
     ) -> AsyncGenerator[Any, None]:
         """Resume a paused interrupt, retaining its process-local request scope.
 
@@ -704,6 +705,8 @@ class HarnessAgent:
         selections and other config belong to the paused request, not a different
         thread's most recent invocation. A new stream replaces that thread's scope.
         Pass ``durability`` to override the default for this resume.
+        Pass ``configurable`` to supply fallback entries (e.g. after a restart)
+        without overwriting ``thread_id`` or pause-time values.
         """
         proto = self._get_protocol(protocol)
         resume_stream = getattr(proto, "resume_stream", None)
@@ -712,6 +715,10 @@ class HarnessAgent:
             raise ValueError(msg)
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
+        if configurable:
+            for key, value in configurable.items():
+                if key != "thread_id" and value is not None:
+                    config["configurable"].setdefault(key, value)
         self._stamp_turn_time(config)
         paused = False
         options = {"durability": durability} if durability is not None else {}
