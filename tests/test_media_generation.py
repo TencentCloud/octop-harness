@@ -1017,8 +1017,48 @@ def test_agent_hides_media_tools_without_credentials_and_informs_model(
     tool_names = {tool.name for tool in captured["tools"]}
     assert "generate_image" not in tool_names
     assert "generate_video" not in tool_names
+    assert "Built-in image, video, and 3D generation tools" in captured["system_prompt"]
+    assert "(generate_image, generate_video, generate_3d)" in captured["system_prompt"]
+    assert "via MCP" in captured["system_prompt"]
     assert "credentials are missing" in captured["system_prompt"]
     assert "do not retry or claim success" in captured["system_prompt"]
+
+
+def test_agent_scopes_unconfigured_media_directive_to_builtin_tools(tmp_path: Path) -> None:
+    config = HarnessAgentConfig(
+        workspace_dir=tmp_path,
+        backend={"type": "filesystem", "root_dir": str(tmp_path), "virtual_mode": False},
+        providers=[
+            ProviderConfig(
+                id="p",
+                base_url="https://example.com/v1",
+                api_key="test",
+                models=[ModelConfig(id="text")],
+            )
+        ],
+        default_model="p/text",
+        media_generation=None,
+        web_search_tools=False,
+        memory_enabled=False,
+        checkpointer=False,
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_create(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return MagicMock()
+
+    with (
+        patch("langchain_openai.ChatOpenAI", return_value=MagicMock()),
+        patch("deepagents.create_deep_agent", side_effect=fake_create),
+    ):
+        HarnessAgent(config)
+
+    prompt = captured["system_prompt"]
+    assert "Built-in image, video, and 3D generation tools" in prompt
+    assert "(generate_image, generate_video, generate_3d)" in prompt
+    assert "via MCP" in prompt
+    assert "not configured in this runtime" in prompt
 
 
 @pytest.mark.parametrize(
