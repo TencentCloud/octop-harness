@@ -387,6 +387,60 @@ def test_real_recall_survives_database_reopen_without_polluting_raw(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_async_recall_yields_to_event_loop_and_preserves_turn(tmp_path: Path) -> None:
+    loop = asyncio.get_running_loop()
+    released = threading.Event()
+
+    class BlockingRecall(RecallService):
+        loop_progressed = False
+
+        def recall(self, query: str, **kwargs: Any) -> Any:
+            # Only the event loop can release recall. The timeout bounds a regression.
+            loop.call_soon_threadsafe(released.set)
+            self.loop_progressed = released.wait(timeout=2)
+            return SimpleNamespace(rendered=f"{kwargs['thread_id']}/{kwargs['session_id']}: {query}")
+
+    service = BlockingRecall()
+    mw = MemoryMiddleware(service=service, capture_enabled=False, jsonl_dir=tmp_path)  # type: ignore[arg-type]
+    model = RecordingModel(responses=[AIMessage("done")])
+    graph = create_agent(model, middleware=[mw])
+    history = [HumanMessage("old"), AIMessage("previous"), HumanMessage("deadline?")]
+    await graph.ainvoke({"messages": history}, config={"configurable": {"thread_id": "t1", "session_id": "s1"}})
+
+    assert service.loop_progressed
+    assert "t1/s1: deadline?" in model.wire_requests[0][-1]["content"]
+    # Moving the entire hook off-thread would lose the capture cursor and log old messages.
+    rows = [json.loads(line) for path in tmp_path.glob("*.jsonl") for line in path.read_text().splitlines()]
+    assert [row["content"] for row in rows] == ["deadline?", "done"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_recall_keeps_memory_alive_until_worker_exits() -> None:
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release, idle = threading.Event(), threading.Event()
+
+    class BlockingRecall(RecallService):
+        def recall(self, query: str, **kwargs: Any) -> Any:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5)
+            return super().recall(query, **kwargs)
+
+    mw = middleware(BlockingRecall())
+    task = asyncio.create_task(mw.abefore_model({"messages": [HumanMessage("deadline?")]}, None))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        mw.shutdown(on_idle=idle.set)
+        assert not idle.is_set()
+    finally:
+        release.set()
+    assert await asyncio.to_thread(idle.wait, 2)
+
+
+@pytest.mark.asyncio
 async def test_async_graph_keeps_sessions_isolated_and_replays_old_turns() -> None:
     class QueryService(RecallService):
         def recall(self, query: str, **kwargs: Any) -> Any:

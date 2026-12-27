@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 异步对话在工作线程执行记忆召回，避免慢查询阻塞同一事件循环中的其他请求。模型仍等待本轮召回快照后再调用。
+
 ## [1.0.17] - 2026-12-24
 
 ### 新增
