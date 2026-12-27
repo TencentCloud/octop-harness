@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from octop_harness.config import HarnessAgentConfig
-from octop_harness.security.models import SecurityPolicy
+from octop_harness.security.models import DEFAULT_HITL_TOOLS, SecurityPolicy
 
 
 def test_defaults_disables_hitl() -> None:
@@ -172,3 +172,11 @@ def test_hitl_without_filesystem_has_no_when_predicate() -> None:
     interrupt_on = policy.resolve_interrupt_on()
     assert interrupt_on is not None
     assert "when" not in interrupt_on["write_file"]
+
+
+def test_default_hitl_tools_includes_write_env_file() -> None:
+    assert "write_env_file" in DEFAULT_HITL_TOOLS
+    policy = SecurityPolicy.from_dict({"hitl": {"enabled": True, "tools": "default"}})
+    interrupt_on = policy.resolve_interrupt_on()
+    assert interrupt_on is not None
+    assert "write_env_file" in interrupt_on

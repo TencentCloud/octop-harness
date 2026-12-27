@@ -53,6 +53,19 @@ PROTECTED_ENV_KEYS = frozenset(
         "PROGRAMDATA",
         "PROGRAMFILES",
         "PROGRAMFILES(X86)",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "PERL5OPT",
+        "RUBYOPT",
     }
 )
 PROTECTED_ENV_PREFIXES = ("OCTOP_",)

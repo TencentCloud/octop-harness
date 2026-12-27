@@ -10,28 +10,62 @@ writing dotfiles to host-absolute locations such as ``/workspace/.env``.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any
 
 from langchain_core.tools import StructuredTool
 from pydantic import Field
 
+from octop_harness.runtime_env import is_protected_env_key
+
 if TYPE_CHECKING:
     from octop_harness.backends.workspace import BackendWorkspace
 
+_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 
 def _sanitize_env_file(file: str) -> str:
-    """Force *file* to be a workspace-relative fragment.
+    """Force *file* to be a workspace-relative ``.env`` path.
 
     ``BackendWorkspace.resolve_path`` leaves leading-slash and ``~`` paths as
     host-absolute, which would let a model escape the workspace (e.g. write to
-    ``/workspace/.env``). Reject those explicitly so ``.env`` always stays in
-    the agent workspace.
+    ``/workspace/.env``). Also reject traversal segments and non-``.env`` file
+    names so ``write_env_file`` cannot overwrite arbitrary workspace files.
     """
     s = file.strip()
-    if not s or s.startswith("/") or s.startswith("~"):
+    normalized = s.replace("\\", "/")
+    if (
+        not s
+        or normalized.startswith("/")
+        or normalized.startswith("~")
+        or (len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha())
+    ):
         msg = f"file must be a workspace-relative path, got {file!r}"
         raise ValueError(msg)
+    posix = PurePosixPath(normalized)
+    if ".." in posix.parts:
+        msg = f"file must not contain parent-directory traversal, got {file!r}"
+        raise ValueError(msg)
+    name = posix.name
+    if not (name == ".env" or name.startswith(".env.")):
+        msg = f"file must be a .env file (e.g. '.env' or '.env.local'), got {file!r}"
+        raise ValueError(msg)
     return s
+
+
+def _validate_env_updates(updates: dict[str, str]) -> None:
+    """Reject invalid keys, protected runtime keys, and multiline/NUL values."""
+    for key, value in updates.items():
+        if not _KEY_RE.match(key):
+            msg = f"invalid environment variable name: {key!r}"
+            raise ValueError(msg)
+        if is_protected_env_key(key):
+            msg = f"environment variable is protected and cannot be written: {key!r}"
+            raise ValueError(msg)
+        if "\n" in value or "\r" in value or "\x00" in value:
+            msg = f"environment variable value for {key!r} must not contain line breaks or NUL bytes"
+            raise ValueError(msg)
 
 
 def _ok(data: Any) -> str:
@@ -107,6 +141,7 @@ def build_env_file_tools(workspace: BackendWorkspace) -> list[StructuredTool]:
     ) -> str:
         try:
             file = _sanitize_env_file(file)
+            _validate_env_updates(updates)
             existing: dict[str, str] = {}
             if merge and workspace.exists(file):
                 raw = workspace.read_text(file)

@@ -25,7 +25,24 @@ def test_protected_keys() -> None:
     assert is_protected_env_key("HOME")
     assert is_protected_env_key("OCTOP_HOME")
     assert is_protected_env_key("OCTOP_DATABASE_URL")
+    for key in ("PYTHONPATH", "LD_PRELOAD", "NODE_OPTIONS", "BASH_ENV", "DYLD_INSERT_LIBRARIES"):
+        assert is_protected_env_key(key)
     assert not is_protected_env_key("TAVILY_API_KEY")
+
+
+def test_overlay_skips_code_injection_env_vars() -> None:
+    out = overlay_env(
+        {"SAFE": "1"},
+        {
+            "PYTHONPATH": ".",
+            "LD_PRELOAD": "/tmp/evil.so",
+            "NODE_OPTIONS": "--require /tmp/evil.js",
+            "BASH_ENV": "/tmp/evil.sh",
+            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+            "APP_MODE": "dev",
+        },
+    )
+    assert out == {"SAFE": "1", "APP_MODE": "dev"}
 
 
 def test_prepend_user_cli_path_adds_existing_home_bins(tmp_path: Path) -> None:
