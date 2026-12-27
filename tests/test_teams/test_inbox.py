@@ -419,3 +419,80 @@ async def test_inbox_marks_model_retry_failure_prompt_as_failed() -> None:
     assert msg.error_text == prompt
     assert proc.events[0].status == "failed"
     assert "boom" in (proc.events[0].error_text or "")
+
+
+@pytest.mark.asyncio
+async def test_inbox_runs_same_target_different_source_threads_in_parallel() -> None:
+    running = 0
+    max_running = 0
+    both_entered = asyncio.Event()
+
+    class _ParallelCaller:
+        async def call(self, agent_id: str, request: ChatRequest) -> dict[str, Any]:
+            nonlocal running, max_running
+            if agent_id == "child":
+                running += 1
+                max_running = max(max_running, running)
+                if running == 2:
+                    both_entered.set()
+                await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+                running -= 1
+            return {"messages": [{"role": "assistant", "content": agent_id}]}
+
+    proc = _Processor()
+    inbox = HarnessAgentInboxManager(call_agent=_ParallelCaller().call, processor=proc)
+    inbox.enqueue(
+        target_agent_id="child",
+        source_agent_id="host",
+        source_thread_id="T-a",
+        message="one",
+        user_id=1,
+    )
+    inbox.enqueue(
+        target_agent_id="child",
+        source_agent_id="host",
+        source_thread_id="T-b",
+        message="two",
+        user_id=1,
+    )
+    await _wait_until(lambda: len(proc.events) == 2)
+    assert max_running == 2
+    assert not inbox._target_locks
+    await inbox.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_inbox_serializes_same_target_when_source_thread_is_none() -> None:
+    running = 0
+    max_running = 0
+
+    class _SerialCaller:
+        async def call(self, agent_id: str, request: ChatRequest) -> dict[str, Any]:
+            nonlocal running, max_running
+            if agent_id == "child":
+                running += 1
+                max_running = max(max_running, running)
+                await asyncio.sleep(0.03)
+                running -= 1
+            return {"messages": [{"role": "assistant", "content": agent_id}]}
+
+    proc = _Processor()
+    inbox = HarnessAgentInboxManager(call_agent=_SerialCaller().call, processor=proc)
+    inbox.enqueue(
+        target_agent_id="child",
+        source_agent_id="host",
+        source_thread_id=None,
+        message="one",
+        user_id=1,
+    )
+    inbox.enqueue(
+        target_agent_id="child",
+        source_agent_id="host",
+        source_thread_id=None,
+        message="two",
+        user_id=1,
+    )
+    await _wait_until(lambda: len(proc.events) == 2)
+    assert max_running == 1
+    assert not inbox._target_locks
+    await inbox.shutdown()
