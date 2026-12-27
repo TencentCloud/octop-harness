@@ -16,7 +16,7 @@ from octop_harness.middleware.model_settings import (
 )
 from octop_harness.middleware.native_tool_search import NativeToolSearchMiddleware
 from octop_harness.middleware.peer import PeerAgentMiddleware
-from octop_harness.middleware.pii import detect_pii
+from octop_harness.middleware.pii import detect_pii, make_pii_detector
 from octop_harness.middleware.tool_search import ToolSearchMiddleware
 
 __all__ = [
@@ -35,4 +35,5 @@ __all__ = [
     "ToolSearchMiddleware",
     "detect_pii",
     "get_recall_candidates",
+    "make_pii_detector",
 ]

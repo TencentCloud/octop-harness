@@ -39,6 +39,7 @@ identity, allocation, or ownership. Legacy 15-digit IDs are not detected.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -154,13 +155,13 @@ def _overlaps(start: int, end: int, seen: list[tuple[int, int]]) -> bool:
     return any(start < previous_end and end > previous_start for previous_start, previous_end in seen)
 
 
-def detect_pii(text: str) -> list[PIIMatch]:
+def detect_pii(text: str, *, include_personal: bool = True) -> list[PIIMatch]:
     """Return all suspected PII spans inside ``text``.
 
-    Detects provider API keys, mainland mobile numbers and resident IDs
-    (see module docstring for supported formats). The output shape matches what
-    ``PIIMiddleware`` expects from a custom detector:
-    ``[{"type": str, "value": str, "start": int, "end": int}, ...]``.
+    Detects provider API keys and, when *include_personal* is True, mainland
+    mobile numbers and resident IDs (see module docstring for supported
+    formats). The output shape matches what ``PIIMiddleware`` expects from a
+    custom detector: ``[{"type": str, "value": str, "start": int, "end": int}, ...]``.
     Spans are returned in left-to-right order. Same-start key matches keep
     the first label; personal numbers that overlap an earlier span are omitted.
     """
@@ -168,6 +169,8 @@ def detect_pii(text: str) -> list[PIIMatch]:
     seen_spans: list[tuple[int, int]] = []
     matches: list[dict[str, object]] = []
     for label, pattern in _PATTERNS:
+        if not include_personal and label in _PERSONAL_LABELS:
+            continue
         for m in pattern.finditer(text):
             # If the pattern uses a named group, prefer that span (so we mask
             # only the secret, not the surrounding ``api_key=`` boilerplate).
@@ -194,4 +197,15 @@ def detect_pii(text: str) -> list[PIIMatch]:
     return matches  # type: ignore[return-value]
 
 
-__all__ = ["detect_pii"]
+def make_pii_detector(*, include_personal: bool = True) -> Callable[[str], list[PIIMatch]]:
+    """Return a ``PIIMiddleware``-compatible detector respecting *include_personal*."""
+    if include_personal:
+        return detect_pii
+
+    def _keys_only(text: str) -> list[PIIMatch]:
+        return detect_pii(text, include_personal=False)
+
+    return _keys_only
+
+
+__all__ = ["detect_pii", "make_pii_detector"]

@@ -172,3 +172,18 @@ def test_hitl_without_filesystem_has_no_when_predicate() -> None:
     interrupt_on = policy.resolve_interrupt_on()
     assert interrupt_on is not None
     assert "when" not in interrupt_on["write_file"]
+
+
+def test_pii_detect_personal_info_round_trips_and_applies_to_config() -> None:
+    policy = SecurityPolicy.from_dict({"pii": {"detect_personal_info": False}})
+    assert policy.pii.detect_personal_info is False
+    assert policy.to_dict()["pii"]["detect_personal_info"] is False
+
+    from octop_harness.config import HarnessAgentConfig
+
+    updated = policy.apply_to_config(HarnessAgentConfig())
+    assert updated.pii_detect_personal is False
+
+    default_policy = SecurityPolicy.from_dict({})
+    assert default_policy.pii.detect_personal_info is True
+    assert default_policy.to_dict()["pii"]["detect_personal_info"] is True
