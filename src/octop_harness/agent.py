@@ -45,7 +45,7 @@ from octop_harness.memory.policy import (
     memory_system_prompt,
     render_memory_policy_prompt,
 )
-from octop_harness.middleware.bootstrap import BOOTSTRAP_FILENAME, BootstrapMiddleware, bootstrap_marker_exists
+from octop_harness.middleware.bootstrap import BootstrapMiddleware, bootstrap_marker_exists
 from octop_harness.middleware.checkpoint_ts import CheckpointTsMiddleware
 from octop_harness.middleware.context_usage import ContextUsageMiddleware
 from octop_harness.middleware.current_time import TURN_TIME_KEY, CurrentTimeContextMiddleware
@@ -1686,7 +1686,7 @@ class HarnessAgent:
         )
         if self._ask_user_active():
             tools.append(ask_user_question)
-        if cfg.media_generation is not None and cfg.media_generation.has_api_key():
+        if cfg.media_generation is not None and cfg.media_generation.has_ready_provider():
             tools.extend(build_media_generation_tools(self._workspace, cfg.media_generation))
         tools.extend(self._memory_runtime.build_tools())
         if cfg.explicit_virtual_paths:
@@ -1817,7 +1817,6 @@ class HarnessAgent:
                     memory_enabled=cfg.memory_enabled,
                     policy=cfg.manual_document_policy,
                 ),
-                workspace_documents=self._workspace_documents(),
             )
         )
         # Placed right after the guard so capture sees the guard's request
@@ -1950,7 +1949,11 @@ class HarnessAgent:
     def _build_tool_search_middleware(self) -> Any | None:
         cfg = self._config
         deferred_tools = cfg.deferred_tools
-        if cfg.media_generation is not None and cfg.media_generation.has_api_key() and cfg.media_generation.defer_tools:
+        if (
+            cfg.media_generation is not None
+            and cfg.media_generation.has_ready_provider()
+            and cfg.media_generation.defer_tools
+        ):
             media_tools: set[str] = set()
             if cfg.media_generation.has_image_provider():
                 media_tools.add("generate_image")
@@ -2114,7 +2117,7 @@ class HarnessAgent:
                 "If the user asks for generated media, state that configuration is required; "
                 "do not claim that media was generated."
             )
-        elif not cfg.media_generation.has_api_key():
+        elif not cfg.media_generation.has_ready_provider():
             directive += (
                 " Image, video, and 3D generation tools are unavailable because media-provider "
                 "credentials are missing. If the user asks for generated media, ask them to "
@@ -2364,11 +2367,6 @@ class HarnessAgent:
             return None
         base = str(self._config.workspace_dir).replace("\\", "/").rstrip("/")
         return base if rel in {"", "."} else f"{base}/{rel}"
-
-    def _workspace_documents(self) -> tuple[str, ...]:
-        """Root documents of this agent beyond the defaults ``BackendWorkspace`` knows."""
-        cfg = self._config
-        return (*(str(name) for name in cfg.memory or ()), str(cfg.bootstrap_file or BOOTSTRAP_FILENAME))
 
     def _prepare_call(
         self,
