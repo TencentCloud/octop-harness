@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +14,20 @@ from typing import Any
 from uuid import uuid4
 
 from octop_harness._version import __version__
+from octop_harness.acp._inbound import (
+    ALLOW_OPTION_ID,
+    REJECT_OPTION_ID,
+    REJECTED_MESSAGE,
+    UNANSWERABLE_MESSAGE,
+    ExpertResolver,
+    acp_thread_id,
+    bind_experts,
+    call_resolver,
+    permission_allowed,
+    refuse_unusable_cwd,
+    reject_system_prompt,
+    require_bound_harness,
+)
 from octop_harness.acp._turn import (
     APPROVE_DECISION,
     ApprovalEvent,
@@ -43,16 +56,10 @@ from octop_harness.backends.utils import ASYNC_DEFENSIVE_OP_ERRORS
 
 logger = logging.getLogger(__name__)
 
-ExpertResolver = Callable[[str], Any | Awaitable[Any]]
-
 # v2 reserves unprefixed ``_meta`` keys, so the extension key carries a reverse-DNS prefix.
 ACP_V2_AGENT_META_KEY = "com.tencent.octop/agent"
 
 _BASELINE_PROMPT_TYPES = frozenset({"text", "resource_link"})
-_ALLOW_OPTION_ID = "allow"
-_REJECT_OPTION_ID = "reject"
-_REJECTED_MESSAGE = "The user rejected this action in the ACP client."
-_UNANSWERABLE_MESSAGE = "The ACP client cannot answer this request. Ask the user in plain text instead."
 _TITLE_LIMIT = 80
 
 
@@ -112,15 +119,6 @@ def _require_absolute_cwd(cwd: str) -> str:
     if not cwd or not Path(cwd).is_absolute():
         raise RequestError.invalid_params({"cwd": cwd, "reason": "cwd must be an absolute path"})
     return cwd
-
-
-def _reject_system_prompt(kwargs: dict[str, Any]) -> None:
-    """Refuse a supplied system prompt. This agent does not advertise that capability."""
-    from acp.exceptions import RequestError
-
-    if kwargs.get("system_prompt") is None and kwargs.get("systemPrompt") is None:
-        return
-    raise RequestError.invalid_params({"reason": "systemPrompt is not supported"})
 
 
 def _block_type(block: Any) -> str:
@@ -239,27 +237,13 @@ class HarnessACPV2Agent:
         resolve_harness: ExpertResolver | None = None,
         session_store: ACPSessionStore | None = None,
     ) -> None:
-        expert_list = tuple(experts or ())
-        if expert_list:
-            values = [item.value for item in expert_list]
-            if len(set(values)) != len(values):
-                raise ValueError("ACP expert option values must be unique")
-            default = agent_id or values[0]
-            if default not in values:
-                raise ValueError(f"default agent_id {default!r} is not in experts")
-            if resolve_harness is None and harness is None:
-                raise ValueError("multi-expert ACP requires resolve_harness or a default harness")
-            self._experts = expert_list
-            self._agent_id = default
-            self._resolve_harness = resolve_harness
-            self._harness = harness
-        else:
-            if harness is None:
-                raise ValueError("harness is required when experts are not provided")
-            self._experts = ()
-            self._agent_id = agent_id
-            self._resolve_harness = None
-            self._harness = harness
+        self._experts, self._agent_id, self._resolve_harness = bind_experts(
+            harness,
+            agent_id=agent_id,
+            experts=experts,
+            resolve_harness=resolve_harness,
+        )
+        self._harness = harness
         self._conn: Any = None
         self._sessions: dict[str, _V2Session] = {}
         self._store = session_store
@@ -296,9 +280,7 @@ class HarnessACPV2Agent:
         ]
 
     def _thread_id(self, session_id: str, expert_id: str) -> str:
-        if self._experts and expert_id:
-            return f"acp:{session_id}:{expert_id}"
-        return session_id
+        return acp_thread_id(session_id, expert_id, multi_expert=bool(self._experts))
 
     async def _require_session(self, session_id: str, *, active: bool) -> _V2Session:
         session = self._sessions.get(session_id) if active else await self._lookup(session_id)
@@ -361,26 +343,17 @@ class HarnessACPV2Agent:
 
         if self._resolve_harness is not None and expert_id:
             try:
-                harness = self._resolve_harness(expert_id)
-                if inspect.isawaitable(harness):
-                    harness = await harness
-                return harness
+                return await call_resolver(self._resolve_harness, expert_id)
             except Exception as exc:
                 raise RequestError.internal_error(
                     {"configId": ACP_EXPERT_CONFIG_ID, "value": expert_id, "reason": safe_error_text(exc)},
                 ) from exc
-        if self._harness is None:
-            raise RequestError.internal_error({"reason": "no harness bound for ACP session"})
-        return self._harness
+        return require_bound_harness(self._harness)
 
     async def _require_usable_cwd(self, expert_id: str, cwd: str) -> Any:
         """Return the expert's harness, refusing a ``cwd`` the expert cannot work in."""
-        from acp.exceptions import RequestError
-
         harness = await self._resolve(expert_id)
-        reason = working_dir_problem(harness, cwd)
-        if reason is not None:
-            raise RequestError.invalid_params({"cwd": cwd, "reason": reason})
+        refuse_unusable_cwd(cwd, working_dir_problem(harness, cwd))
         return harness
 
     async def _emit(self, session_id: str, update: Any) -> None:
@@ -448,7 +421,7 @@ class HarnessACPV2Agent:
         from acp.experimental.v2 import schema
 
         cwd = _require_absolute_cwd(cwd)
-        _reject_system_prompt(kwargs)
+        reject_system_prompt(kwargs)
         _validate_mcp_servers(kwargs.get("mcp_servers"))
         session_id = uuid4().hex
         expert_id = self._agent_id or (self._experts[0].value if self._experts else "")
@@ -521,7 +494,7 @@ class HarnessACPV2Agent:
         from acp.experimental.v2 import schema
 
         cwd = _require_absolute_cwd(cwd)
-        _reject_system_prompt(kwargs)
+        reject_system_prompt(kwargs)
         _validate_mcp_servers(kwargs.get("mcp_servers"))
         session = await self._require_session(session_id, active=False)
         replay_type = _replay_type(replay_from)
@@ -1063,7 +1036,7 @@ class HarnessACPV2Agent:
         for action in actions:
             name = str(action.get("name") or "tool")
             if not action_can_be_approved(approval.request, name):
-                decisions.append(reject_decision(_UNANSWERABLE_MESSAGE))
+                decisions.append(reject_decision(UNANSWERABLE_MESSAGE))
                 await self._end_tool(session_id, session, projector, message_ids, projector.claim_open_tool(name))
                 continue
             if not waiting:
@@ -1075,7 +1048,7 @@ class HarnessACPV2Agent:
                 return None
             if not approved:
                 await self._end_tool(session_id, session, projector, message_ids, tool_id)
-            decisions.append(APPROVE_DECISION if approved else reject_decision(_REJECTED_MESSAGE))
+            decisions.append(APPROVE_DECISION if approved else reject_decision(REJECTED_MESSAGE))
         if waiting:
             await self._emit_state(session_id, state="running")
         return decisions
@@ -1139,8 +1112,8 @@ class HarnessACPV2Agent:
                 title=f"Allow {name}",
                 description=str(action.get("description") or "") or None,
                 options=[
-                    schema.PermissionOption(option_id=_ALLOW_OPTION_ID, name="Allow", kind="allow_once"),
-                    schema.PermissionOption(option_id=_REJECT_OPTION_ID, name="Reject", kind="reject_once"),
+                    schema.PermissionOption(option_id=ALLOW_OPTION_ID, name="Allow", kind="allow_once"),
+                    schema.PermissionOption(option_id=REJECT_OPTION_ID, name="Reject", kind="reject_once"),
                 ],
                 subject=schema.ToolCallPermissionSubjectVariant(
                     type="tool_call",
@@ -1148,25 +1121,8 @@ class HarnessACPV2Agent:
                 ),
             ),
         )
-        stop = asyncio.ensure_future(cancel_event.wait())
-        try:
-            await asyncio.wait({ask, stop}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            stop.cancel()
-        if cancel_event.is_set() or not ask.done():
-            if not ask.done():
-                # Cancelling the pending call makes the connection send ``$/cancel_request``.
-                ask.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await ask
-            return None
-        try:
-            response = ask.result()
-        except Exception:
-            logger.warning("ACP v2: permission request failed for session=%s", session_id, exc_info=True)
-            return False
-        outcome = getattr(response, "outcome", None)
-        return getattr(outcome, "outcome", "") == "selected" and getattr(outcome, "option_id", "") == _ALLOW_OPTION_ID
+        # Cancelling the pending call makes the connection send ``$/cancel_request``.
+        return await permission_allowed(ask, cancel_event, session_id=session_id, log_label="ACP v2")
 
     async def _release_held(self, session_id: str, session: _V2Session) -> None:
         from acp.exceptions import RequestError
