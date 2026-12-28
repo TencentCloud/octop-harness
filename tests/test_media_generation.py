@@ -1809,14 +1809,15 @@ async def test_openai_compatible_video_async_poll_and_redirect_strips_auth() -> 
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAICompatibleMediaProvider(config, client=client)
-        items = await provider.generate_video(
-            VideoGenerationRequest(
-                prompt="ocean waves at sunset",
-                duration=8,
-                aspect_ratio="16:9",
-                resolution="480p",
+        with patch("octop_harness.media.providers.openai_compat.validate_agent_fetch_url", return_value=None):
+            items = await provider.generate_video(
+                VideoGenerationRequest(
+                    prompt="ocean waves at sunset",
+                    duration=8,
+                    aspect_ratio="16:9",
+                    resolution="480p",
+                )
             )
-        )
 
     assert len(items) == 1
     assert items[0].data == _MP4
@@ -2058,9 +2059,14 @@ async def test_openai_compatible_json_fallback_handles_relative_and_cross_origin
         rel_media = await provider.load_artifact(
             RemoteArtifact(url="https://gw.example/v1/videos/vid-rel/content", media_type="video/mp4", extension="mp4")
         )
-        ext_media = await provider.load_artifact(
-            RemoteArtifact(url="https://gw.example/v1/videos/vid-ext/content", media_type="video/mp4", extension="mp4")
-        )
+        with patch("octop_harness.media.providers.openai_compat.validate_agent_fetch_url", return_value=None):
+            ext_media = await provider.load_artifact(
+                RemoteArtifact(
+                    url="https://gw.example/v1/videos/vid-ext/content",
+                    media_type="video/mp4",
+                    extension="mp4",
+                )
+            )
 
     assert rel_media.data == _MP4
     assert ext_media.data == _MP4
@@ -2163,3 +2169,99 @@ async def test_openai_compatible_video_expired_status_raises() -> None:
         provider = OpenAICompatibleMediaProvider(config, client=client)
         with pytest.raises(MediaGenerationError, match="expired"):
             await provider.generate_video(VideoGenerationRequest(prompt="test"))
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_download_blocks_cross_origin_ssrf_and_surfaces_json_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/videos/ssrf-redirect/content":
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+        if request.url.path == "/v1/videos/ssrf-json/content":
+            return httpx.Response(200, json={"url": "http://127.0.0.1:8080/internal.mp4"})
+        if request.url.path == "/v1/videos/json-error/content":
+            return httpx.Response(
+                200,
+                json={"error": {"code": "rate_limit_exceeded", "message": "too many requests"}},
+            )
+        if request.url.path == "/v1/videos/same-origin-lan/content":
+            return httpx.Response(302, headers={"Location": "/v1/files/ok.mp4"})
+        if request.url.path == "/v1/files/ok.mp4":
+            return httpx.Response(200, content=_MP4, headers={"Content-Type": "video/mp4"})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    config = MediaProviderConfig(
+        id="lan-gw",
+        provider="openai-compatible",
+        api_key="sk-lan",
+        base_url="http://10.0.0.8:9000/v1",
+        video_model="wan2.2-t2v",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+
+        with pytest.raises(MediaGenerationError, match="not allowed"):
+            await provider.load_artifact(
+                RemoteArtifact(
+                    url="http://10.0.0.8:9000/v1/videos/ssrf-redirect/content",
+                    media_type="video/mp4",
+                    extension="mp4",
+                )
+            )
+
+        with pytest.raises(MediaGenerationError, match="not allowed"):
+            await provider.load_artifact(
+                RemoteArtifact(
+                    url="http://10.0.0.8:9000/v1/videos/ssrf-json/content",
+                    media_type="video/mp4",
+                    extension="mp4",
+                )
+            )
+
+        with pytest.raises(MediaGenerationError) as exc_info:
+            await provider.load_artifact(
+                RemoteArtifact(
+                    url="http://10.0.0.8:9000/v1/videos/json-error/content",
+                    media_type="video/mp4",
+                    extension="mp4",
+                )
+            )
+        assert exc_info.value.code == "rate_limited"
+
+        same_origin_media = await provider.load_artifact(
+            RemoteArtifact(
+                url="http://10.0.0.8:9000/v1/videos/same-origin-lan/content",
+                media_type="video/mp4",
+                extension="mp4",
+            )
+        )
+        assert same_origin_media.data == _MP4
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_accepts_multiline_mime_base64_artifacts() -> None:
+    img_b64 = base64.b64encode(_PNG).decode("ascii")
+    vid_b64 = base64.b64encode(_MP4).decode("ascii")
+    multiline_img = f"{img_b64[:4]}\r\n{img_b64[4:]}\n"
+    multiline_vid = f"{vid_b64[:4]}\n {vid_b64[4:]}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/images/generations"):
+            return httpx.Response(200, json={"data": [{"b64_json": multiline_img}]})
+        if request.url.path.endswith("/videos"):
+            return httpx.Response(200, json={"status": "completed", "data": [{"b64_json": multiline_vid}]})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    config = MediaProviderConfig(
+        id="mime-b64",
+        provider="openai-compatible",
+        base_url="http://127.0.0.1:8000/v1",
+        image_model="flux-dev",
+        video_model="wan2.2-t2v",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleMediaProvider(config, client=client)
+        images = await provider.generate_image(ImageGenerationRequest(prompt="test"))
+        videos = await provider.generate_video(VideoGenerationRequest(prompt="test"))
+
+    assert images == [GeneratedMedia(data=_PNG, media_type="image/png", extension="png")]
+    assert videos == [GeneratedMedia(data=_MP4, media_type="video/mp4", extension="mp4")]

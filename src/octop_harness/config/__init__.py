@@ -98,6 +98,11 @@ class MediaProviderConfig:
     The instance ``id`` is a routing key, while ``provider`` selects the
     built-in protocol adapter. Multiple instances may therefore use the same
     adapter with different credentials, endpoints, or model versions.
+
+    Note: ``provider="openai-compatible"`` does not bundle a default
+    ``video_model`` while ``video_enabled`` defaults to ``True``. Callers
+    constructing this dataclass directly should either set ``video_model``
+    explicitly or pass ``video_enabled=False``.
     """
 
     id: str

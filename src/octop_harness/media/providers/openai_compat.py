@@ -16,7 +16,6 @@ from octop_harness.media.http import (
     BearerJsonMediaProvider,
     detect_media,
     provider_payload_error,
-    response_error,
 )
 from octop_harness.media.models import (
     GeneratedMedia,
@@ -79,6 +78,11 @@ class OpenAICompatibleMediaProvider(BearerJsonMediaProvider):
     (such as vLLM-Omni, LiteLLM, or New-API) that implement the standard
     OpenAI Images and Videos APIs. API keys are optional for unauthenticated
     self-hosted deployments.
+
+    When constructing :class:`~octop_harness.config.MediaProviderConfig` directly
+    for ``provider="openai-compatible"``, ``video_enabled`` defaults to ``True``
+    while ``video_model`` defaults to ``""``; callers must either pass
+    ``video_model=...`` explicitly or set ``video_enabled=False``.
     """
 
     provider_id = "openai-compatible"
@@ -97,13 +101,9 @@ class OpenAICompatibleMediaProvider(BearerJsonMediaProvider):
         return self._config.resolve_api_key().strip()
 
     def _auth_headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        api_key = self._optional_api_key()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        return headers
+        return {"Content-Type": "application/json", **self._bearer_auth_headers()}
 
-    def _multipart_auth_headers(self) -> dict[str, str]:
+    def _bearer_auth_headers(self) -> dict[str, str]:
         api_key = self._optional_api_key()
         return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
@@ -122,62 +122,6 @@ class OpenAICompatibleMediaProvider(BearerJsonMediaProvider):
         base = self._config.base_url.rstrip("/")
         encoded_id = quote(task_id, safe="")
         return f"{base}{self._api_path(f'/videos/{encoded_id}/content')}"
-
-    async def _request_multipart(
-        self,
-        client: httpx.AsyncClient,
-        method: str,
-        path: str,
-        *,
-        data: dict[str, str],
-        files: list[tuple[str, tuple[str, bytes, str]]],
-        provider_task_id: str | None = None,
-    ) -> dict[str, Any]:
-        try:
-            response = await client.request(
-                method,
-                f"{self._config.base_url.rstrip('/')}{path}",
-                headers=self._multipart_auth_headers(),
-                data=data,
-                files=files,
-            )
-        except httpx.TimeoutException as exc:
-            raise MediaGenerationError(
-                "The media provider request timed out.",
-                code="provider_timeout",
-                retryable=True,
-                safe_to_resubmit=False,
-                remediation="retry_later",
-                model_instruction=(
-                    "Do not retry this tool call manually because the provider may have accepted it. "
-                    "Tell the user the request timed out."
-                ),
-                provider_task_id=provider_task_id,
-            ) from exc
-        except httpx.RequestError as exc:
-            raise MediaGenerationError(
-                "The media provider could not be reached.",
-                code="provider_unavailable",
-                retryable=True,
-                safe_to_resubmit=False,
-                remediation="retry_later",
-                model_instruction=(
-                    "Do not retry this tool call manually. Tell the user the provider is temporarily unavailable."
-                ),
-                provider_task_id=provider_task_id,
-            ) from exc
-        if response.is_error:
-            raise response_error(response, provider_task_id=provider_task_id)
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise MediaGenerationError(
-                "The media provider returned invalid JSON.",
-                code="provider_response_invalid",
-            ) from exc
-        if not isinstance(payload, dict):
-            raise MediaGenerationError("The media provider returned an unexpected response")
-        return payload
 
     async def _submit_image(
         self,
@@ -392,7 +336,7 @@ class OpenAICompatibleMediaProvider(BearerJsonMediaProvider):
         try:
             await client.delete(
                 f"{self._config.base_url.rstrip('/')}{self._api_path(f'/videos/{encoded_id}')}",
-                headers=self._multipart_auth_headers(),
+                headers=self._bearer_auth_headers(),
             )
         except (httpx.HTTPError, ValueError):
             return
@@ -434,7 +378,17 @@ class OpenAICompatibleMediaProvider(BearerJsonMediaProvider):
                 raise MediaGenerationError("Media provider returned an unsupported download URL")
             current_origin = _origin(current_url)
             same_origin = bool(current_origin[1]) and current_origin == base_origin
-            headers = self._multipart_auth_headers() if same_origin else {}
+            if not same_origin:
+                try:
+                    validate_agent_fetch_url(current_url)
+                except UnsafeAgentFetchUrlError as exc:
+                    raise MediaGenerationError(
+                        "Generated media download URL is not allowed.",
+                        code="download_failed",
+                        safe_to_resubmit=False,
+                        remediation="retry_download",
+                    ) from exc
+            headers = self._bearer_auth_headers() if same_origin else {}
             try:
                 response = await client.get(current_url, headers=headers, follow_redirects=False)
             except httpx.TimeoutException as exc:
@@ -483,26 +437,8 @@ class OpenAICompatibleMediaProvider(BearerJsonMediaProvider):
 
             content_type = response.headers.get("content-type", "").lower()
             if "application/json" in content_type:
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    raise MediaGenerationError(
-                        "Generated media download returned invalid JSON.",
-                        code="download_failed",
-                        safe_to_resubmit=False,
-                        remediation="retry_download",
-                    ) from exc
-                if isinstance(payload, Mapping):
-                    nested_url = _extract_first_url(payload)
-                    if nested_url:
-                        current_url = urljoin(current_url, nested_url)
-                        continue
-                raise MediaGenerationError(
-                    "Generated media download returned JSON without a download URL.",
-                    code="download_failed",
-                    safe_to_resubmit=False,
-                    remediation="retry_download",
-                )
+                current_url = urljoin(current_url, _extract_download_json_url(response))
+                continue
 
             if not response.content:
                 raise MediaGenerationError(
@@ -520,6 +456,34 @@ class OpenAICompatibleMediaProvider(BearerJsonMediaProvider):
             safe_to_resubmit=False,
             remediation="retry_download",
         )
+
+
+def _extract_download_json_url(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise MediaGenerationError(
+            "Generated media download returned invalid JSON.",
+            code="download_failed",
+            safe_to_resubmit=False,
+            remediation="retry_download",
+        ) from exc
+    if isinstance(payload, Mapping):
+        error = payload.get("error")
+        if error:
+            raise provider_payload_error(
+                error,
+                fallback="Generated media download failed.",
+            )
+        nested_url = _extract_first_url(payload)
+        if nested_url:
+            return nested_url
+    raise MediaGenerationError(
+        "Generated media download returned JSON without a download URL.",
+        code="download_failed",
+        safe_to_resubmit=False,
+        remediation="retry_download",
+    )
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -581,13 +545,15 @@ def _extract_image_artifacts(payload: Mapping[str, Any]) -> tuple[RemoteArtifact
             continue
         encoded = row.get("b64_json")
         if isinstance(encoded, str) and encoded:
-            try:
-                raw = base64.b64decode(encoded, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise MediaGenerationError("OpenAI-compatible provider returned invalid base64 image data") from exc
-            media_type, extension = detect_media(raw, fallback_type="image/png", fallback_extension="png")
-            artifacts.append(RemoteArtifact(data=raw, media_type=media_type, extension=extension))
-            continue
+            cleaned = re.sub(r"\s+", "", encoded)
+            if cleaned:
+                try:
+                    raw = base64.b64decode(cleaned, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise MediaGenerationError("OpenAI-compatible provider returned invalid base64 image data") from exc
+                media_type, extension = detect_media(raw, fallback_type="image/png", fallback_extension="png")
+                artifacts.append(RemoteArtifact(data=raw, media_type=media_type, extension=extension))
+                continue
         url = row.get("url")
         if isinstance(url, str) and url.strip():
             artifacts.append(RemoteArtifact(url=url.strip(), media_type="image/png", extension="png"))
@@ -630,14 +596,16 @@ def _extract_video_artifacts(payload: Mapping[str, Any]) -> tuple[RemoteArtifact
             if isinstance(row, Mapping):
                 encoded = row.get("b64_json")
                 if isinstance(encoded, str) and encoded:
-                    try:
-                        raw = base64.b64decode(encoded, validate=True)
-                    except (binascii.Error, ValueError) as exc:
-                        raise MediaGenerationError(
-                            "OpenAI-compatible provider returned invalid base64 video data"
-                        ) from exc
-                    media_type, extension = detect_media(raw, fallback_type="video/mp4", fallback_extension="mp4")
-                    return (RemoteArtifact(data=raw, media_type=media_type, extension=extension),)
+                    cleaned = re.sub(r"\s+", "", encoded)
+                    if cleaned:
+                        try:
+                            raw = base64.b64decode(cleaned, validate=True)
+                        except (binascii.Error, ValueError) as exc:
+                            raise MediaGenerationError(
+                                "OpenAI-compatible provider returned invalid base64 video data"
+                            ) from exc
+                        media_type, extension = detect_media(raw, fallback_type="video/mp4", fallback_extension="mp4")
+                        return (RemoteArtifact(data=raw, media_type=media_type, extension=extension),)
     return ()
 
 
