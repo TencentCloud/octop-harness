@@ -10,6 +10,7 @@ from octop_harness.media.base import BaseMediaProvider
 from octop_harness.media.manager import MediaJobStore, MediaManager
 from octop_harness.media.providers.dashscope import DashScopeMediaProvider
 from octop_harness.media.providers.minimax import MiniMaxMediaProvider
+from octop_harness.media.providers.openai_compat import OpenAICompatibleMediaProvider
 from octop_harness.media.providers.tencent_tokenhub import TencentTokenHubMediaProvider
 from octop_harness.media.providers.volcengine import VolcengineMediaProvider
 
@@ -18,6 +19,7 @@ BUILTIN_MEDIA_PROVIDERS: dict[str, type[BaseMediaProvider]] = {
     "dashscope": DashScopeMediaProvider,
     "minimax": MiniMaxMediaProvider,
     "tencent-tokenhub": TencentTokenHubMediaProvider,
+    "openai-compatible": OpenAICompatibleMediaProvider,
 }
 
 
@@ -64,7 +66,7 @@ def create_media_manager(
 
 def _preferred_route(configured: list[MediaProviderConfig], *, kind: str) -> str | None:
     capable = [item for item in configured if getattr(item, f"{kind}_enabled")]
-    credentialed = next((item for item in capable if item.has_api_key()), None)
+    credentialed = next((item for item in capable if item.is_credential_ready()), None)
     selected = credentialed or next(iter(capable), None)
     return selected.id if selected is not None else None
 

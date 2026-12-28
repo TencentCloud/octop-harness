@@ -45,6 +45,22 @@ def _is_internal_model_stream(metadata: Any) -> bool:
     return isinstance(metadata, dict) and metadata.get("lc_source") in _INTERNAL_LC_SOURCES
 
 
+def _summary_text(message: Any) -> str | None:
+    """Return the text of a summarization message, or ``None`` for any other message.
+
+    The harness's SummarizationMiddleware tags the summary it writes with
+    ``additional_kwargs["lc_source"] == "summarization"``; seeing a new one in a
+    node update means the history before it was just replaced.
+    """
+    extra = getattr(message, "additional_kwargs", None)
+    if not (isinstance(extra, dict) and extra.get("lc_source") in _INTERNAL_LC_SOURCES):
+        return None
+    content = getattr(message, "content", "")
+    if isinstance(content, list):
+        content = "".join(str(block.get("text", "")) for block in content if isinstance(block, dict))
+    return str(content or "").strip() or None
+
+
 def _content_block_delta(block: Any) -> tuple[str, str]:
     """Split a streamed content block into (text, reasoning) delta parts."""
     if isinstance(block, str):
@@ -79,6 +95,7 @@ class AgentEventType(StrEnum):
     CUSTOM = "custom"
     HITL_REQUIRED = "hitl_required"
     USAGE = "usage"
+    COMPACTION = "compaction"
 
 
 def _serialize_hitl_request(value: Any) -> dict[str, Any]:
@@ -435,6 +452,11 @@ class LangGraphProtocol(ChatProtocol):
             if node_name == "__interrupt__":
                 continue
             node_messages = _channel_messages(node_data.get("messages")) if isinstance(node_data, dict) else []
+            # A fresh summarization message means older history was just replaced by it.
+            for summary in node_messages:
+                text = _summary_text(summary)
+                if text is not None:
+                    out.append({"type": AgentEventType.COMPACTION, "summary": text, "node": node_name})
             # The timestamp middleware writes copies of completed messages.
             # They are checkpoint updates, never a second tool execution.
             if node_name == "CheckpointTsMiddleware.before_model" and any(_live_tool_message(m) for m in node_messages):
