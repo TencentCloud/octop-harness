@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- `memory_save` 支持用 `replace_path` 更正已确认的记忆。旧版本归档，只保留一条有效事实。目标失效时不会另存一条。
+
 ## [1.0.17] - 2026-12-24
 
 ### 新增
