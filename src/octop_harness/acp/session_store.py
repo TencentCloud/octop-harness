@@ -6,6 +6,7 @@ checkpoint; this only stores what the ACP layer needs to find it again.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -71,3 +72,12 @@ class ACPSessionStore:
                 record.setdefault("sessionId", path.stem)
                 records.append(record)
         return records
+
+    async def aload(self, session_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.load, session_id)
+
+    async def asave(self, session_id: str, record: dict[str, Any]) -> None:
+        await asyncio.to_thread(self.save, session_id, record)
+
+    async def arecords(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.records)

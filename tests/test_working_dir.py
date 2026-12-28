@@ -22,7 +22,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from octop_harness.agent import HarnessAgent
 from octop_harness.backends import BubbledLocalShellBackend, HarnessLocalShellBackend, MountedCompositeBackend
-from octop_harness.backends.workspace import BackendWorkspace, is_workspace_owned_relative_path
+from octop_harness.backends.workspace import BackendWorkspace
 from octop_harness.config import HarnessAgentConfig
 from octop_harness.context_usage import message_content_text
 from octop_harness.middleware.filesystem_guard import FilesystemGuardMiddleware
@@ -63,7 +63,6 @@ class _Layout:
             workspace_dir=_WORKSPACE,
             workspace=self.files,
             protect_user_memory=protect_user_memory,
-            workspace_documents=("IDENTITY.md", "BOOTSTRAP.md"),
         )
 
 
@@ -113,67 +112,6 @@ def _call(
     )
     assert isinstance(message, ToolMessage)
     return seen, str(message.content)
-
-
-# ---------------------------------------------------------------------------
-# Which relative paths stay the agent's own
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "SOUL.md",
-        "./AGENTS.md",
-        "MEMORY.md",
-        "USER.md",
-        "user.md",
-        "PROACTIVE.md",
-        "docs/../SOUL.md",
-        "IDENTITY.md",
-        "skills/pdf/SKILL.md",
-        "_builtin_skills",
-        "agents/reviewer.md",
-        "sessions/2026.jsonl",
-        ".env",
-        ".bootstrapped",
-        "memory.sqlite-wal",
-        ".octop",
-        ".octop/skills/pdf/SKILL.md",
-        ".OCTOP\\skills",
-    ],
-)
-def test_own_relative_paths(path: str) -> None:
-    assert is_workspace_owned_relative_path(path, system_files_path=".octop", documents=("IDENTITY.md",))
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "",
-        ".",
-        "src/main.py",
-        "README.md",
-        "docs/SOUL.md",
-        "docs/skills/x",
-        "generated/report.md",
-        "../SOUL.md",
-        "skills/../../x",
-        "/SOUL.md",
-        "~/SOUL.md",
-        ".octopus/x",
-        "IDENTITY.md.bak",
-    ],
-)
-def test_project_relative_paths(path: str) -> None:
-    assert not is_workspace_owned_relative_path(path, system_files_path=".octop", documents=("IDENTITY.md",))
-
-
-def test_owned_names_for_the_model_match_the_rule(layout: _Layout) -> None:
-    names = layout.files.owned_relative_names(documents=("IDENTITY.md",))
-    assert {"SOUL.md", "AGENTS.md", "IDENTITY.md", "skills/", ".env", ".octop/"} <= set(names)
-    for name in names:
-        assert layout.files.owns_relative_path(name.rstrip("/"), documents=("IDENTITY.md",))
 
 
 # ---------------------------------------------------------------------------

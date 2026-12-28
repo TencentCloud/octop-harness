@@ -524,7 +524,7 @@ async def test_v2_replay_and_idempotency_keep_every_retained_prompt(tmp_path: Pa
     session = agent._sessions[created.session_id]
     for index in range(201):
         session.idempotency[f"key-{index}"] = _IdempotentPrompt(message_id=f"msg_{index}", fingerprint="fp")
-    agent._persist(created.session_id, session)
+    await agent._persist(created.session_id, session)
     saved = agent._store.load(created.session_id)
     assert saved is not None
     assert len(saved["keys"]) == 201

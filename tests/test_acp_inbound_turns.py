@@ -566,6 +566,22 @@ async def test_v2_session_is_refused_when_the_expert_cannot_work_in_cwd(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_v2_failed_resume_restores_the_previous_cwd(tmp_path: Path) -> None:
+    class _Harness:
+        async def aget_history(self, thread_id: str, *, limit: int | None = 50) -> list[Any]:
+            raise RuntimeError("history unavailable")
+
+    other = tmp_path / "other"
+    other.mkdir()
+    agent, _conn, sid = await _v2(_Harness(), tmp_path)
+    await agent.close_session(session_id=sid)
+    with pytest.raises(RequestError, match="Internal error"):
+        await agent.resume_session(session_id=sid, cwd=str(other), replay_from={"type": "start"})
+    assert agent._sessions[sid].cwd == str(tmp_path)
+    assert agent._sessions[sid].active is False
+
+
+@pytest.mark.asyncio
 async def test_v2_switch_to_an_expert_that_cannot_work_in_cwd_is_refused(tmp_path: Path) -> None:
     experts, project, ops_home = _two_rooted_experts(tmp_path)
     agent, conn, sid = await _v2(None, project, **experts)

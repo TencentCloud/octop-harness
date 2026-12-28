@@ -492,14 +492,12 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         workspace_dir: str | Path | None = None,
         workspace: BackendWorkspace | None = None,
         protect_user_memory: bool = True,
-        workspace_documents: Iterable[str] = (),
     ) -> None:
         self._permissions = list(permissions or ())
         self._root_dir = root_dir
         self._workspace_dir = workspace_dir
         self._workspace = workspace
         self._protect_user_memory = protect_user_memory
-        self._workspace_documents = tuple(workspace_documents)
         self._rewritten_logged: set[str] = set()
 
     def _execution_backend(self) -> Any:
@@ -540,8 +538,8 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         working_dir = turn_working_dir(current_configurable(request))
         return working_dir if working_dir is not None and working_dir.exists else None
 
-    def _relative_base(self, path: str, working_dir: TurnWorkingDir | None, *, shell: bool = False) -> str:
-        """Directory a model-given relative *path* starts from.
+    def _relative_base(self, working_dir: TurnWorkingDir | None, *, shell: bool = False) -> str:
+        """Directory a model-given relative path starts from.
 
         The workspace, unless the invocation has a working directory. Relative
         paths, including names that also exist among the agent's own files,
@@ -640,7 +638,7 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             if not _is_absolute_path(resolved_cwd):
                 resolved_cwd = _relative_to_base(
                     resolved_cwd,
-                    self._relative_base(resolved_cwd, self._working_dir(request), shell=True),
+                    self._relative_base(self._working_dir(request), shell=True),
                 )
             resolved_cwd = self._shell_cwd(resolved_cwd)
             command = args.get("command")
@@ -680,9 +678,7 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             if key is not None:
                 path = str(args[key]).strip()
                 if not _is_absolute_path(path):
-                    root = (
-                        str(base_dir).strip() if isinstance(base_dir, str) else self._relative_base(path, working_dir)
-                    )
+                    root = str(base_dir).strip() if isinstance(base_dir, str) else self._relative_base(working_dir)
                     args[key] = _relative_to_base(path, root)
                     changed = True
             changed = changed or base_dir is not None

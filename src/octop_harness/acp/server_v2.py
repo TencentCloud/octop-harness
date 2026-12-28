@@ -300,18 +300,18 @@ class HarnessACPV2Agent:
             return f"acp:{session_id}:{expert_id}"
         return session_id
 
-    def _require_session(self, session_id: str, *, active: bool) -> _V2Session:
-        session = self._sessions.get(session_id) if active else self._lookup(session_id)
+    async def _require_session(self, session_id: str, *, active: bool) -> _V2Session:
+        session = self._sessions.get(session_id) if active else await self._lookup(session_id)
         if session is None or (active and not session.active):
             raise _not_found(session_id)
         return session
 
-    def _lookup(self, session_id: str) -> _V2Session | None:
+    async def _lookup(self, session_id: str) -> _V2Session | None:
         """Find a session in memory, or restore the record an earlier process saved."""
         session = self._sessions.get(session_id)
         if session is not None or self._store is None:
             return session
-        record = self._store.load(session_id)
+        record = await self._store.aload(session_id)
         if record is None:
             return None
         expert_id = str(record.get("expertId") or "")
@@ -336,7 +336,7 @@ class HarnessACPV2Agent:
         self._sessions[session_id] = session
         return session
 
-    def _persist(self, session_id: str, session: _V2Session) -> None:
+    async def _persist(self, session_id: str, session: _V2Session) -> None:
         if self._store is None:
             return
         keys = {
@@ -344,7 +344,7 @@ class HarnessACPV2Agent:
             for key, item in session.idempotency.items()
             if item.message_id
         }
-        self._store.save(
+        await self._store.asave(
             session_id,
             {
                 "sessionId": session_id,
@@ -455,7 +455,7 @@ class HarnessACPV2Agent:
         await self._require_usable_cwd(expert_id, cwd)
         session = _V2Session(cwd=cwd, expert_id=expert_id, updated_at=datetime.now(UTC))
         self._sessions[session_id] = session
-        self._persist(session_id, session)
+        await self._persist(session_id, session)
         logger.info("ACP v2 new_session: id=%s cwd=%s expert=%s", session_id, cwd, expert_id)
         return schema.NewSessionResponse(
             session_id=session_id,
@@ -484,7 +484,7 @@ class HarnessACPV2Agent:
             for session_id, session in self._sessions.items()
         }
         if self._store is not None:
-            for record in self._store.records():
+            for record in await self._store.arecords():
                 session_id = str(record.get("sessionId") or "")
                 if session_id and session_id not in entries:
                     entries[session_id] = (
@@ -523,7 +523,7 @@ class HarnessACPV2Agent:
         cwd = _require_absolute_cwd(cwd)
         _reject_system_prompt(kwargs)
         _validate_mcp_servers(kwargs.get("mcp_servers"))
-        session = self._require_session(session_id, active=False)
+        session = await self._require_session(session_id, active=False)
         replay_type = _replay_type(replay_from)
         if replay_type not in {None, "start"}:
             raise RequestError.invalid_params({"replayFrom": replay_type, "reason": "unsupported replay cursor"})
@@ -532,6 +532,7 @@ class HarnessACPV2Agent:
         async with session.lock:
             if session.replaying:
                 raise RequestError.invalid_request({"sessionId": session_id, "reason": "replay already in progress"})
+            previous_cwd = session.cwd
             session.cwd = cwd
             session.replaying = replay_type == "start"
             session.held_updates = []
@@ -548,7 +549,8 @@ class HarnessACPV2Agent:
                         await self._send_now(session_id, update)
                 await self._send_state_snapshot(session_id, session)
                 await self._send_session_info(session_id, session)
-            except Exception:
+            except BaseException:
+                session.cwd = previous_cwd
                 held = session.held_updates
                 session.replaying = False
                 session.held_updates = []
@@ -558,7 +560,7 @@ class HarnessACPV2Agent:
                 raise
             session.active = True
             session.closing = False
-            self._persist(session_id, session)
+            await self._persist(session_id, session)
         return schema.ResumeSessionResponse(
             config_options=self._expert_config_options(current_value=session.expert_id),
             available_commands=[],
@@ -676,7 +678,7 @@ class HarnessACPV2Agent:
         from acp.experimental.v2 import schema
 
         _ = kwargs
-        session = self._require_session(session_id, active=True)
+        session = await self._require_session(session_id, active=True)
         if not self._experts:
             raise RequestError.invalid_params({"configId": config_id, "reason": "no config options"})
         if config_id != ACP_EXPERT_CONFIG_ID:
@@ -693,7 +695,7 @@ class HarnessACPV2Agent:
         options = self._expert_config_options(current_value=value)
         assert options is not None
         if changed:
-            self._persist(session_id, session)
+            await self._persist(session_id, session)
             await self._emit(session_id, schema.ConfigOptionUpdate(config_options=options))
         return schema.SetSessionConfigOptionResponse(config_options=options)
 
@@ -708,7 +710,7 @@ class HarnessACPV2Agent:
         from acp.experimental.v2 import schema
 
         _ = kwargs
-        session = self._require_session(session_id, active=True)
+        session = await self._require_session(session_id, active=True)
         blocks = _validate_prompt(prompt)
         key = _validate_idempotency_key(idempotency_key)
         fingerprint = _prompt_fingerprint(blocks)
@@ -786,7 +788,7 @@ class HarnessACPV2Agent:
         session.turn_thread_id = self._thread_id(session_id, expert_id)
         session.cancel_event = asyncio.Event()
         session.state = "running"
-        self._persist(session_id, session)
+        await self._persist(session_id, session)
         try:
             with contextlib.suppress(Exception):
                 # The message is inserted; a failed notification must not turn the response into an error.
@@ -848,7 +850,7 @@ class HarnessACPV2Agent:
             with contextlib.suppress(Exception):
                 await self._emit_state(session_id, state="idle", stop_reason=stop_reason, failure=failure)
             session.state = "idle"
-            self._persist(session_id, session)
+            await self._persist(session_id, session)
             await self._release_held(session_id, session)
 
     async def _run_streams(

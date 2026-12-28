@@ -194,7 +194,7 @@ class HarnessACPAgent:
             return f"acp:{session_id}:{eid}"
         return session_id
 
-    def _bind_session(
+    async def _bind_session(
         self,
         session_id: str,
         *,
@@ -202,33 +202,33 @@ class HarnessACPAgent:
         expert_id: str | None = None,
     ) -> str:
         """Register or refresh an active ACP session; return the bound expert id."""
-        bound = expert_id or self._bound_expert(session_id)
+        bound = expert_id or await self._bound_expert(session_id)
         self._sessions[session_id] = {"cwd": cwd, "expert_id": bound}
         if bound:
             self._session_experts[session_id] = bound
-        self._persist(session_id)
+        await self._persist(session_id)
         return bound
 
-    def _bound_expert(self, session_id: str) -> str:
+    async def _bound_expert(self, session_id: str) -> str:
         """The expert a session id belongs to, before anything is recorded for it."""
         existing = self._sessions.get(session_id) or {}
         return str(
             existing.get("expert_id")
             or self._session_experts.get(session_id)
-            or self._stored_expert(session_id)
+            or await self._stored_expert(session_id)
             or self._agent_id
             or (self._experts[0].value if self._experts else ""),
         )
 
-    def _stored_expert(self, session_id: str) -> str:
+    async def _stored_expert(self, session_id: str) -> str:
         """The expert an earlier process saved for this session, if it is still offered."""
         if self._store is None or not self._experts:
             return ""
-        record = self._store.load(session_id) or {}
+        record = await self._store.aload(session_id) or {}
         expert_id = str(record.get("expertId") or "")
         return expert_id if expert_id in {item.value for item in self._experts} else ""
 
-    def _persist(self, session_id: str) -> None:
+    async def _persist(self, session_id: str) -> None:
         session = self._sessions.get(session_id)
         if self._store is None or session is None:
             return
@@ -236,14 +236,14 @@ class HarnessACPAgent:
         if not Path(cwd).is_absolute():
             return
         # Keep what a v2 connection stored for the same session (title, idempotency keys).
-        record = self._store.load(session_id) or {}
+        record = await self._store.aload(session_id) or {}
         record.update(
             sessionId=session_id,
             cwd=cwd,
             expertId=str(session.get("expert_id") or ""),
             updatedAt=datetime.now(UTC).isoformat(),
         )
-        self._store.save(session_id, record)
+        await self._store.asave(session_id, record)
 
     async def _harness_for_session(self, session_id: str) -> Any:
         return await self._harness_for_expert(self._session_expert_id(session_id))
@@ -385,7 +385,7 @@ class HarnessACPAgent:
         _reject_system_prompt(kwargs)
         await self._require_usable_cwd(self._agent_id, cwd)
         session_id = uuid4().hex
-        expert_id = self._bind_session(session_id, cwd=cwd, expert_id=self._agent_id)
+        expert_id = await self._bind_session(session_id, cwd=cwd, expert_id=self._agent_id)
         logger.info("ACP new_session: id=%s cwd=%s expert=%s", session_id, cwd, expert_id)
         return NewSessionResponse(
             session_id=session_id,
@@ -403,8 +403,8 @@ class HarnessACPAgent:
             raise RequestError.invalid_params({"sessionId": session_id, "reason": "empty sessionId"})
 
         _reject_system_prompt(kwargs)
-        await self._require_usable_cwd(self._bound_expert(token), cwd)
-        expert_id = self._bind_session(token, cwd=cwd)
+        await self._require_usable_cwd(await self._bound_expert(token), cwd)
+        expert_id = await self._bind_session(token, cwd=cwd)
         logger.info("ACP load_session: id=%s cwd=%s expert=%s", token, cwd, expert_id)
         await self._replay_history(token)
         return LoadSessionResponse(
@@ -422,8 +422,8 @@ class HarnessACPAgent:
             raise RequestError.invalid_params({"sessionId": session_id, "reason": "empty sessionId"})
 
         _reject_system_prompt(kwargs)
-        await self._require_usable_cwd(self._bound_expert(token), cwd)
-        expert_id = self._bind_session(token, cwd=cwd)
+        await self._require_usable_cwd(await self._bound_expert(token), cwd)
+        expert_id = await self._bind_session(token, cwd=cwd)
         logger.info("ACP resume_session: id=%s cwd=%s expert=%s", token, cwd, expert_id)
         return ResumeSessionResponse(
             config_options=self._expert_config_options(current_value=expert_id),
@@ -493,7 +493,7 @@ class HarnessACPAgent:
 
         session["expert_id"] = value
         self._session_experts[session_id] = value
-        self._persist(session_id)
+        await self._persist(session_id)
         logger.info("ACP set_config_option: session=%s expert=%s", session_id, value)
         options = self._expert_config_options(current_value=value)
         assert options is not None
