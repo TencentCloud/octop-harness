@@ -79,6 +79,7 @@ class AgentEventType(StrEnum):
     CUSTOM = "custom"
     HITL_REQUIRED = "hitl_required"
     USAGE = "usage"
+    COMPACTED = "compacted"
 
 
 def _serialize_hitl_request(value: Any) -> dict[str, Any]:
@@ -158,6 +159,63 @@ def _usage_event(msg_chunk: Any, metadata: Any, node: str) -> dict[str, Any] | N
     saved = _decision_saved(msg_chunk)
     if saved > 0:
         event["usage"] = {**event["usage"], "decision_saved": saved}
+    return event
+
+
+def _summary_preview(summary_message: Any, *, max_chars: int = 240) -> str:
+    if isinstance(summary_message, dict):
+        content = summary_message.get("content", "")
+    else:
+        content = getattr(summary_message, "content", "")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        text = " ".join(part.strip() for part in parts if part.strip())
+    else:
+        text = str(content or "").strip()
+    return text[:max_chars]
+
+
+def _compacted_event(node_name: str, node_data: Any) -> dict[str, Any] | None:
+    if not isinstance(node_data, dict):
+        return None
+    raw_event = node_data.get("_summarization_event")
+    if not isinstance(raw_event, dict):
+        return None
+    cutoff_index = raw_event.get("cutoff_index")
+    created_at_index = raw_event.get("created_at_index")
+    summarized_count = (
+        cutoff_index if isinstance(cutoff_index, int) and not isinstance(cutoff_index, bool) and cutoff_index > 0 else 0
+    )
+    if (
+        isinstance(created_at_index, int)
+        and not isinstance(created_at_index, bool)
+        and created_at_index >= summarized_count
+    ):
+        preserved_count = max(0, created_at_index - summarized_count)
+    else:
+        preserved_count = 0
+    summary = _summary_preview(raw_event.get("summary_message")) or f"compacted {summarized_count} messages"
+    event: dict[str, Any] = {
+        "type": AgentEventType.COMPACTED,
+        "node": node_name,
+        "summarized_count": summarized_count,
+        "preserved_count": preserved_count,
+        "removed_tokens": 0,
+        "summary": summary,
+    }
+    file_path = raw_event.get("file_path")
+    if isinstance(file_path, str) and file_path:
+        event["file_path"] = file_path
+    cutoff_id = raw_event.get("cutoff_message_id")
+    if isinstance(cutoff_id, str) and cutoff_id:
+        event["cutoff_message_id"] = cutoff_id
     return event
 
 
@@ -445,6 +503,9 @@ class LangGraphProtocol(ChatProtocol):
                 out.append({"type": AgentEventType.TOOL_RESULT, "node": node_name, "messages": node_messages})
             else:
                 out.append({"type": AgentEventType.STATE_UPDATE, "node": node_name, "data": node_data})
+            compacted = _compacted_event(node_name, node_data)
+            if compacted is not None:
+                out.append(compacted)
             for message in node_messages:
                 if _decision_saved(message) <= 0:
                     continue

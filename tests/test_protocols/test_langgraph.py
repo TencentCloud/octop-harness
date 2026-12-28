@@ -704,6 +704,54 @@ class TestStream:
         assert len(hitl) == 1
         assert hitl[0]["request"]["action_requests"][0]["name"] == "bash"
 
+    @pytest.mark.asyncio
+    async def test_stream_emits_compacted_event_from_summarization_update(self) -> None:
+        graph = MagicMock()
+        graph.astream = self._make_astream(
+            [
+                {
+                    "type": "updates",
+                    "data": {
+                        "model": {
+                            "messages": [AIMessage(content="ok")],
+                            "_summarization_event": {
+                                "cutoff_index": 12,
+                                "cutoff_message_id": "msg-12",
+                                "created_at_index": 18,
+                                "summary_message": HumanMessage(content="Earlier turns summarized."),
+                                "file_path": "/.octop/conversation_history/t1.md",
+                            },
+                        }
+                    },
+                },
+                {
+                    "type": "updates",
+                    "data": {
+                        "model": {
+                            "messages": [AIMessage(content="normal update")],
+                        }
+                    },
+                },
+            ]
+        )
+
+        protocol = _make_protocol(graph)
+        events = [event async for event in protocol.stream([HumanMessage(content="hi")], {})]
+        compacted = [event for event in events if event["type"] == "compacted"]
+        assert compacted == [
+            {
+                "type": "compacted",
+                "node": "model",
+                "summarized_count": 12,
+                "preserved_count": 6,
+                "removed_tokens": 0,
+                "summary": "Earlier turns summarized.",
+                "file_path": "/.octop/conversation_history/t1.md",
+                "cutoff_message_id": "msg-12",
+            }
+        ]
+        assert len([event for event in events if event["type"] == "state_update"]) == 2
+
 
 class TestStreamEvents:
     """Tests for LangGraphProtocol.stream_events (returns v3 stream object)."""
