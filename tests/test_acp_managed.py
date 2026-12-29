@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,7 +11,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from octop_harness.acp.managed import _hitl_payload, build_managed_graph, option_id_for_decision
-from octop_harness.acp.models import SuspendedPermission
+from octop_harness.acp.models import ACPSessionError, SuspendedPermission
 
 
 class _Service:
@@ -359,3 +360,177 @@ def test_protocol_keeps_stored_managed_tools_off_the_live_channel() -> None:
         }
     )
     assert [event["type"] for event in events] == ["state_update"]
+
+
+def _graph(service: Any, **kwargs: Any) -> Any:
+    return build_managed_graph(
+        runner="opencode",
+        acp_config=None,  # type: ignore[arg-type]
+        cwd="workspace",
+        service=service,
+        **kwargs,
+    )
+
+
+class _FailingService(_Service):
+    async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+        await kwargs["on_message"]({"type": "text_delta", "text": "working"}, False)
+        raise ACPSessionError("Connection closed")
+
+
+async def test_failure_is_labelled_and_not_stored_as_a_plain_reply() -> None:
+    result = await _graph(_FailingService()).ainvoke(
+        {"messages": [HumanMessage(content="hi")]},
+        config={"configurable": {"thread_id": "thread-err", "locale": "en"}},
+    )
+    assert result["messages"][-1].content == "working\n\n[External agent error] Connection closed"
+
+    localized = await _graph(_FailingService()).ainvoke(
+        {"messages": [HumanMessage(content="hi")]},
+        config={"configurable": {"thread_id": "thread-err-zh", "locale": "zh-CN"}},
+    )
+    assert "[外部智能体出错] Connection closed" in localized["messages"][-1].content
+
+
+class _TruncatedService(_Service):
+    async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+        await kwargs["on_message"]({"type": "text_delta", "text": "partial"}, False)
+        return {"status": "completed", "event": None, "stop_reason": "max_tokens"}
+
+
+async def test_abnormal_stop_reason_is_appended_to_the_reply() -> None:
+    result = await _graph(_TruncatedService()).ainvoke(
+        {"messages": [HumanMessage(content="hi")]},
+        config={"configurable": {"thread_id": "thread-stop", "locale": "en"}},
+    )
+    content = result["messages"][-1].content
+    assert content.startswith("partial\n\n[")
+    assert "output limit" in content
+
+    normal = await _graph(_Service()).ainvoke(
+        {"messages": [HumanMessage(content="hi")]},
+        config={"configurable": {"thread_id": "thread-ok"}},
+    )
+    assert normal["messages"][-1].content == "hello there"
+
+
+class _NoticeService(_Service):
+    async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+        await kwargs["on_message"]({"type": "notice", "text": "Session started over."}, False)
+        await kwargs["on_message"](
+            {"type": "permission_request", "title": "Edit /etc/hosts", "options": [], "blocked": True},
+            True,
+        )
+        await kwargs["on_message"]({"type": "text_delta", "text": "done"}, False)
+        return {"status": "completed", "event": None, "stop_reason": "end_turn"}
+
+
+async def test_notices_and_blocked_requests_reach_the_chat() -> None:
+    result = await _graph(_NoticeService()).ainvoke(
+        {"messages": [HumanMessage(content="hi")]},
+        config={"configurable": {"thread_id": "thread-notice", "locale": "en"}},
+    )
+    content = result["messages"][-1].content
+    assert content.startswith("Session started over.\n\n")
+    assert "[Blocked] Edit /etc/hosts" in content
+    assert content.endswith("done")
+
+
+class _HangingService(_Service):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.cancelled = False
+
+    async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+        await kwargs["on_message"]({"type": "text_delta", "text": "working"}, False)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return {"status": "completed", "event": None}
+
+
+async def test_stopping_the_stream_cancels_the_acp_turn() -> None:
+    service = _HangingService()
+    graph = _graph(service)
+
+    async def consume() -> None:
+        async for _item in graph.astream(
+            {"messages": [HumanMessage(content="run")]},
+            config={"configurable": {"thread_id": "thread-stop-stream"}},
+            stream_mode="messages",
+        ):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(service.started.wait(), timeout=2)
+    task.cancel()
+    done, _pending = await asyncio.wait({task}, timeout=2)
+    assert done, "one cancel must end the stream"
+    assert service.cancelled is True
+
+
+class _TwoRequestService(_PermissionService):
+    """Keeps two requests waiting; the card was built from the second one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lookups: list[str | None] = []
+        self.resume_calls: list[dict[str, Any]] = []
+        self.waiting: dict[str, SuspendedPermission] = {}
+
+    def _permission(self, tool_call_id: str, options: list[dict[str, Any]]) -> SuspendedPermission:
+        return SuspendedPermission(
+            payload={},
+            options=options,
+            runner="opencode",
+            tool_name="bash",
+            tool_kind="execute",
+            tool_call_id=tool_call_id,
+        )
+
+    async def get_pending_permission(self, *, thread_id: str, runner: str, tool_call_id: str | None = None) -> Any:
+        del thread_id, runner
+        self.lookups.append(tool_call_id)
+        if tool_call_id is None:
+            return next(iter(self.waiting.values()), None)
+        return self.waiting.get(tool_call_id)
+
+    async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        allow_only = [{"optionId": "once", "kind": "allow_once"}]
+        self.waiting = {
+            "call-a": self._permission("call-a", allow_only),
+            "call-b": self._permission("call-b", allow_only),
+        }
+        return {"status": "permission_required", "suspended_permission": self.waiting["call-b"]}
+
+    async def resume_permission(self, **kwargs: Any) -> dict[str, Any]:
+        self.resume_calls.append({key: value for key, value in kwargs.items() if key != "on_message"})
+        self.waiting.pop(str(kwargs.get("tool_call_id")), None)
+        return {"status": "completed", "event": None, "stop_reason": "end_turn"}
+
+
+async def test_decision_goes_to_the_request_the_card_showed() -> None:
+    service = _TwoRequestService()
+    graph = _graph(service, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "thread-two"}}
+    paused = await graph.ainvoke({"messages": [HumanMessage(content="go")]}, config)
+    assert paused.get("__interrupt__")
+    await graph.ainvoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
+    assert set(service.lookups) == {"call-b"}
+    assert service.resume_calls == [{"acp_session_id": "sess-1", "option_id": "once", "tool_call_id": "call-b"}]
+
+
+async def test_reject_without_a_reject_option_answers_cancelled() -> None:
+    service = _TwoRequestService()
+    graph = _graph(service, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "thread-reject"}}
+    await graph.ainvoke({"messages": [HumanMessage(content="go")]}, config)
+    await graph.ainvoke(Command(resume={"decisions": [{"type": "reject"}]}), config)
+    assert service.resume_calls == [
+        {"acp_session_id": "sess-1", "option_id": "", "tool_call_id": "call-b", "cancelled": True}
+    ]

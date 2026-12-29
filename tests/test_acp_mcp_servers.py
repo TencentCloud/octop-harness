@@ -9,7 +9,11 @@ from typing import Any
 import pytest
 
 from octop_harness.acp.managed import append_prompt_note, managed_prompt_note, managed_turn_mcp
-from octop_harness.acp.mcp_servers import acp_mcp_servers_from_specs, mcp_fingerprint
+from octop_harness.acp.mcp_servers import (
+    acp_mcp_servers_from_specs,
+    mcp_fingerprint,
+    split_supported_mcp_servers,
+)
 from octop_harness.acp.models import ACPConfig, ACPSessionError
 from octop_harness.acp.service import ACPService, _Conversation
 from octop_harness.acp.session_index import resume_or_create_session
@@ -114,6 +118,7 @@ def _conversation(conn: Any, *, load_supported: bool, mcp_key: str) -> _Conversa
         turn_lock=asyncio.Lock(),
         load_supported=load_supported,
         mcp_key=mcp_key,
+        mcp_capabilities=SimpleNamespace(http=True, sse=True),
     )
 
 
@@ -154,3 +159,76 @@ async def test_unchanged_servers_do_not_reload() -> None:
     restart = await ACPService(config=ACPConfig())._reload_mcp(conversation, servers)
     assert restart is False
     assert conn.loaded is False
+
+
+def test_http_and_sse_servers_need_the_agent_capability() -> None:
+    servers = acp_mcp_servers_from_specs(
+        {
+            "notes": {"transport": "http", "url": "http://127.0.0.1/mcp"},
+            "mail": {"transport": "sse", "url": "http://127.0.0.1/sse"},
+            "files": {"transport": "stdio", "command": "files-mcp"},
+        }
+    )
+    sendable, dropped = split_supported_mcp_servers(servers, SimpleNamespace(http=True, sse=False))
+    assert [server.name for server in sendable] == ["files", "notes"]
+    assert [server.name for server in dropped] == ["mail"]
+    sendable, dropped = split_supported_mcp_servers(servers, None)
+    assert [server.name for server in sendable] == ["files"]
+    assert [server.name for server in dropped] == ["mail", "notes"]
+    sendable, dropped = split_supported_mcp_servers(servers, {"http": True, "sse": True})
+    assert dropped == []
+
+
+@pytest.mark.asyncio
+async def test_resume_retries_without_servers_before_starting_over() -> None:
+    servers = acp_mcp_servers_from_specs({"notes": {"transport": "http", "url": "http://127.0.0.1/mcp"}})
+
+    class Conn:
+        def __init__(self) -> None:
+            self.loads: list[int] = []
+            self.created = False
+
+        async def load_session(self, **kwargs: Any) -> None:
+            attached = kwargs.get("mcp_servers") or []
+            self.loads.append(len(attached))
+            if attached:
+                raise RuntimeError("mcp rejected")
+
+        async def new_session(self, **kwargs: Any) -> SimpleNamespace:
+            del kwargs
+            self.created = True
+            return SimpleNamespace(session_id="sess-new")
+
+    conn = Conn()
+    opened = await resume_or_create_session(
+        conn, cwd="/work", session_id="sess-old", load_supported=True, mcp_servers=servers
+    )
+    assert conn.loads == [1, 0]
+    assert conn.created is False
+    assert opened.session_id == "sess-old"
+    assert opened.mcp_degraded is True
+    assert opened.resume_failed is False
+
+
+@pytest.mark.asyncio
+async def test_refused_list_is_retried_once_and_never_restarts_the_session() -> None:
+    servers = acp_mcp_servers_from_specs({"notes": {"transport": "http", "url": "http://127.0.0.1/mcp"}})
+
+    class Conn:
+        def __init__(self) -> None:
+            self.loads = 0
+
+        async def load_session(self, **kwargs: object) -> None:
+            del kwargs
+            self.loads += 1
+            raise RuntimeError("mcp rejected")
+
+    conn = Conn()
+    conversation = _conversation(conn, load_supported=True, mcp_key=mcp_fingerprint([]))
+    conversation.mcp_degraded = True
+    conversation.mcp_rejected_key = mcp_fingerprint(servers)
+    service = ACPService(config=ACPConfig())
+    assert await service._reload_mcp(conversation, servers) is False
+    assert await service._reload_mcp(conversation, servers) is False
+    assert conn.loads == 1
+    assert conversation.mcp_key == mcp_fingerprint([])
