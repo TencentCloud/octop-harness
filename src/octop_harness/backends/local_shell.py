@@ -21,6 +21,7 @@ from deepagents.backends import LocalShellBackend
 from deepagents.backends.protocol import ExecuteResponse
 
 from octop_harness.runtime_env import resolve_local_execute_env
+from octop_harness.working_dir import current_working_dir
 
 # Quoted absolute path, or bare absolute token (heuristic; not a full shell parser).
 # Bare tokens stop at ``:`` so path-list values are considered segment-wise.
@@ -250,7 +251,11 @@ def format_execute_result(
 
 
 class HarnessLocalShellBackend(LocalShellBackend):
-    """Host shell with workspace cwd and conservative virtual-path translation."""
+    """Host shell with workspace cwd and conservative virtual-path translation.
+
+    A graph run that carries a working directory (see
+    :mod:`octop_harness.working_dir`) runs its commands there instead.
+    """
 
     def __init__(
         self,
@@ -293,6 +298,11 @@ class HarnessLocalShellBackend(LocalShellBackend):
         )
 
     def _host_execute_cwd(self) -> Path:
+        working_dir = current_working_dir()
+        if working_dir is not None and working_dir.exists:
+            # Not re-checked here: if the directory vanished mid-turn the command
+            # fails, rather than running in the workspace without the model knowing.
+            return Path(working_dir.path)
         if self._workspace_dir is not None and self._workspace_dir.is_dir():
             return self._workspace_dir
         return Path(self.cwd)
