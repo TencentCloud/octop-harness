@@ -1880,6 +1880,22 @@ class TestExplicitVirtualPathTool:
             assert "execute/shell is not rewritten" not in prompt
 
 
+class TestWorkingDirectory:
+    def test_host_replaces_the_built_in_guidance(
+        self,
+        cfg: HarnessAgentConfig,
+        mock_model_factory: Callable[[], Any],
+        stub_create_deep_agent: Any,
+    ) -> None:
+        hosted = replace(cfg, working_directory="/", system_prompt="Edit the project at /.")
+        assert HarnessAgentConfig.from_dict(hosted.to_dict()).working_directory == "/"
+        with mock_model_factory(), stub_create_deep_agent as create, HarnessAgent(hosted):
+            prompt = create.call_args.kwargs["system_prompt"]
+            assert prompt.startswith("Edit the project at /.")
+            assert "Your working directory is" not in prompt
+            assert "Do not treat `/` as the workspace" not in prompt
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close_on_pause", [False, True])
 async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
@@ -1968,6 +1984,27 @@ def test_managed_subagents_receive_turn_tool_filter(
         middleware = spec["middleware"]
         assert isinstance(middleware, list)
         assert any(isinstance(item, ToolsFilterMiddleware) for item in cast(list[object], middleware))
+
+
+def test_subagent_tools_omit_disabled_names(
+    cfg: HarnessAgentConfig,
+    mock_model_factory: Callable[[], AbstractContextManager[MagicMock]],
+    stub_create_deep_agent: AbstractContextManager[MagicMock],
+) -> None:
+    from octop_harness.agent import _tool_name_of
+
+    cfg.tools_disabled = frozenset({"web_fetch"})
+    cfg.subagents = [
+        {"name": "reader", "description": "Read public files", "system_prompt": "Read only requested files."}
+    ]
+    with mock_model_factory(), stub_create_deep_agent as create, HarnessAgent(cfg):
+        assert create.call_args is not None
+        specs = cast(list[dict[str, object]], create.call_args.kwargs["subagents"])
+        spec = next(spec for spec in specs if spec["name"] == "reader")
+        names = {_tool_name_of(tool) for tool in cast(list[object], spec["tools"])}
+        assert "web_fetch" not in names
+        assert "current_time" in names
+        assert "ask_user_question" not in names
 
 
 def test_summarization_factory_patch_is_exclusive() -> None:

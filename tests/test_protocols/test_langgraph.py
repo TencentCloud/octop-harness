@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+import operator
+from typing import Annotated, Any, TypedDict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 
 from octop_harness.protocols.langgraph import LangGraphProtocol
 from octop_harness.protocols.mcp import MCPProtocol
@@ -703,6 +707,141 @@ class TestStream:
         hitl = [e for e in events if e["type"] == "hitl_required"]
         assert len(hitl) == 1
         assert hitl[0]["request"]["action_requests"][0]["name"] == "bash"
+
+    @pytest.mark.asyncio
+    async def test_stream_tags_subagent_events_and_forwards_subgraphs(self) -> None:
+        """Nested chunks keep the parent task id; root chunks stay untagged."""
+        nested = MagicMock()
+        nested.type = "AIMessageChunk"
+        nested.content = "writing now"
+        nested.additional_kwargs = {}
+        nested.tool_call_chunks = []
+        root = MagicMock()
+        root.type = "AIMessageChunk"
+        root.content = "delegating"
+        root.additional_kwargs = {}
+        root.tool_call_chunks = []
+        interrupt = MagicMock()
+        interrupt.value = {"action_requests": [{"name": "write_file", "args": {}}]}
+        captured: list[dict[str, Any]] = []
+
+        async def _astream(*_args: Any, **kwargs: Any) -> Any:
+            captured.append(kwargs)
+            yield {
+                "type": "messages",
+                "ns": (),
+                "data": (root, {"langgraph_node": "model"}),
+            }
+            yield {
+                "type": "messages",
+                "ns": ("tools:abc",),
+                "data": (
+                    nested,
+                    {"langgraph_node": "model", "lc_subagent_tool_call_id": "task1"},
+                ),
+            }
+            yield {
+                "type": "updates",
+                "ns": ("tools:abc",),
+                "data": {"__interrupt__": (interrupt,)},
+            }
+
+        graph = MagicMock()
+        graph.astream = _astream
+        protocol = _make_protocol(graph)
+        events = [event async for event in protocol.stream([HumanMessage(content="hi")], {}, subgraphs=True)]
+
+        assert captured[0]["subgraphs"] is True
+        tokens = [event for event in events if event["type"] == "token"]
+        assert tokens[0] == {"type": "token", "content": "delegating", "node": "model"}
+        assert tokens[1]["content"] == "writing now"
+        assert tokens[1]["subagent"] == "task1"
+        assert tokens[1]["ns"] == ["tools:abc"]
+        hitl = [event for event in events if event["type"] == "hitl_required"]
+        assert hitl[0]["ns"] == ["tools:abc"]
+        assert "subagent" not in hitl[0]
+
+    @pytest.mark.asyncio
+    async def test_parallel_interrupts_resume_in_stream_order(self) -> None:
+        """Two paused branches resume by interrupt id, in the order the stream showed them."""
+        import asyncio
+
+        class State(TypedDict):
+            answers: Annotated[list[str], operator.add]
+
+        async def slow(state: State) -> dict[str, list[str]]:
+            await asyncio.sleep(0.05)
+            answer = interrupt({"action_requests": [{"name": "write_file", "args": {"path": "slow"}}]})
+            return {"answers": [f"slow:{answer['decisions'][0]['type']}"]}
+
+        async def fast(state: State) -> dict[str, list[str]]:
+            answer = interrupt({"action_requests": [{"name": "execute", "args": {"command": "fast"}}]})
+            return {"answers": [f"fast:{answer['decisions'][0]['type']}"]}
+
+        builder = StateGraph(State)
+        builder.add_node("slow", slow)
+        builder.add_node("fast", fast)
+        builder.add_edge(START, "slow")
+        builder.add_edge(START, "fast")
+        builder.add_edge("slow", END)
+        builder.add_edge("fast", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        protocol = _make_protocol(graph)
+        config = {"configurable": {"thread_id": "parallel"}}
+
+        events = [event async for event in protocol.stream([HumanMessage(content="hi")], config)]
+        hitl = [event for event in events if event["type"] == "hitl_required"]
+        assert [event["request"]["action_requests"][0]["name"] for event in hitl] == ["execute", "write_file"]
+        assert all(isinstance(event.get("interrupt_id"), str) and event["interrupt_id"] for event in hitl)
+        assert hitl[0]["interrupt_id"] != hitl[1]["interrupt_id"]
+
+        with pytest.raises(ValueError, match=r"2 decisions"):
+            _ = [
+                event
+                async for event in protocol.resume_stream(
+                    "parallel",
+                    [{"type": "approve"}],
+                    config,
+                )
+            ]
+
+        resumed = [
+            event
+            async for event in protocol.resume_stream(
+                "parallel",
+                [{"type": "reject"}, {"type": "approve"}],
+                config,
+            )
+        ]
+        assert not [event for event in resumed if event["type"] == "hitl_required"]
+        snapshot = await graph.aget_state(config)
+        assert sorted(snapshot.values["answers"]) == ["fast:reject", "slow:approve"]
+
+    @pytest.mark.asyncio
+    async def test_single_interrupt_resume_keeps_the_decisions_payload(self) -> None:
+        class Answer(TypedDict):
+            answer: str
+
+        def ask(state: Answer) -> dict[str, str]:
+            answer = interrupt({"action_requests": [{"name": "execute", "args": {"command": "ls"}}]})
+            return {"answer": answer["decisions"][0]["type"]}
+
+        builder = StateGraph(Answer)
+        builder.add_node("ask", ask)
+        builder.add_edge(START, "ask")
+        builder.add_edge("ask", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        protocol = _make_protocol(graph)
+        config = {"configurable": {"thread_id": "single"}}
+
+        events = [event async for event in protocol.stream([HumanMessage(content="hi")], config)]
+        hitl = [event for event in events if event["type"] == "hitl_required"]
+        assert len(hitl) == 1
+        assert isinstance(hitl[0].get("interrupt_id"), str)
+
+        _ = [event async for event in protocol.resume_stream("single", [{"type": "approve"}], config)]
+        snapshot = await graph.aget_state(config)
+        assert snapshot.values["answer"] == "approve"
 
 
 class TestStreamEvents:

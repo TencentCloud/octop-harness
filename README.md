@@ -209,6 +209,8 @@ Ordinary memory runtime shutdown stops accepting background work immediately and
 - Skills come from the deepagents skills middleware; manage them per agent via the CLI.
 - Optional ``system_files_path`` (e.g. ``.octop``) keeps skills, sessions, ``.env``,
   and sqlite under a workspace subdir while persona markdown stays at the root.
+- Set ``working_directory`` when the tools work somewhere other than the workspace, e.g. a project
+  mounted at ``/``: relative file-tool paths resolve from it, and you describe it in ``system_prompt``.
 
 Enable provider-neutral `generate_image` and `generate_video` tools with Volcengine Ark:
 

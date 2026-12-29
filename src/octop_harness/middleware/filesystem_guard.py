@@ -490,12 +490,14 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         workspace_dir: str | Path | None = None,
         workspace: BackendWorkspace | None = None,
         protect_user_memory: bool = True,
+        working_directory: str | None = None,
     ) -> None:
         self._permissions = list(permissions or ())
         self._root_dir = root_dir
         self._workspace_dir = workspace_dir
         self._workspace = workspace
         self._protect_user_memory = protect_user_memory
+        self._working_directory = working_directory
         self._rewritten_logged: set[str] = set()
 
     def _execution_backend(self) -> Any:
@@ -517,6 +519,8 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         return bool(getattr(backend, "sandbox_fs", False) or getattr(backend, "virtual_tool_root", False))
 
     def _relative_root(self) -> str:
+        if self._working_directory is not None:
+            return self._working_directory
         guest_workspace = getattr(self._execution_backend(), "sandbox_workspace_dir", None)
         if isinstance(guest_workspace, str):
             return guest_workspace
@@ -606,9 +610,15 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
                     status="error",
                 )
             resolved_cwd = cwd.strip()
+            # A host-set working directory is where the shell already starts:
+            # it needs no ``cd``, and relative paths stay relative to it.
+            at_start = resolved_cwd == self._working_directory
             if not _is_absolute_path(resolved_cwd):
-                resolved_cwd = _relative_to_base(resolved_cwd, self._relative_root())
-            resolved_cwd = self._shell_cwd(resolved_cwd)
+                if self._working_directory is None:
+                    resolved_cwd = _relative_to_base(resolved_cwd, self._relative_root())
+                    resolved_cwd = self._shell_cwd(resolved_cwd)
+            elif not at_start:
+                resolved_cwd = self._shell_cwd(resolved_cwd)
             command = args.get("command")
             if not isinstance(command, str):
                 return ToolMessage(
@@ -617,7 +627,7 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
                     tool_call_id=call_id,
                     status="error",
                 )
-            args["command"] = f"cd -- {shlex.quote(resolved_cwd)} && {command}"
+            args["command"] = command if at_start else f"cd -- {shlex.quote(resolved_cwd)} && {command}"
             changed = True
         elif base in _FS_TOOL_OPS:
             base_dir = args.pop("base_dir", None)

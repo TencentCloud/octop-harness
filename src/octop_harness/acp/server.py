@@ -58,6 +58,16 @@ def _extract_prompt_text(prompt: Any) -> str:
     return "\n".join(parts)
 
 
+def _hitl_actions(chunk: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = chunk.get("request") or {}
+    if isinstance(payload, dict) and isinstance(payload.get("value"), dict):
+        payload = payload["value"]
+    if not isinstance(payload, dict):
+        return []
+    actions = payload.get("action_requests") or []
+    return [item for item in actions if isinstance(item, dict)]
+
+
 def _tool_output_text(messages: list[Any]) -> str:
     parts: list[str] = []
     for msg in messages:
@@ -161,12 +171,31 @@ def _chunk_to_updates(
 class HarnessACPAgent:
     """ACP Agent implementation backed by a live :class:`~octop_harness.HarnessAgent`."""
 
-    def __init__(self, harness: Any, *, agent_id: str = "") -> None:
+    def __init__(
+        self,
+        harness: Any,
+        *,
+        agent_id: str = "",
+        bind: Any = None,
+    ) -> None:
         self._harness = harness
         self._agent_id = agent_id
+        self._bind = bind
         self._conn: Any = None
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._session_harness: dict[str, Any] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
+
+    async def _ready(self, session_id: str) -> Any:
+        """Return the harness for *session_id*, building it for the session cwd."""
+        session = self._sessions.get(session_id) or {}
+        cwd = str(session.get("cwd") or "")
+        if self._bind is not None and cwd:
+            self._harness = await self._bind(cwd)
+        if self._harness is None:
+            raise RuntimeError("ACP session has no agent")
+        self._session_harness[session_id] = self._harness
+        return self._harness
 
     def on_connect(self, conn: Any) -> None:
         self._conn = conn
@@ -218,10 +247,8 @@ class HarnessACPAgent:
         cancel_event = asyncio.Event()
         self._cancel_events[session_id] = cancel_event
         tracker = _StreamTracker()
-        tool_name_buf: dict[str, str] = {}
-        tool_id_buf: dict[str, str] = {}
 
-        request = {
+        request: dict[str, Any] = {
             "messages": [{"role": "user", "content": text}],
             "thread_id": session_id,
             "source": "acp",
@@ -229,30 +256,142 @@ class HarnessACPAgent:
         }
 
         try:
-            async for chunk in self._harness.stream(request):
-                if cancel_event.is_set():
-                    logger.info("ACP prompt cancelled: session=%s", session_id)
+            harness = await self._ready(session_id)
+            if getattr(getattr(harness, "config", None), "mcp_default_servers", None):
+                request["mcp_use_default"] = True
+            stream = harness.stream(request)
+            while True:
+                # Tool-call indexes restart on each stream, including the resume.
+                actions = await self._pump(
+                    stream,
+                    session_id=session_id,
+                    cancel_event=cancel_event,
+                    harness=harness,
+                    tracker=tracker,
+                    tool_name_buf={},
+                    tool_id_buf={},
+                )
+                if cancel_event.is_set() or not actions:
                     break
-                for update in _chunk_to_updates(
-                    chunk,
-                    tracker,
-                    tool_name_buf=tool_name_buf,
-                    tool_id_buf=tool_id_buf,
-                ):
-                    await self._conn.session_update(session_id=session_id, update=update)
+                decisions = await self._decide(session_id, actions, cancel_event)
+                if cancel_event.is_set():
+                    harness.cancel(session_id)
+                    break
+                stream = harness.resume_hitl(session_id, decisions)
         except ASYNC_DEFENSIVE_OP_ERRORS as exc:
             logger.exception("ACP prompt error: session=%s", session_id)
             await self._report_prompt_error(session_id, exc)
         finally:
             self._cancel_events.pop(session_id, None)
 
+        if cancel_event.is_set():
+            return PromptResponse(stop_reason="cancelled")
         return PromptResponse(stop_reason="end_turn")
+
+    async def _pump(
+        self,
+        stream: Any,
+        *,
+        session_id: str,
+        cancel_event: asyncio.Event,
+        harness: Any,
+        tracker: _StreamTracker,
+        tool_name_buf: dict[str, str],
+        tool_id_buf: dict[str, str],
+    ) -> list[dict[str, Any]]:
+        actions: list[dict[str, Any]] = []
+        seen_interrupts: set[str] = set()
+        async for chunk in stream:
+            if cancel_event.is_set():
+                logger.info("ACP prompt cancelled: session=%s", session_id)
+                harness.cancel(session_id)
+                break
+            if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
+                incoming = _hitl_actions(chunk)
+                interrupt_id = chunk.get("interrupt_id")
+                if isinstance(interrupt_id, str) and interrupt_id:
+                    if interrupt_id not in seen_interrupts:
+                        seen_interrupts.add(interrupt_id)
+                        actions.extend(incoming)
+                else:
+                    actions = incoming
+                continue
+            for update in _chunk_to_updates(
+                chunk,
+                tracker,
+                tool_name_buf=tool_name_buf,
+                tool_id_buf=tool_id_buf,
+            ):
+                await self._conn.session_update(session_id=session_id, update=update)
+        return actions
+
+    async def _decide(
+        self, session_id: str, actions: list[dict[str, Any]], cancel_event: asyncio.Event
+    ) -> list[dict[str, Any]]:
+        """Ask the IDE once per pending action and map the answer to a harness decision."""
+        from acp.schema import PermissionOption, ToolCallUpdate
+
+        decisions: list[dict[str, Any]] = []
+        for index, action in enumerate(actions):
+            if cancel_event.is_set():
+                break
+            name = str(action.get("name") or "tool")
+            call_id = str(action.get("id") or f"{session_id}-{index}")
+            if name == "ask_user_question":
+                decisions.append(await self._ask_question(session_id, call_id, action))
+                continue
+            response = await self._conn.request_permission(
+                session_id=session_id,
+                tool_call=ToolCallUpdate(tool_call_id=call_id, title=name, status="pending"),
+                options=[
+                    PermissionOption(option_id="allow", name="Allow", kind="allow_once"),
+                    PermissionOption(option_id="reject", name="Reject", kind="reject_once"),
+                ],
+            )
+            outcome = getattr(response, "outcome", None)
+            chosen = getattr(outcome, "option_id", "")
+            kind = getattr(outcome, "outcome", "")
+            if kind == "selected" and chosen == "allow":
+                decisions.append({"type": "approve"})
+            else:
+                decisions.append({"type": "reject", "message": "The user rejected this"})
+        return decisions
+
+    async def _ask_question(self, session_id: str, call_id: str, action: dict[str, Any]) -> dict[str, Any]:
+        from acp.schema import PermissionOption, ToolCallUpdate
+
+        args = action.get("args") if isinstance(action.get("args"), dict) else {}
+        questions = args.get("questions") if isinstance(args, dict) else None
+        first = questions[0] if isinstance(questions, list) and questions else {}
+        options = []
+        labels: list[str] = []
+        if isinstance(first, dict):
+            for index, option in enumerate(first.get("options") or []):
+                label = str(option.get("label") or index) if isinstance(option, dict) else str(option)
+                labels.append(label)
+                options.append(PermissionOption(option_id=str(index), name=label, kind="allow_once"))
+        options.append(PermissionOption(option_id="reject", name="Skip", kind="reject_once"))
+        response = await self._conn.request_permission(
+            session_id=session_id,
+            tool_call=ToolCallUpdate(
+                tool_call_id=call_id,
+                title=str(first.get("question") or "Question") if isinstance(first, dict) else "Question",
+                status="pending",
+            ),
+            options=options,
+        )
+        outcome = getattr(response, "outcome", None)
+        chosen = getattr(outcome, "option_id", "")
+        if getattr(outcome, "outcome", "") == "selected" and chosen.isdigit() and int(chosen) < len(labels):
+            return {"type": "respond", "message": labels[int(chosen)]}
+        return {"type": "respond", "message": "The user declined to answer."}
 
     async def close_session(self, session_id: str, **kwargs: Any) -> Any:
         from acp.schema import CloseSessionResponse
 
         logger.info("ACP close_session: session=%s", session_id)
         self._sessions.pop(session_id, None)
+        self._session_harness.pop(session_id, None)
         self._cancel_events.pop(session_id, None)
         return CloseSessionResponse()
 
@@ -261,6 +400,10 @@ class HarnessACPAgent:
         event = self._cancel_events.get(session_id)
         if event is not None:
             event.set()
+        harness = self._session_harness.get(session_id, self._harness)
+        cancel = getattr(harness, "cancel", None)
+        if callable(cancel):
+            cancel(session_id)
 
     async def _report_prompt_error(self, session_id: str, exc: BaseException) -> None:
         from acp.schema import AgentMessageChunk, TextContentBlock
@@ -278,7 +421,7 @@ class HarnessACPAgent:
             logger.exception("ACP: failed to report prompt error (session=%s)", session_id)
 
 
-def _acp_agent_cls(harness: Any, *, agent_id: str = "") -> type:
+def _acp_agent_cls(harness: Any, *, agent_id: str = "", bind: Any = None) -> type:
     """Concrete ACP agent class with implementation-first MRO.
 
     ``acp.Agent`` is a :class:`~typing.Protocol`. Putting it *before*
@@ -291,18 +434,18 @@ def _acp_agent_cls(harness: Any, *, agent_id: str = "") -> type:
 
     class _Agent(HarnessACPAgent, Agent):  # type: ignore[misc]
         def __init__(self) -> None:
-            HarnessACPAgent.__init__(self, harness, agent_id=agent_id)
+            HarnessACPAgent.__init__(self, harness, agent_id=agent_id, bind=bind)
 
     return _Agent
 
 
-async def run_harness_acp_server(harness: Any, *, agent_id: str = "") -> None:
+async def run_harness_acp_server(harness: Any, *, agent_id: str = "", bind: Any = None) -> None:
     """Run *harness* as an ACP agent on stdio until the client disconnects."""
     from acp import run_agent
 
-    await run_agent(_acp_agent_cls(harness, agent_id=agent_id)(), use_unstable_protocol=True)
+    await run_agent(_acp_agent_cls(harness, agent_id=agent_id, bind=bind)(), use_unstable_protocol=True)
 
 
-def build_harness_acp_agent(harness: Any, *, agent_id: str = "") -> Any:
+def build_harness_acp_agent(harness: Any, *, agent_id: str = "", bind: Any = None) -> Any:
     """Build an ACP :class:`acp.Agent` wrapper around *harness* (for tests)."""
-    return _acp_agent_cls(harness, agent_id=agent_id)()
+    return _acp_agent_cls(harness, agent_id=agent_id, bind=bind)()

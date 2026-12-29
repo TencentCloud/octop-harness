@@ -630,6 +630,10 @@ class HarnessAgent:
         - langgraph: ``{"type": "token", "content": "...", "node": "..."}``
         - openai: ChatCompletionChunk dicts
         - mcp: MCP SamplingMessage dicts
+
+        ``subgraphs=True`` also yields nested subagent events. Those events
+        carry ``ns`` and, when the message metadata has it, ``subagent`` set to
+        the parent ``task`` call id. Root events keep the previous shape.
         """
         from octop_harness.slash.runtime import build_runtime_ctx, iter_with_runtime_slash
 
@@ -695,6 +699,7 @@ class HarnessAgent:
         *,
         protocol: str | None = None,
         durability: Durability | None = None,
+        subgraphs: bool = False,
     ) -> AsyncGenerator[Any, None]:
         """Resume a paused interrupt, retaining its process-local request scope.
 
@@ -702,6 +707,8 @@ class HarnessAgent:
         selections and other config belong to the paused request, not a different
         thread's most recent invocation. A new stream replaces that thread's scope.
         Pass ``durability`` to override the default for this resume.
+        Pass ``subgraphs=True`` to keep nested subagent events, tagged with the
+        parent task call, on the resumed stream.
         """
         proto = self._get_protocol(protocol)
         resume_stream = getattr(proto, "resume_stream", None)
@@ -711,7 +718,9 @@ class HarnessAgent:
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
         paused = False
-        options = {"durability": durability} if durability is not None else {}
+        options: dict[str, Any] = {"durability": durability} if durability is not None else {}
+        if subgraphs:
+            options["subgraphs"] = True
         async with self._invocation():
             # A resumed HITL turn continues its original capture window —
             # its earlier writes' checkpoints are still pending and must not
@@ -1757,6 +1766,7 @@ class HarnessAgent:
                     else cfg.workspace_dir
                 ),
                 workspace=self._workspace,
+                working_directory=cfg.working_directory,
                 protect_user_memory=manual_documents_locked(
                     memory_enabled=cfg.memory_enabled,
                     policy=cfg.manual_document_policy,
@@ -1979,7 +1989,9 @@ class HarnessAgent:
             # Subagents run as nested graphs without the parent's HITL config,
             # so an ``ask_user_question`` call there can never reach a human.
             # Hide it instead of letting them burn a turn on the fallback.
-            spec["tools"] = [t for t in spec["tools"] if _tool_name_of(t) != ASK_USER_TOOL_NAME]
+            # ``tools_disabled`` is the host denylist; subagents inherit it too.
+            hidden = cfg.tools_disabled | {ASK_USER_TOOL_NAME}
+            spec["tools"] = [t for t in spec["tools"] if _tool_name_of(t) not in hidden]
         return self._attach_subagent_file_capture(specs)
 
     def _attach_subagent_file_capture(self, specs: Sequence[Any]) -> list[dict[str, Any]]:
@@ -2023,27 +2035,29 @@ class HarnessAgent:
         work_dir = self._agent_visible_workspace_dir()
         # Model guidance for the stable workspace default and opt-in document bases.
         work_dir_text = work_dir.as_posix()
-        directive = (
-            f"Your working directory is {work_dir_text}. "
-            "Keep routine filesystem tool paths (ls, read_file, write_file, "
-            "edit_file, glob, grep) inside this workspace — prefer relative paths "
-            f"such as `.` or `SOUL.md`, or paths under {work_dir_text} "
-            f"(e.g. `{work_dir_text.rstrip('/')}/notes.txt`). "
-            "Relative filesystem paths resolve from this workspace by default. "
-            "When following a relative reference from a file, pass that file's "
-            "containing absolute directory as `base_dir`; the runtime consumes "
-            "that argument before the filesystem tool runs. For execute, pass "
-            "that directory as `cwd` when a command must run beside the file. "
-            "Do not treat `/` as the workspace: `/` is the backend root "
-            "(often the user home directory on Windows). "
-            "For glob, a relative path such as `.` or `docs` is this workspace, and "
-            "path='/' searches from the backend root. Patterns such as `*`, `**`, "
-            "`**/*`, and `*.md` need that path; do not omit it. "
-            "Do not invent host home prefixes like `/home/...` or `/Users/...`. "
-            "Leave the workspace only when the user explicitly asks. "
-            "For new AI-generated artifacts, prefer a subdirectory such as "
-            "`generated/` over the workspace root."
-        )
+        directive = ""
+        if cfg.working_directory is None:
+            directive = (
+                f"Your working directory is {work_dir_text}. "
+                "Keep routine filesystem tool paths (ls, read_file, write_file, "
+                "edit_file, glob, grep) inside this workspace — prefer relative paths "
+                f"such as `.` or `SOUL.md`, or paths under {work_dir_text} "
+                f"(e.g. `{work_dir_text.rstrip('/')}/notes.txt`). "
+                "Relative filesystem paths resolve from this workspace by default. "
+                "When following a relative reference from a file, pass that file's "
+                "containing absolute directory as `base_dir`; the runtime consumes "
+                "that argument before the filesystem tool runs. For execute, pass "
+                "that directory as `cwd` when a command must run beside the file. "
+                "Do not treat `/` as the workspace: `/` is the backend root "
+                "(often the user home directory on Windows). "
+                "For glob, a relative path such as `.` or `docs` is this workspace, and "
+                "path='/' searches from the backend root. Patterns such as `*`, `**`, "
+                "`**/*`, and `*.md` need that path; do not omit it. "
+                "Do not invent host home prefixes like `/home/...` or `/Users/...`. "
+                "Leave the workspace only when the user explicitly asks. "
+                "For new AI-generated artifacts, prefer a subdirectory such as "
+                "`generated/` over the workspace root."
+            )
         if cfg.media_generation is None:
             directive += (
                 " Image, video, and 3D generation tools are not configured in this runtime. "
@@ -2062,7 +2076,7 @@ class HarnessAgent:
         kwargs["system_prompt"] = (
             base_prompt
             + "\n\n"
-            + directive
+            + directive.strip()
             + "\n\n"
             + render_memory_policy_prompt(
                 language=cfg.language,

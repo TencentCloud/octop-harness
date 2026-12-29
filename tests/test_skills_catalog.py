@@ -224,6 +224,29 @@ class TestSkillCatalog:
         assert by_slug["pdf-reader"]["kind"] == "workspace"
         assert by_slug["local"]["kind"] == "workspace"
 
+    async def test_virtual_skills_dir_on_a_project_rooted_backend(self, tmp_path: Path) -> None:
+        """A virtual extra root stays listable when the backend root is the project."""
+        from deepagents.backends import FilesystemBackend
+
+        from octop_harness.backends.composite import MountedCompositeBackend
+
+        workspace = tmp_path / "expert"
+        workspace.mkdir()
+        project = tmp_path / "project"
+        skill = project / ".agents" / "skills" / "demo-skill"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: from the project\n---\n",
+            encoding="utf-8",
+        )
+        backend = MountedCompositeBackend(
+            default=FilesystemBackend(root_dir=str(project), virtual_mode=True),
+            routes={f"{workspace}/": FilesystemBackend(root_dir=str(workspace), virtual_mode=True)},
+        )
+        ws = BackendWorkspace(backend, workspace)
+        rows = await list_skill_summaries(ws, skills_dir=["/.agents/skills"])
+        assert [row["slug"] for row in rows] == ["demo-skill"]
+
     async def test_skips_skill_with_invalid_utf8_manifest(self, fs_backend: Any, tmp_path: Path) -> None:
         ws = BackendWorkspace(fs_backend, tmp_path)
         good = b"---\nname: good\ndescription: ok\n---\n"

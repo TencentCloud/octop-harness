@@ -412,3 +412,32 @@ def test_blocks_ls_on_macos_private_etc_alias() -> None:
     )
     assert reason is not None
     assert "permission denied" in reason
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "expected"),
+    [
+        ("read_file", {"file_path": "docs/guide.md"}, {"file_path": "/docs/guide.md"}),
+        ("glob", {"pattern": "**/*.py"}, {"pattern": "**/*.py", "path": "/"}),
+        ("execute", {"command": "ls", "cwd": "src"}, {"command": "cd -- src && ls"}),
+        ("execute", {"command": "ls", "cwd": "/"}, {"command": "ls"}),
+    ],
+)
+def test_working_directory_replaces_the_workspace_as_the_relative_base(
+    name: str, args: dict[str, str], expected: dict[str, str]
+) -> None:
+    request = ToolCallRequest(
+        tool_call={"name": name, "args": args, "id": "call-1"},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
+    seen: dict[str, object] = {}
+
+    def handler(item: ToolCallRequest) -> ToolMessage:
+        seen.update(item.tool_call["args"])
+        return ToolMessage(content="ok", tool_call_id="call-1")
+
+    guard = FilesystemGuardMiddleware(workspace_dir="/agent/workspace", working_directory="/")
+    guard.wrap_tool_call(request, handler)
+    assert seen == expected
