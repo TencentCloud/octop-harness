@@ -43,11 +43,13 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 from wcmatch import glob as wcglob
 
+from octop_harness.middleware.runtime import current_configurable
 from octop_harness.middleware.tool_paths import (
     path_from_tool_args,
     tool_base_name,
     tool_call_meta,
 )
+from octop_harness.working_dir import TurnWorkingDir, turn_working_dir
 
 if TYPE_CHECKING:
     from octop_harness.backends.workspace import BackendWorkspace
@@ -528,6 +530,30 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             return "/"
         return str(self._workspace_dir or ".")
 
+    def _working_dir(self, request: ToolCallRequest) -> TurnWorkingDir | None:
+        """The invocation's working directory, when the model's relative paths start there.
+
+        Sandboxes and jails address their own rootfs, so a host directory never
+        applies to them. Without a workspace the agent's own files cannot be
+        told apart, so the workspace stays the base.
+        """
+        if self._workspace is None or self._uses_virtual_tool_root():
+            return None
+        working_dir = turn_working_dir(current_configurable(request))
+        return working_dir if working_dir is not None and working_dir.exists else None
+
+    def _relative_base(self, working_dir: TurnWorkingDir | None, *, shell: bool = False) -> str:
+        """Directory a model-given relative path starts from.
+
+        The workspace, unless the invocation has a working directory. Relative
+        paths, including names that also exist among the agent's own files,
+        then start in that directory. The agent's own files stay in the
+        workspace and are reached by absolute path.
+        """
+        if working_dir is None or self._workspace is None:
+            return self._relative_root()
+        return working_dir.path if shell else working_dir.tool_root
+
     def _shell_cwd(self, path: str) -> str:
         """Turn an agent-facing cwd into the path the shell should ``cd`` to."""
         backend = self._execution_backend()
@@ -589,6 +615,9 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         Relative paths otherwise have deepagents' existing backend-root
         semantics.  This opt-in layer provides an unambiguous document-relative
         alternative without mutable session cwd state.
+
+        An invocation that carries a working directory moves the default base
+        there; see :meth:`_relative_base`.
         """
         tool_name, call_id = tool_call_meta(request)
         base = tool_base_name(tool_name)
@@ -612,10 +641,12 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             resolved_cwd = cwd.strip()
             # A host-set working directory is where the shell already starts:
             # it needs no ``cd``, and relative paths stay relative to it.
-            at_start = resolved_cwd == self._working_directory
+            working_dir = self._working_dir(request)
+            host_start = self._working_directory if working_dir is None else None
+            at_start = resolved_cwd == host_start
             if not _is_absolute_path(resolved_cwd):
-                if self._working_directory is None:
-                    resolved_cwd = _relative_to_base(resolved_cwd, self._relative_root())
+                if host_start is None:
+                    resolved_cwd = _relative_to_base(resolved_cwd, self._relative_base(working_dir, shell=True))
                     resolved_cwd = self._shell_cwd(resolved_cwd)
             elif not at_start:
                 resolved_cwd = self._shell_cwd(resolved_cwd)
@@ -630,6 +661,7 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             args["command"] = command if at_start else f"cd -- {shlex.quote(resolved_cwd)} && {command}"
             changed = True
         elif base in _FS_TOOL_OPS:
+            working_dir = self._working_dir(request)
             base_dir = args.pop("base_dir", None)
             if base_dir is not None and (not isinstance(base_dir, str) or not base_dir.strip()):
                 return ToolMessage(
@@ -650,12 +682,12 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
                 and (self._workspace_dir is not None or self._uses_virtual_tool_root())
             ):
                 key = "path"
-                args[key] = self._relative_root()
+                args[key] = working_dir.tool_root if working_dir is not None else self._relative_root()
                 changed = True
             if key is not None:
                 path = str(args[key]).strip()
                 if not _is_absolute_path(path):
-                    root = str(base_dir).strip() if isinstance(base_dir, str) else self._relative_root()
+                    root = str(base_dir).strip() if isinstance(base_dir, str) else self._relative_base(working_dir)
                     args[key] = _relative_to_base(path, root)
                     changed = True
             changed = changed or base_dir is not None

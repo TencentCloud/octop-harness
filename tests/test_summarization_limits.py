@@ -8,9 +8,10 @@ from typing import Any
 
 import pytest
 from langchain_core.exceptions import ContextOverflowError
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from octop_harness.config import HarnessAgentConfig
+from octop_harness.middleware.memory_recall import count_tokens_with_recall
 from octop_harness.middleware.summarization_limits import (
     SUMMARY_FALLBACK_TEXT,
     SUMMARY_INPUT_RETRY_TOKEN_LIMIT,
@@ -414,3 +415,153 @@ def test_summarization_config_round_trip_and_rejects_keep_above_trigger(tmp_path
             summarization_trigger=("fraction", 0.4),
             summarization_keep=("fraction", 0.4),
         )
+
+
+def test_cjk_history_triggers_compaction_within_524k_window(tmp_path: Path) -> None:
+    mw = _real_summarization_middleware(524_288)
+    mw._lc_helper.token_counter = count_tokens_with_recall
+    mw._lc_helper._partial_token_counter = count_tokens_with_recall
+    apply_summarization_policy(
+        mw,
+        HarnessAgentConfig(workspace_dir=tmp_path, summarization_trigger=("fraction", 0.70)),
+    )
+    # 520k Chinese characters: flat chars/4 would report ~130k (< 367k threshold) and never trigger.
+    messages = [HumanMessage(content="测" * 520_000)]
+    counted = mw._count_tokens(messages, None, None)
+    assert counted >= int(524_288 * 0.70)
+    assert mw._should_summarize(messages, counted) is True
+
+
+def test_count_tokens_with_recall_handles_non_ascii_and_tools() -> None:
+    chinese = count_tokens_with_recall([HumanMessage(content="中文测试" * 250)])
+    ascii_same_len = count_tokens_with_recall([HumanMessage(content="abcd" * 250)])
+    assert chinese > ascii_same_len * 2
+
+    cyrillic = count_tokens_with_recall([HumanMessage(content="Привет" * 200)])
+    assert cyrillic > count_tokens_with_recall([HumanMessage(content="abcdef" * 200)]) * 2
+
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "search_docs",
+            "description": "Search Chinese documents in workspace",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+    }
+    without_tools = count_tokens_with_recall([HumanMessage(content="hi")])
+    with_tools = count_tokens_with_recall([HumanMessage(content="hi")], tools=[tool])
+    assert with_tools > without_tools
+
+
+def test_usage_metadata_triggers_without_matching_model_provider(tmp_path: Path) -> None:
+    mw = _real_summarization_middleware(524_288)
+    mw._lc_helper.token_counter = count_tokens_with_recall
+    mw._lc_helper._partial_token_counter = count_tokens_with_recall
+    apply_summarization_policy(
+        mw,
+        HarnessAgentConfig(workspace_dir=tmp_path, summarization_trigger=("fraction", 0.70)),
+    )
+    # No response_metadata["model_provider"] (common on OpenAI-compatible gateways).
+    messages = [
+        HumanMessage(content="short"),
+        AIMessage(
+            content="ok",
+            usage_metadata={"input_tokens": 365_000, "output_tokens": 3_000, "total_tokens": 368_000},
+        ),
+        HumanMessage(content="继续"),
+    ]
+    estimated = mw._count_tokens(messages, None, None)
+    assert estimated < 1_000
+    assert mw._should_summarize(messages, estimated) is True
+
+
+def test_usage_metadata_plus_large_tool_tail_triggers_before_next_model_call(tmp_path: Path) -> None:
+    mw = _real_summarization_middleware(100_000)
+    mw._lc_helper.token_counter = count_tokens_with_recall
+    mw._lc_helper._partial_token_counter = count_tokens_with_recall
+    apply_summarization_policy(
+        mw,
+        HarnessAgentConfig(workspace_dir=tmp_path, summarization_trigger=("fraction", 0.70)),
+    )
+    # Last AI turn was below 70k, then a large Chinese tool result pushes total over 70k.
+    messages = [
+        HumanMessage(content="read file"),
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "t1", "name": "read_file", "args": {"path": "a.md"}}],
+            usage_metadata={"input_tokens": 55_000, "output_tokens": 200, "total_tokens": 55_200},
+        ),
+        ToolMessage(content="正" * 25_000, tool_call_id="t1"),
+    ]
+    estimated = mw._count_tokens(messages, None, None)
+    assert estimated < 70_000
+    assert mw._should_summarize(messages, estimated) is True
+
+
+def test_stale_pre_compaction_usage_after_summary_does_not_retrigger_loop(tmp_path: Path) -> None:
+    mw = _real_summarization_middleware(524_288)
+    mw._lc_helper.token_counter = count_tokens_with_recall
+    mw._lc_helper._partial_token_counter = count_tokens_with_recall
+    apply_summarization_policy(
+        mw,
+        HarnessAgentConfig(workspace_dir=tmp_path, summarization_trigger=("fraction", 0.70)),
+    )
+    # Immediately after /compact, a kept AIMessage can still carry pre-compaction usage_metadata.
+    stale_after_compact = [
+        HumanMessage(content="summary of earlier turns", additional_kwargs={"lc_source": "summarization"}),
+        AIMessage(
+            content="kept reply",
+            usage_metadata={"input_tokens": 400_000, "output_tokens": 1_000, "total_tokens": 401_000},
+        ),
+        HumanMessage(content="继续下一步"),
+    ]
+    estimated = mw._count_tokens(stale_after_compact, None, None)
+    assert estimated < 1_000
+    assert mw._should_summarize(stale_after_compact, estimated) is False
+
+    # Once a post-compaction conversation genuinely grows back near the threshold, usage_metadata triggers again.
+    regrown = [
+        HumanMessage(content="summary", additional_kwargs={"lc_source": "summarization"}),
+        HumanMessage(content="文" * 350_000),
+        AIMessage(
+            content="reply",
+            usage_metadata={"input_tokens": 370_000, "output_tokens": 1_000, "total_tokens": 371_000},
+        ),
+        HumanMessage(content="next"),
+    ]
+    regrown_est = mw._count_tokens(regrown, None, None)
+    assert regrown_est < int(524_288 * 0.70)
+    assert mw._should_summarize(regrown, regrown_est) is True
+
+
+def test_trusted_usage_prevents_early_compaction_and_rejects_broken_low_reports(tmp_path: Path) -> None:
+    mw = _real_summarization_middleware(524_288)
+    mw._lc_helper.token_counter = count_tokens_with_recall
+    mw._lc_helper._partial_token_counter = count_tokens_with_recall
+    apply_summarization_policy(
+        mw,
+        HarnessAgentConfig(workspace_dir=tmp_path, summarization_trigger=("fraction", 0.70)),
+    )
+    # 530k Chinese chars: heuristic estimates ~378k (> 367k), but an efficient tokenizer
+    # reports 300k real tokens -> trust the real report and avoid premature compaction.
+    efficient_model_messages = [
+        HumanMessage(content="测" * 530_000),
+        AIMessage(
+            content="ok",
+            usage_metadata={"input_tokens": 299_000, "output_tokens": 1_000, "total_tokens": 300_000},
+        ),
+    ]
+    estimated = mw._count_tokens(efficient_model_messages, None, None)
+    assert estimated > int(524_288 * 0.70)
+    assert mw._should_summarize(efficient_model_messages, estimated) is False
+
+    # If a gateway reports an implausibly tiny usage (< 40% of estimate), fall back to
+    # the heuristic so compaction is not suppressed.
+    broken_report_messages = [
+        HumanMessage(content="测" * 530_000),
+        AIMessage(
+            content="ok",
+            usage_metadata={"input_tokens": 500, "output_tokens": 100, "total_tokens": 600},
+        ),
+    ]
+    assert mw._should_summarize(broken_report_messages, estimated) is True

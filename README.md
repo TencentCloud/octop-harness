@@ -98,6 +98,11 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
 #### Agent runtime
 - `HarnessAgentManager` — a registry that creates, lists, and streams many agents in one process.
 - `HarnessAgent` — exposes `call`, `stream`, `stream_events`, `aget_history`, `aappend_messages`, and `cancel`.
+- Each chat turn includes its local start date, weekday, time and UTC offset in a
+  request-only note. It uses `default_timezone` or the system timezone, stays
+  stable during tool calls and refreshes on explicit resume. Set
+  `HarnessAgentConfig(inject_current_time=False)` to omit the note and keep
+  the `current_time` tool.
 - Checkpointing via LangGraph `AsyncSqliteSaver` (or a octop-memory saver) for resumable chats.
 
 #### Model routing & providers
@@ -134,6 +139,11 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
   `memory_search` / `memory_get` retrieve additional history.
   CI checks released-library compatibility separately from the classified-save
   source contract pinned to the companion memory PR revision.
+- To correct a saved fact, verify its `atom/<id>.md` path with `memory_search` and
+  `memory_get`, then call `memory_save(content="full corrected text", replace_path=path)`.
+  This creates one active successor and archives the old version. Missing or stale
+  targets fail without adding an entry. If the tool lacks `replace_path`, report
+  that editing is unavailable and leave the fact unchanged.
 - Eligible conversation content is captured as **L0 raw events**, then distilled asynchronously into **L2 atoms** (`AtomCard`s) and **L3 entity pages**. Runtime failures are excluded; normal troubleshooting knowledge and explicit remember requests remain eligible.
 - Model failures raise after retries; retry eligibility follows LangChain's defaults, with the existing retry budget and backoff settings. Callers must handle exceptions from `call()` / streaming. Checkpoints retain failed tasks without adding a synthetic assistant reply. Hosts display errors separately; automatic team failure notifications use `configurable.octop_memory_capture_exclude=true` to keep diagnostics out of memory.
 - Powered by the octop-memory middleware; memory travels with the workspace.
@@ -277,7 +287,7 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
 
 ## How to Use
 
-Current release: **1.0.16**. See the [release notes](CHANGELOG.md).
+Current release: **1.0.17**. See the [release notes](CHANGELOG.md).
 
 ### Prerequisites
 - **Python 3.12+**
