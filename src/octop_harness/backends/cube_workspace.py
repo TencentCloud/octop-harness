@@ -184,8 +184,7 @@ def workspace_backup_from_spec(
 
 def default_workspace_prefix(octop_user: str, octop_agent: str, octop_scope: str) -> str:
     """Storage prefix shared by every harness replica of one Octop workspace."""
-    if octop_scope == "user":
-        return f"/cube-workspaces/{octop_user}/_shared"
+    _ = octop_scope
     return f"/cube-workspaces/{octop_user}/{octop_agent}"
 
 

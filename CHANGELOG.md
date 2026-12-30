@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- Docker 沙箱可通过 `base_url` / `docker_host` 连接远端 API，并支持 TLS 证书目录。未指定时仍使用本机 `from_env`。默认 `allow_network=true`。
+- CubeSandbox、E2B 兼容和 OpenSandbox 在 `resolve_backend(..., workspace_dir=...)` 时使用调用方传入的 `workspace_dir` 作为访客工作区；未传入时 Cube / E2B 回退 `/workspace`，OpenSandbox 保持沙箱根目录映射。sessions、memory、checkpoints 仍由宿主放在同一 `workspace_dir`。
 - 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
 - 入站 ACP v2 在每次模型调用后发送 `usage_update`（`used` 为本次提示 token 数，`size` 为专家的上下文窗口）；`session/new` 与 `session/resume` 的响应带 `availableCommands: []`。
 - 入站 ACP 在握手完成后拒绝重复的 `initialize`（`-32600`），与 v2 规范一致；握手失败（如 `-32022`）后仍可用受支持的版本重试。
