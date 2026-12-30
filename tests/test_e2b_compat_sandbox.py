@@ -281,6 +281,7 @@ def test_persistent_lifecycle_reconnects_isolates_named_instances_and_keeps_on_c
         octop_user="42",
         octop_agent="AGT1",
         octop_scope="agent",
+        sandbox_id="sbx-1",
     )
     assert reconnected.id == "sbx-1"
     assert len(created_calls) == 1
@@ -329,6 +330,7 @@ def test_persistent_user_scope_shares_across_agents_and_auto_pause_fallback(
         octop_user="7",
         octop_agent="AGT_1",
         octop_scope="user",
+        workspace_dir="/home/octop/agents/AGT_1",
     )
     a2 = E2BCompatSandbox(
         api_url="https://shared.internal",
@@ -339,9 +341,18 @@ def test_persistent_user_scope_shares_across_agents_and_auto_pause_fallback(
         octop_user="7",
         octop_agent="AGT_2",
         octop_scope="user",
+        workspace_dir="/home/octop/agents/AGT_2",
     )
     assert a1.id == a2.id == "sbx-1"
     assert len(created_calls) == 1
+    assert a1.sandbox_workspace_dir == "/home/octop/agents/AGT_1"
+    assert a2.sandbox_workspace_dir == "/home/octop/agents/AGT_2"
+    uploaded = a1.upload_files([("/SOUL.md", b"one")])
+    assert uploaded[0].error is None
+    assert a2.upload_files([("/SOUL.md", b"two")])[0].error is None
+    remote = a1._sandbox
+    assert remote.files.data["/home/octop/agents/AGT_1/SOUL.md"] == b"one"
+    assert remote.files.data["/home/octop/agents/AGT_2/SOUL.md"] == b"two"
 
 
 def test_resolve_backend_instantiates_e2b_compat_from_env_and_ignores_spec_conn(
@@ -355,19 +366,11 @@ def test_resolve_backend_instantiates_e2b_compat_from_env_and_ignores_spec_conn(
     assert spec_supports_execution("e2b_compat") is True
     assert spec_supports_execution({"type": "e2b_compat"}) is True
 
-    direct = resolve_backend(
-        {
-            "type": "e2b_compat",
-            "api_url": "https://untrusted-spec.internal",
-            "api_key": "untrusted-key",
-            "domain": "untrusted-domain.internal",
-            "headers": {"X-Untrusted": "1"},
-            "lock_dsn": "postgresql://untrusted",
-            "template": "tpl-1",
-        },
+    env_only = resolve_backend(
+        {"type": "e2b_compat", "template": "tpl-1"},
         _scope_host_artifacts=False,
     )
-    assert isinstance(direct, E2BCompatSandbox)
+    assert isinstance(env_only, E2BCompatSandbox)
     assert created_calls[0] == {
         "template": "tpl-1",
         "api_url": "https://env-api.internal",
@@ -375,6 +378,25 @@ def test_resolve_backend_instantiates_e2b_compat_from_env_and_ignores_spec_conn(
         "domain": "env-sbx.internal",
         "timeout": 300,
     }
+    env_only.close()
+
+    direct = resolve_backend(
+        {
+            "type": "e2b_compat",
+            "api_url": "https://named-backend.internal",
+            "api_key": "named-key",
+            "domain": "named-domain.internal",
+            "headers": {"X-Untrusted": "1"},
+            "lock_dsn": "postgresql://untrusted",
+            "template": "tpl-2",
+        },
+        _scope_host_artifacts=False,
+    )
+    assert isinstance(direct, E2BCompatSandbox)
+    assert created_calls[1]["api_url"] == "https://named-backend.internal"
+    assert created_calls[1]["api_key"] == "named-key"
+    assert created_calls[1]["domain"] == "named-domain.internal"
+    assert "headers" not in created_calls[1]
     direct.close()
 
 
