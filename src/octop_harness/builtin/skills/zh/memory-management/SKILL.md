@@ -24,4 +24,6 @@ metadata:
 - `memory_search`：查找历史。
 - `memory_get`：查看 `memory_search` 返回的来源。
 
+用户明确要求更正已有事实时，核实唯一的 `atom/<id>.md`，用 `memory_save(content, replace_path=...)` 提交更正后的完整文本。旧版本会归档。目标不明确、工具缺少 `replace_path` 或更正失败时，告知用户并停止。不得另存一条或直接修改存储。
+
 密码、密钥、Token 不进入记忆。仅限当前对话的内容留在聊天记录里。

@@ -36,6 +36,29 @@ def mcp_fingerprint(servers: Sequence[Any]) -> str:
     return json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
 
+def split_supported_mcp_servers(servers: Sequence[Any], capabilities: Any) -> tuple[list[Any], list[Any]]:
+    """Return ``(sendable, dropped)`` for the agent's ``mcpCapabilities``.
+
+    Every agent takes stdio servers. ``http`` and ``sse`` may only be sent to an
+    agent that advertised them in ``initialize``.
+    """
+    sendable: list[Any] = []
+    dropped: list[Any] = []
+    for server in servers:
+        transport = str(getattr(server, "type", "") or "")
+        if transport in {"http", "sse"} and not _advertised(capabilities, transport):
+            dropped.append(server)
+        else:
+            sendable.append(server)
+    return sendable, dropped
+
+
+def _advertised(capabilities: Any, transport: str) -> bool:
+    if isinstance(capabilities, dict):
+        return bool(capabilities.get(transport))
+    return bool(getattr(capabilities, transport, False))
+
+
 def _header_list(raw: Any) -> list[Any]:
     from acp.schema import HttpHeader
 

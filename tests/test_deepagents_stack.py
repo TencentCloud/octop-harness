@@ -216,3 +216,95 @@ def test_summarization_policy_reaches_every_factory_call(
         assert middleware._lc_helper.trim_tokens_to_summarize == 3000
         assert middleware._truncate_args_trigger == ("fraction", 0.5)
         assert middleware._truncate_args_keep == ("fraction", 0.2)
+
+
+def _turn_notes(messages: list[BaseMessage]) -> list[str]:
+    from octop_harness.middleware.turn_note import is_turn_note
+
+    return [message_content_text(m.content) for m in messages if is_turn_note(m)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Direct attribute assignment to ModelRequest.model is deprecated:DeprecationWarning")
+async def test_turn_clock_refreshes_for_short_replies_and_stays_out_of_history(
+    harness_with_skills: tuple[HarnessAgentConfig, _Model], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+    from importlib import import_module
+    from zoneinfo import ZoneInfo
+
+    config, model = harness_with_skills
+    zone = "Asia/Shanghai"
+    clock = import_module("octop_harness.builtin.tools.current_time")
+    monkeypatch.setattr(clock, "_resolve_now", lambda tz, default_timezone: now.astimezone(ZoneInfo(default_timezone)))
+    agent = HarnessAgent(replace(config, language="zh", default_timezone=zone))
+    for when, text, weekday in [
+        ("2026-12-21 08:04", "阅", "周一"),
+        ("2026-12-21 22:04", "阅", "周一"),
+        ("2026-12-22 08:04", "OK", "周二"),
+    ]:
+        now = datetime.fromisoformat(when).replace(tzinfo=ZoneInfo(zone))
+        request = {"messages": text, "thread_id": "short", "allowed_tools": []}
+        _ = [chunk async for chunk in agent.stream(request)]
+        messages = model.seen[-1]
+        [note] = _turn_notes(messages)
+        assert when in note and weekday in note and zone in note and "UTC+08:00" in note
+        assert "current_time" not in note
+        assert messages[-2].content == text
+        assert _system_text(messages) == _system_text(model.seen[0])
+    history = await agent.aget_history("short")
+    assert not _turn_notes(history)
+    assert [m.content for m in history if isinstance(m, HumanMessage)] == ["阅", "阅", "OK"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Direct attribute assignment to ModelRequest.model is deprecated:DeprecationWarning")
+async def test_report_uses_one_turn_clock_across_midnight_and_merges_ask_note(
+    harness_with_skills: tuple[HarnessAgentConfig, _Model], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+    from importlib import import_module
+    from zoneinfo import ZoneInfo
+
+    from langchain_core.tools import tool
+
+    config, model = harness_with_skills
+    now = datetime(2026, 12, 14, 15, 59, tzinfo=UTC)
+    clock = import_module("octop_harness.builtin.tools.current_time")
+    monkeypatch.setattr(clock, "_resolve_now", lambda tz, default_timezone: now.astimezone(ZoneInfo(default_timezone)))
+
+    @tool
+    def fixture_search() -> str:
+        """Find a source in the test archive."""
+        nonlocal now
+        now = datetime(2026, 12, 14, 16, 1, tzinfo=UTC)
+        return "Latest publication: 2026-12-08"
+
+    model.responses[0] = AIMessage(content="", tool_calls=[{"name": "fixture_search", "args": {}, "id": "s1"}])
+    agent = HarnessAgent(replace(config, default_timezone="Asia/Shanghai", tools=[fixture_search]))
+    await agent.call({"messages": "Write a report", "thread_id": "report", "skills": []})
+    await agent.call({"messages": "Summarize", "thread_id": "report", "conversation_mode": "ask"})
+    before, after, follow_up = model.seen
+    [first] = _turn_notes(before)
+    assert "2026-12-14 23:59" in first and "Monday" in first and "current_time" in first
+    assert _turn_notes(after) == [first]
+    assert after[-1].content == "Latest publication: 2026-12-08"
+    [second] = _turn_notes(follow_up)
+    assert "Ask mode" in second and "2026-12-15 00:01" in second and "Tuesday" in second
+    assert "23:59" not in second
+    assert _system_text(before) == _system_text(after) == _system_text(follow_up)
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Direct attribute assignment to ModelRequest.model is deprecated:DeprecationWarning")
+async def test_turn_clock_can_be_disabled_without_removing_time_tool(
+    harness_with_skills: tuple[HarnessAgentConfig, _Model],
+) -> None:
+    config, model = harness_with_skills
+    config = replace(config, inject_current_time=False)
+    assert HarnessAgentConfig.from_dict(config.to_dict()).inject_current_time is False
+    model.responses[0] = AIMessage(content="", tool_calls=[{"name": "current_time", "args": {"tz": "UTC"}, "id": "t1"}])
+    await HarnessAgent(config).call("Time in UTC?")
+    assert len(model.seen) == 2
+    assert all(not _turn_notes(messages) for messages in model.seen)
+    assert "UTC+0000" in model.seen[-1][-1].content
