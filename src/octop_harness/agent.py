@@ -657,6 +657,10 @@ class HarnessAgent:
         - langgraph: ``{"type": "token", "content": "...", "node": "..."}``
         - openai: ChatCompletionChunk dicts
         - mcp: MCP SamplingMessage dicts
+
+        ``subgraphs=True`` also yields nested subagent events. Those events
+        carry ``ns`` and, when the message metadata has it, ``subagent`` set to
+        the parent ``task`` call id. Root events keep the previous shape.
         """
         from octop_harness.slash.runtime import build_runtime_ctx, iter_with_runtime_slash
 
@@ -724,6 +728,7 @@ class HarnessAgent:
         *,
         protocol: str | None = None,
         durability: Durability | None = None,
+        subgraphs: bool = False,
         configurable: dict[str, Any] | None = None,
     ) -> AsyncGenerator[Any, None]:
         """Resume a paused interrupt, retaining its process-local request scope.
@@ -732,6 +737,8 @@ class HarnessAgent:
         selections and other config belong to the paused request, not a different
         thread's most recent invocation. A new stream replaces that thread's scope.
         Pass ``durability`` to override the default for this resume.
+        Pass ``subgraphs=True`` to keep nested subagent events, tagged with the
+        parent task call, on the resumed stream.
         Pass ``configurable`` to supply fallback entries (e.g. after a restart)
         without overwriting ``thread_id`` or pause-time values.
         """
@@ -751,7 +758,9 @@ class HarnessAgent:
         earlier = turn_working_dir(config["configurable"])
         self._stamp_working_dir(config, earlier.path if earlier is not None else None)
         paused = False
-        options = {"durability": durability} if durability is not None else {}
+        options: dict[str, Any] = {"durability": durability} if durability is not None else {}
+        if subgraphs:
+            options["subgraphs"] = True
         async with self._invocation():
             # A resumed HITL turn continues its original capture window —
             # its earlier writes' checkpoints are still pending and must not
@@ -2053,7 +2062,9 @@ class HarnessAgent:
             # Subagents run as nested graphs without the parent's HITL config,
             # so an ``ask_user_question`` call there can never reach a human.
             # Hide it instead of letting them burn a turn on the fallback.
-            spec["tools"] = [t for t in spec["tools"] if _tool_name_of(t) != ASK_USER_TOOL_NAME]
+            # ``tools_disabled`` is the host denylist; subagents inherit it too.
+            hidden = cfg.tools_disabled | {ASK_USER_TOOL_NAME}
+            spec["tools"] = [t for t in spec["tools"] if _tool_name_of(t) not in hidden]
         return self._attach_subagent_file_capture(specs)
 
     def _attach_subagent_file_capture(self, specs: Sequence[Any]) -> list[dict[str, Any]]:
@@ -2098,6 +2109,7 @@ class HarnessAgent:
         # Model guidance for the stable workspace default and opt-in document bases.
         work_dir_text = work_dir.as_posix()
         directive = (
+            "Active project instructions override these workspace defaults, including the meaning of `/`. "
             f"Your working directory is {work_dir_text}. "
             "Keep routine filesystem tool paths (ls, read_file, write_file, "
             "edit_file, glob, grep) inside this workspace — prefer relative paths "

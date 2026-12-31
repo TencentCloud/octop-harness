@@ -1808,6 +1808,7 @@ class TestAgentVisibleWorkspaceDir:
             assert agent._agent_visible_workspace_dir() == Path(cfg.workspace_dir).resolve()
             prompt = create.call_args.kwargs["system_prompt"]
             assert f"Your working directory is {Path(cfg.workspace_dir).resolve()}" in prompt
+            assert "Active project instructions override these workspace defaults" in prompt
 
     def test_compiled_system_prompt_includes_slash_skill_rule(
         self,
@@ -1973,6 +1974,27 @@ def test_managed_subagents_receive_turn_tool_filter(
         middleware = spec["middleware"]
         assert isinstance(middleware, list)
         assert any(isinstance(item, ToolsFilterMiddleware) for item in cast(list[object], middleware))
+
+
+def test_subagent_tools_omit_disabled_names(
+    cfg: HarnessAgentConfig,
+    mock_model_factory: Callable[[], AbstractContextManager[MagicMock]],
+    stub_create_deep_agent: AbstractContextManager[MagicMock],
+) -> None:
+    from octop_harness.agent import _tool_name_of
+
+    cfg.tools_disabled = frozenset({"web_fetch"})
+    cfg.subagents = [
+        {"name": "reader", "description": "Read public files", "system_prompt": "Read only requested files."}
+    ]
+    with mock_model_factory(), stub_create_deep_agent as create, HarnessAgent(cfg):
+        assert create.call_args is not None
+        specs = cast(list[dict[str, object]], create.call_args.kwargs["subagents"])
+        spec = next(spec for spec in specs if spec["name"] == "reader")
+        names = {_tool_name_of(tool) for tool in cast(list[object], spec["tools"])}
+        assert "web_fetch" not in names
+        assert "current_time" in names
+        assert "ask_user_question" not in names
 
 
 def test_summarization_factory_patch_is_exclusive() -> None:

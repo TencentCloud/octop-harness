@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 额外技能目录如果是后端能列出的虚拟路径（例如项目根下的 `/.agents/skills`），技能清单会按这个路径读取，不再只依赖解析后的宿主路径。
+- LangGraph 流在 `subgraphs=True` 时带上子 agent 事件，并用父级 `task` 调用 id 标记；恢复审批时也可以继续带上这些事件。根事件的形状不变。
+
+### 修复
+
+- 多个子任务同时停在审批时，恢复会按各自的 interrupt id 送回决定，不再因为一次只能恢复一个中断而失败。
+- 子 agent 不再看到 `tools_disabled` 里的工具。没有按轮工具上限时，禁用名单同样生效。
+
 ## [1.0.19] - 2026-12-31
 
 ### 新增

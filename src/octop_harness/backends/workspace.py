@@ -1578,9 +1578,16 @@ class BackendWorkspace:
                 Path(resolved).resolve().relative_to(self._workspace_dir.resolve())
             except (ValueError, OSError):
                 roots.append((resolved, "workspace"))
-                continue
-            fragment = _present_workspace_path(resolved, self._workspace_dir)
-            roots.append((fragment, "workspace"))
+            else:
+                fragment = _present_workspace_path(resolved, self._workspace_dir)
+                roots.append((fragment, "workspace"))
+            # A project-rooted backend can list the caller's virtual path
+            # (``/.agents/skills``) even when the resolved host path is not
+            # readable through that backend. Keep the original key as well.
+            raw = str(entry).strip().replace("\\", "/").rstrip("/")
+            listed = roots[-1][0].rstrip("/")
+            if raw.startswith("/") and raw != listed:
+                roots.append((raw, "workspace"))
         return roots
 
     def memory_paths(self, override: Sequence[str] | None = None, *, include_missing: bool = False) -> list[str]:

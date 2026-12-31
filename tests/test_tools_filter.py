@@ -68,17 +68,17 @@ class TestToolsFilterMiddleware:
         _ = mw.wrap_model_call(self._request(tools), handler)
         assert captured["tools"] == tools
 
-    def test_subagent_filter_preserves_legacy_tools_without_a_turn_ceiling(self) -> None:
-        tools = [_named_tool("execute")]
+    def test_subagent_filter_hides_disabled_tools_without_a_turn_ceiling(self) -> None:
+        tools = [_named_tool("execute"), _named_tool("read_file")]
         mw = ToolsFilterMiddleware(config=HarnessAgentConfig(tools_disabled=frozenset({"execute"})), turn_only=True)
-        captured: list[BaseTool | dict[str, object]] = []
+        captured: list[str] = []
 
         def handler(request: ModelRequest[ConnectorContext | None]) -> ModelResponse:
-            captured.extend(request.tools)
+            captured.extend(_tool_names(request))
             return ModelResponse(result=[])
 
         _ = mw.wrap_model_call(self._request(tools), handler)
-        assert captured == tools
+        assert captured == ["read_file"]
 
     def test_graph_ceiling_wins_over_fallback_runtime_connector_context(self) -> None:
         request = self._request([_named_tool("read_file")], context={"mcp_servers": ["private"]})

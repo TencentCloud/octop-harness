@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 from collections.abc import AsyncGenerator
@@ -107,6 +108,20 @@ def _serialize_hitl_request(value: Any) -> dict[str, Any]:
     return {"raw": str(value)}
 
 
+def _interrupt_id(item: Any) -> str:
+    raw = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
+    return raw if isinstance(raw, str) else ""
+
+
+def _interrupt_action_count(item: Any) -> int:
+    value = item.get("value", item) if isinstance(item, dict) else getattr(item, "value", item)
+    if isinstance(value, dict):
+        actions = value.get("action_requests")
+        if isinstance(actions, list) and actions:
+            return len(actions)
+    return 1
+
+
 def _managed_checkpoint_copy(message: Any) -> bool:
     """A managed turn already streamed this message and is only storing it."""
     if isinstance(message, dict):
@@ -114,6 +129,24 @@ def _managed_checkpoint_copy(message: Any) -> bool:
     else:
         extra = getattr(message, "additional_kwargs", None)
     return isinstance(extra, dict) and bool(extra.get("octop_managed_streamed"))
+
+
+def _subgraph_fields(ns: Any, metadata: Any = None) -> dict[str, Any]:
+    """Namespace and parent task id for an event that came from a subagent.
+
+    Root events stay unchanged so existing consumers keep the same shape.
+    ``lc_subagent_tool_call_id`` is the parent ``task`` call that started this
+    nested run. Update and interrupt chunks only carry the namespace; the
+    matching message metadata supplies the call id.
+    """
+    fields: dict[str, Any] = {}
+    if ns:
+        fields["ns"] = [str(part) for part in ns]
+    if isinstance(metadata, dict):
+        call_id = metadata.get("lc_subagent_tool_call_id")
+        if call_id:
+            fields["subagent"] = str(call_id)
+    return fields
 
 
 def _live_tool_message(message: Any) -> bool:
@@ -197,9 +230,67 @@ def _decision_saved(msg: Any) -> int:
 class LangGraphProtocol(ChatProtocol):
     """Protocol implementation that passes calls directly to a LangGraph graph."""
 
+    def __init__(self, *, graph: Any) -> None:
+        super().__init__(graph=graph)
+        # First-seen interrupt ids for each thread. Stream order can differ from
+        # checkpoint task order, and a flat decision list follows the stream.
+        self._hitl_order: dict[str, list[str]] = {}
+
     @property
     def name(self) -> str:
         return "langgraph"
+
+    def _remember_hitl(self, thread_id: str, interrupt_id: str) -> None:
+        if not thread_id or not interrupt_id:
+            return
+        order = self._hitl_order.setdefault(thread_id, [])
+        if interrupt_id not in order:
+            order.append(interrupt_id)
+
+    async def _pending_interrupts(self, config: dict[str, Any]) -> list[Any]:
+        getter = getattr(self._graph, "aget_state", None)
+        if not callable(getter):
+            return []
+        # The resume stream already holds the checkpoint activity lease.
+        result = getter(config)
+        if not inspect.isawaitable(result):
+            return []
+        state = await result
+        found: list[Any] = []
+        seen: set[str] = set()
+        for item in getattr(state, "interrupts", ()) or ():
+            interrupt_id = _interrupt_id(item)
+            if not interrupt_id or interrupt_id in seen:
+                continue
+            seen.add(interrupt_id)
+            found.append(item)
+        return found
+
+    async def _resume_value(
+        self,
+        thread_id: str,
+        decisions: list[dict[str, Any]],
+        config: dict[str, Any],
+    ) -> dict[str, Any]:
+        pending = await self._pending_interrupts(config)
+        if len(pending) <= 1:
+            return {"decisions": decisions}
+        by_id = {_interrupt_id(item): item for item in pending}
+        order = [interrupt_id for interrupt_id in self._hitl_order.get(thread_id, []) if interrupt_id in by_id]
+        if set(order) != set(by_id):
+            msg = "HITL resume cannot match decisions to the pending interrupts"
+            raise ValueError(msg)
+        expected = sum(_interrupt_action_count(by_id[interrupt_id]) for interrupt_id in order)
+        if len(decisions) != expected:
+            msg = f"HITL resume needs {expected} decisions for {len(pending)} pending interrupts, got {len(decisions)}"
+            raise ValueError(msg)
+        payload: dict[str, Any] = {}
+        offset = 0
+        for interrupt_id in order:
+            count = _interrupt_action_count(by_id[interrupt_id])
+            payload[interrupt_id] = {"decisions": list(decisions[offset : offset + count])}
+            offset += count
+        return payload
 
     def _durability_options(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         # LangGraph warns when given durability for a stateless graph. Also
@@ -275,6 +366,19 @@ class LangGraphProtocol(ChatProtocol):
         **kwargs: Any,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Resume only a verified failed model, using LangGraph's latest-state input."""
+        thread_id = str((config.get("configurable") or {}).get("thread_id") or "")
+        if thread_id:
+            self._hitl_order.pop(thread_id, None)
+        async for event in self._stream_once_ready(messages, config, kwargs, thread_id):
+            yield event
+
+    async def _stream_once_ready(
+        self,
+        messages: list[Any],
+        config: dict[str, Any],
+        kwargs: dict[str, Any],
+        thread_id: str,
+    ) -> AsyncGenerator[dict[str, Any], None]:
         decide = kwargs.pop("on_model_failure", None)
         expected = kwargs.pop("resume_checkpoint", None)
         turn_id = (config.get("metadata") or {}).get("octop_turn_id", "")
@@ -309,7 +413,7 @@ class LangGraphProtocol(ChatProtocol):
                             raise
                         failed = exc
                         break
-                    for event in self._project_chunk(chunk, splitter):
+                    for event in self._project_chunk(chunk, splitter, thread_id):
                         yield event
             if failed is None:
                 for event in self._drain_splitter(splitter):
@@ -354,21 +458,29 @@ class LangGraphProtocol(ChatProtocol):
         merged_config["configurable"] = configurable
 
         splitter = ThinkSplitter()
+        options = self._durability_options(kwargs)
+
+        async def _resumed() -> AsyncGenerator[Any, None]:
+            # Read pending interrupts under the same lease as the resumed graph.
+            resume = await self._resume_value(thread_id, decisions, merged_config)
+            async for chunk in self._graph.astream(
+                Command(resume=resume),
+                config=merged_config,
+                stream_mode=["values", "updates", "messages", "custom"],
+                version="v2",
+                **options,
+            ):
+                yield chunk
+
         async with aclosing(
             _guarded_checkpoint_stream(
-                self._graph.astream(
-                    Command(resume={"decisions": decisions}),
-                    config=merged_config,
-                    stream_mode=["values", "updates", "messages", "custom"],
-                    version="v2",
-                    **self._durability_options(kwargs),
-                ),
+                _resumed(),
                 getattr(self._graph, "checkpointer", None),
                 thread_id,
             )
         ) as graph_chunks:
             async for chunk in graph_chunks:
-                for event in self._project_chunk(chunk, splitter):
+                for event in self._project_chunk(chunk, splitter, thread_id):
                     yield event
         for event in self._drain_splitter(splitter):
             yield event
@@ -383,11 +495,12 @@ class LangGraphProtocol(ChatProtocol):
             return [{"type": AgentEventType.REASONING, "content": leftover, "node": ""}]
         return [{"type": AgentEventType.TOKEN, "content": leftover, "node": ""}]
 
-    def _project_messages_chunk(self, data: Any, splitter: ThinkSplitter) -> list[dict[str, Any]]:
+    def _project_messages_chunk(self, data: Any, splitter: ThinkSplitter, ns: Any = ()) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         msg_chunk, metadata = data
         if _is_internal_model_stream(metadata):
             return out
+        owned = _subgraph_fields(ns, metadata)
         node = metadata.get("langgraph_node", "")
         msg_type = getattr(msg_chunk, "type", "")
         if msg_type in ("tool", "human", "system"):
@@ -406,10 +519,10 @@ class LangGraphProtocol(ChatProtocol):
                         "messages": [tool_result],
                     }
                 )
-                return out
+                return [{**event, **owned} for event in out]
         if msg_type == "ai" and isinstance(extra, dict) and extra.get("octop_managed_streamed"):
             usage_event = _usage_event(msg_chunk, metadata, node)
-            return [usage_event] if usage_event is not None else []
+            return [{**usage_event, **owned}] if usage_event is not None else []
         reasoning = getattr(msg_chunk, "additional_kwargs", {}).get("reasoning_content")
         if reasoning:
             out.append({"type": AgentEventType.REASONING, "content": reasoning, "node": node})
@@ -439,14 +552,24 @@ class LangGraphProtocol(ChatProtocol):
         usage_event = _usage_event(msg_chunk, metadata, node)
         if usage_event is not None:
             out.append(usage_event)
-        return out
+        return [{**event, **owned} for event in out]
 
-    def _project_updates_chunk(self, data: Any) -> list[dict[str, Any]]:
+    def _project_updates_chunk(self, data: Any, ns: Any = (), thread_id: str = "") -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
+        owned = _subgraph_fields(ns)
         if isinstance(data, dict) and "__interrupt__" in data:
             for item in data["__interrupt__"]:
                 value = getattr(item, "value", item)
-                out.append({"type": AgentEventType.HITL_REQUIRED, "request": _serialize_hitl_request(value)})
+                event: dict[str, Any] = {
+                    "type": AgentEventType.HITL_REQUIRED,
+                    "request": _serialize_hitl_request(value),
+                    **owned,
+                }
+                interrupt_id = _interrupt_id(item)
+                if interrupt_id:
+                    event["interrupt_id"] = interrupt_id
+                    self._remember_hitl(thread_id, interrupt_id)
+                out.append(event)
             return out
         for node_name, node_data in data.items():
             if node_name == "__interrupt__":
@@ -473,19 +596,23 @@ class LangGraphProtocol(ChatProtocol):
                 usage_event = _usage_event(message, {}, node_name)
                 if usage_event is not None:
                     out.append(usage_event)
-        return out
+        return [{**event, **owned} for event in out]
 
-    def _project_chunk(self, chunk: dict[str, Any], splitter: ThinkSplitter) -> list[dict[str, Any]]:
+    def _project_chunk(
+        self, chunk: dict[str, Any], splitter: ThinkSplitter, thread_id: str = ""
+    ) -> list[dict[str, Any]]:
         event_type = chunk["type"]
         data = chunk["data"]
+        ns = chunk.get("ns") or ()
+        owned = _subgraph_fields(ns)
         if event_type == "messages":
-            return self._project_messages_chunk(data, splitter)
+            return self._project_messages_chunk(data, splitter, ns)
         if event_type == "updates":
-            return self._project_updates_chunk(data)
+            return self._project_updates_chunk(data, ns, thread_id)
         if event_type == "values":
-            return [{"type": AgentEventType.STATE_SNAPSHOT, "data": data}]
+            return [{"type": AgentEventType.STATE_SNAPSHOT, "data": data, **owned}]
         if event_type == "custom":
-            return [{"type": AgentEventType.CUSTOM, "data": data}]
+            return [{"type": AgentEventType.CUSTOM, "data": data, **owned}]
         return []
 
     async def stream_events(

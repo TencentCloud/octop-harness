@@ -19,6 +19,9 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
+from octop_harness.backends.composite import MountedCompositeBackend
+from octop_harness.backends.local_shell import HarnessLocalShellBackend
+from octop_harness.backends.workspace import BackendWorkspace
 from octop_harness.middleware.filesystem_guard import (
     FilesystemGuardMiddleware,
     filesystem_guard_block_reason,
@@ -463,6 +466,19 @@ def test_turn_workspace_cwd_overrides_relative_paths_and_execute_cwd(
 
     # execute with explicit cwd still wins
     assert _capture_tool(mw, "execute", {"command": "ls", "cwd": "/tmp"}, "c5") == {"command": "cd -- /tmp && ls"}
+
+
+def test_turn_workspace_cwd_leaves_a_shell_already_in_the_project_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    project = tmp_path / "my project"
+    project.mkdir()
+    shell = HarnessLocalShellBackend(root_dir=project, virtual_mode=True)
+    backend = MountedCompositeBackend(default=shell, routes={})
+    guard = FilesystemGuardMiddleware(workspace=BackendWorkspace(backend, tmp_path))
+    monkeypatch.setattr("langgraph.config.get_config", lambda: {"configurable": {"workspace_cwd": str(project)}})
+    assert _capture_tool(guard, "execute", {"command": "git status"}, "c1") == {"command": "git status"}
+    assert _capture_tool(guard, "execute", {"command": "git status", "cwd": "src"}, "c2")["command"] != "git status"
 
 
 def test_turn_workspace_cwd_ignored_for_sandbox_fs_and_mapped_for_bwrap(

@@ -42,7 +42,8 @@ class ToolsFilterMiddleware(AgentMiddleware[Any, Any]):
 
     ``configurable.allowed_tools`` further narrows each invocation and is
     checked again before tool execution, including forged or resumed calls.
-    ``turn_only`` preserves legacy subagent behavior when no ceiling is set.
+    ``turn_only`` still applies ``tools_disabled``. Without a turn ceiling it
+    leaves the rest of the subagent tool list unchanged.
     """
 
     def __init__(self, *, config: HarnessAgentConfig, turn_only: bool = False) -> None:
@@ -78,7 +79,7 @@ class ToolsFilterMiddleware(AgentMiddleware[Any, Any]):
             cast(Mapping[str, object], raw_configurable) if isinstance(raw_configurable, Mapping) else {}
         )
         allowed = normalize_allowed_tools(configurable.get("allowed_tools"))
-        if allowed is None and self._turn_only:
+        if allowed is None and self._turn_only and not disabled:
             return request
         if not disabled and allowed is None:
             return request

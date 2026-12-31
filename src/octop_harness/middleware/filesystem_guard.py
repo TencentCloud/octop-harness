@@ -43,6 +43,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 from wcmatch import glob as wcglob
 
+from octop_harness.backends.local_shell import HarnessLocalShellBackend
 from octop_harness.middleware.runtime import current_configurable
 from octop_harness.middleware.tool_paths import (
     path_from_tool_args,
@@ -587,6 +588,16 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             return self._relative_root()
         return working_dir.path if shell else working_dir.tool_root
 
+    def _shell_starts_in(self, cwd: str) -> bool:
+        """Avoid a POSIX cd prefix when a local shell already starts in the project."""
+        backend = self._execution_backend()
+        shell = getattr(backend, "default", backend)
+        return (
+            isinstance(shell, HarnessLocalShellBackend)
+            and not self._uses_virtual_tool_root()
+            and Path(cwd) == shell._host_execute_cwd()
+        )
+
     def _shell_cwd(self, path: str) -> str:
         """Turn an agent-facing cwd into the path the shell should ``cd`` to."""
         backend = self._execution_backend()
@@ -666,7 +677,7 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
                 if self._working_dir(request) is not None:
                     return request
                 turn_cwd = self._turn_workspace_cwd(request)
-                if turn_cwd is None:
+                if turn_cwd is None or self._shell_starts_in(turn_cwd):
                     return request
                 resolved_cwd = self._shell_cwd(turn_cwd)
             else:
