@@ -23,6 +23,11 @@ from octop_harness.media.models import (
 
 _SEEDREAM_5_MIN_PIXELS = 3_686_400
 _EXPLICIT_IMAGE_SIZE = re.compile(r"^(\d+)[xX](\d+)$")
+# Ark only accepts sequential_image_generation on Seedream 4.0 / 4.5 / 5.0-lite.
+# 5.5 and the non-lite 5.0 models reject the field with 400 InvalidParameter.
+# Endpoint IDs (ep-...) and custom model names are left to Ark: they may front
+# any Seedream version, so their capability cannot be inferred from the name.
+_SEQUENTIAL_IMAGE_UNSUPPORTED_PREFIXES = ("doubao-seedream-5-5",)
 
 
 class VolcengineMediaProvider(BearerJsonMediaProvider):
@@ -47,7 +52,6 @@ class VolcengineMediaProvider(BearerJsonMediaProvider):
             "prompt": request.prompt,
             "response_format": "b64_json",
             "watermark": request.watermark,
-            "sequential_image_generation": "auto" if request.count > 1 else "disabled",
         }
         if request.reference_images:
             body["image"] = list(request.reference_images)
@@ -57,7 +61,7 @@ class VolcengineMediaProvider(BearerJsonMediaProvider):
         if request.seed is not None:
             body["seed"] = request.seed
         if request.count > 1:
-            body["sequential_image_generation_options"] = {"max_images": request.count}
+            body.update(_sequential_image_fields(self.image_model, request.count))
 
         payload = await self._request_json(client, "POST", "/images/generations", json=body)
         error = payload.get("error")
@@ -156,6 +160,30 @@ class VolcengineMediaProvider(BearerJsonMediaProvider):
             )
         except (httpx.HTTPError, ValueError):
             return
+
+
+def _sequential_image_fields(model: str, count: int) -> dict[str, Any]:
+    """Build the group-image body fields, rejecting models known to lack support."""
+    if _rejects_sequential_images(model):
+        raise MediaGenerationError(
+            f"{model} returns one image per request; set count=1.",
+            code="unsupported_input",
+            category="validation",
+            safe_to_resubmit=True,
+            remediation="adjust_request",
+            model_instruction="Adjust the unsupported arguments, then call the tool at most once more.",
+        )
+    return {
+        "sequential_image_generation": "auto",
+        "sequential_image_generation_options": {"max_images": count},
+    }
+
+
+def _rejects_sequential_images(model: str) -> bool:
+    """Return whether the model is known to reject sequential_image_generation."""
+    if model.startswith(_SEQUENTIAL_IMAGE_UNSUPPORTED_PREFIXES):
+        return True
+    return model.startswith("doubao-seedream-5-0") and not model.startswith("doubao-seedream-5-0-lite")
 
 
 def _seedream_image_size(model: str, requested: str | None) -> str | None:
