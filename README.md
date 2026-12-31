@@ -49,14 +49,18 @@
 
 ### CubeSandbox backend
 
-Install `octop-harness[cubesandbox-native,remote-backends]` for the native
-SDK and PostgreSQL locking, or use `[cubesandbox,remote-backends]` for the E2B
-compatibility SDK. Resolve a backend with
+Install `octop-harness[cubesandbox-native]` for the native SDK, or
+`[cubesandbox]` for the E2B compatibility SDK. Resolve a backend with
 `{"type": "cubesandbox", "template": "...", "octop_user": "...", "octop_agent": "..."}`.
-Set `CUBE_API_URL`, the SDK's API key environment variable, and
-`OCTOP_CUBESANDBOX_LOCK_DSN` on the harness host. Managed hosts must share the
-lock database. The default `octop_scope` of `agent` reuses a sandbox per agent.
-Use `user` to share the workspace across that user's agents. Closing a backend
+Set `CUBE_API_URL` and the SDK's API key environment variable on the harness
+host. Pass `sandbox_id` to reconnect a known sandbox; otherwise managed attach
+looks up `octop_user` / `octop_agent` metadata. Without `lock_dsn` or
+`OCTOP_CUBESANDBOX_LOCK_DSN`, lookup and creation serialize inside this process.
+The default `octop_scope` of `agent` reuses a sandbox per agent.
+Use `user` to share one sandbox across that user's agents. In both cases the
+guest workspace is the same `workspace_dir` passed to `resolve_backend`
+(default `/workspace` when omitted). Sessions, memory, and checkpoints stay
+on the host. Closing a backend
 releases its connection. Call `destroy()` to terminate the sandbox explicitly.
 Add `workspace_backup` (a nested backend spec such as `{"type": "cos", "bucket": "..."}`)
 to mirror the sandbox workspace into object storage: it is copied into every freshly
@@ -70,7 +74,8 @@ Set at least one of `E2B_API_URL`, `E2B_API_KEY`, or `E2B_DOMAIN` on the harness
 The default lifecycle is `ephemeral` (destroyed on close). `persistent` reconnects by
 metadata; several processes creating those sandboxes need `OCTOP_E2B_COMPAT_LOCK_DSN`
 and `octop-harness[remote-backends]`. The default `octop_scope` of `agent` reuses a
-sandbox per agent. Use `user` to share it across that user's agents.
+sandbox per agent. Use `user` to share one sandbox across that user's agents.
+The guest workspace follows `workspace_dir` from `resolve_backend`.
 
 
 ## Why Octop Harness?
@@ -139,6 +144,11 @@ octop-harness is a library (not an app) that turns deepagents into a deployable 
   `memory_search` / `memory_get` retrieve additional history.
   CI checks released-library compatibility separately from the classified-save
   source contract pinned to the companion memory PR revision.
+- To correct a saved fact, verify its `atom/<id>.md` path with `memory_search` and
+  `memory_get`, then call `memory_save(content="full corrected text", replace_path=path)`.
+  This creates one active successor and archives the old version. Missing or stale
+  targets fail without adding an entry. If the tool lacks `replace_path`, report
+  that editing is unavailable and leave the fact unchanged.
 - Eligible conversation content is captured as **L0 raw events**, then distilled asynchronously into **L2 atoms** (`AtomCard`s) and **L3 entity pages**. Runtime failures are excluded; normal troubleshooting knowledge and explicit remember requests remain eligible.
 - Model failures raise after retries; retry eligibility follows LangChain's defaults, with the existing retry budget and backoff settings. Callers must handle exceptions from `call()` / streaming. Checkpoints retain failed tasks without adding a synthetic assistant reply. Hosts display errors separately; automatic team failure notifications use `configurable.octop_memory_capture_exclude=true` to keep diagnostics out of memory.
 - Powered by the octop-memory middleware; memory travels with the workspace.
@@ -280,7 +290,7 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
 
 ## How to Use
 
-Current release: **1.0.17**. See the [release notes](CHANGELOG.md).
+Current release: **1.0.18**. See the [release notes](CHANGELOG.md).
 
 ### Prerequisites
 - **Python 3.12+**

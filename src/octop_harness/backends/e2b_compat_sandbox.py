@@ -28,6 +28,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 
 from octop_harness.backends.utils import (
+    guest_workspace_dir,
     sandbox_read_bytes_range,
     sandbox_read_text_bounded,
     sandbox_stat_file,
@@ -197,9 +198,10 @@ class E2BCompatSandbox(BaseSandbox):
         octop_user: str | None = None,
         octop_agent: str | None = None,
         octop_scope: str = "agent",
-        workspace_dir: str = "/workspace",
+        workspace_dir: str | None = None,
         reuse_only: bool = False,
         lock_dsn: str | None = None,
+        sandbox_id: str | None = None,
         sandbox: Any | None = None,
     ) -> None:
         if timeout <= 0 or command_timeout <= 0:
@@ -213,7 +215,7 @@ class E2BCompatSandbox(BaseSandbox):
         if bool(octop_user) != bool(octop_agent):
             raise ValueError("octop_user and octop_agent must be configured together")
 
-        normalized_workspace = str(_virtual_path(workspace_dir or "/workspace"))
+        normalized_workspace = str(_virtual_path(guest_workspace_dir(workspace_dir=workspace_dir)))
         self._workspace_dir = normalized_workspace
         self._lifecycle = normalized_lifecycle
         self._timeout = timeout
@@ -242,29 +244,20 @@ class E2BCompatSandbox(BaseSandbox):
         if sandbox is not None:
             self._attach(sandbox)
         elif normalized_lifecycle == "persistent" and octop_user and octop_agent:
-            metadata: dict[str, str] = {
-                "octop_user": str(octop_user),
-                "octop_agent": str(octop_agent),
-                "octop_scope": normalized_scope,
-            }
-            if octop_backend:
-                metadata["octop_backend"] = str(octop_backend)
-            identity = dict(metadata)
-            if normalized_scope == "user":
-                identity.pop("octop_agent", None)
-            lock_ctx = (
-                _pg_creation_lock(resolved_lock_dsn, identity)
-                if resolved_lock_dsn
-                else _creation_lock(resolved_api_url, resolved_domain, identity)
+            self._open_persistent(
+                template=template,
+                timeout=timeout,
+                octop_user=str(octop_user),
+                octop_agent=str(octop_agent),
+                octop_scope=normalized_scope,
+                octop_backend=octop_backend,
+                sandbox_id=sandbox_id,
+                reuse_only=reuse_only,
+                auto_pause=auto_pause,
+                lock_dsn=resolved_lock_dsn,
+                api_url=resolved_api_url,
+                domain=resolved_domain,
             )
-            with lock_ctx:
-                existing = self._connect_existing(identity)
-                if existing is not None:
-                    self._attach(existing)
-                    return
-                if reuse_only:
-                    raise E2BCompatSandboxMissingError("No E2B-compatible sandbox exists for this Octop workspace")
-                self._attach(self._create(template, timeout, metadata, auto_pause=auto_pause))
         else:
             if reuse_only:
                 raise ValueError("reuse_only requires persistent lifecycle with octop_user and octop_agent")
@@ -294,6 +287,45 @@ class E2BCompatSandbox(BaseSandbox):
         if headers:
             options["headers"] = {str(k): str(v) for k, v in headers.items()}
         return options
+
+    def _open_persistent(
+        self,
+        *,
+        template: str | None,
+        timeout: int,
+        octop_user: str,
+        octop_agent: str,
+        octop_scope: str,
+        octop_backend: str | None,
+        sandbox_id: str | None,
+        reuse_only: bool,
+        auto_pause: bool,
+        lock_dsn: str | None,
+        api_url: str | None,
+        domain: str | None,
+    ) -> None:
+        metadata: dict[str, str] = {
+            "octop_user": octop_user,
+            "octop_agent": octop_agent,
+            "octop_scope": octop_scope,
+        }
+        if octop_backend:
+            metadata["octop_backend"] = str(octop_backend)
+        identity = dict(metadata)
+        if octop_scope == "user":
+            identity.pop("octop_agent", None)
+        lock_ctx = _pg_creation_lock(lock_dsn, identity) if lock_dsn else _creation_lock(api_url, domain, identity)
+        with lock_ctx:
+            bound_id = str(sandbox_id).strip() if sandbox_id else ""
+            existing = self._connect_bound(bound_id) if bound_id else None
+            if existing is None:
+                existing = self._connect_existing(identity)
+            if existing is not None:
+                self._attach(existing)
+                return
+            if reuse_only:
+                raise E2BCompatSandboxMissingError("No E2B-compatible sandbox exists for this Octop workspace")
+            self._attach(self._create(template, timeout, metadata, auto_pause=auto_pause))
 
     def _attach(self, sandbox: Any) -> None:
         self._sandbox = sandbox
@@ -331,6 +363,15 @@ class E2BCompatSandbox(BaseSandbox):
             except TypeError:
                 pass
         return self._sdk.Sandbox.create(**kwargs)
+
+    def _connect_bound(self, sandbox_id: str) -> Any:
+        assert self._sdk is not None
+        try:
+            return self._sdk.Sandbox.connect(sandbox_id, timeout=self._timeout, **self._connection)
+        except Exception as exc:
+            if self._sdk_error(exc, "SandboxNotFoundError", "SandboxNotFoundException", "NotFoundException"):
+                return None
+            raise
 
     def _connect_existing(self, identity: dict[str, str]) -> Any:  # noqa: PLR0912
         assert self._sdk is not None
@@ -881,8 +922,12 @@ def e2b_compat_backend_from_spec(spec: dict[str, Any]) -> E2BCompatSandbox:
         octop_user=cast(str | None, spec.get("octop_user")),
         octop_agent=cast(str | None, spec.get("octop_agent")),
         octop_scope=scope,
-        workspace_dir=str(spec.get("workspace_dir") or "/workspace"),
+        workspace_dir=str(spec["workspace_dir"]) if spec.get("workspace_dir") else None,
         reuse_only=bool(spec.get("reuse_only", False)),
+        api_url=cast(str | None, spec.get("api_url")),
+        api_key=cast(str | None, spec.get("api_key")),
+        domain=cast(str | None, spec.get("domain")),
+        sandbox_id=cast(str | None, spec.get("sandbox_id")),
     )
 
 
