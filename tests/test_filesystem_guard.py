@@ -412,3 +412,189 @@ def test_blocks_ls_on_macos_private_etc_alias() -> None:
     )
     assert reason is not None
     assert "permission denied" in reason
+
+
+def _capture_tool(mw: FilesystemGuardMiddleware, name: str, args: dict[str, object], call_id: str) -> dict[str, object]:
+    seen: dict[str, object] = {}
+    req = ToolCallRequest(
+        tool_call={"name": name, "args": args, "id": call_id},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
+
+    def _handler(item: ToolCallRequest) -> ToolMessage:
+        seen.update(item.tool_call["args"])
+        return ToolMessage(content="ok", tool_call_id=call_id)
+
+    mw.wrap_tool_call(req, _handler)
+    return seen
+
+
+def test_turn_workspace_cwd_overrides_relative_paths_and_execute_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "langgraph.config.get_config",
+        lambda: {"configurable": {"workspace_cwd": "/Users/dev/my-project"}},
+    )
+    mw = FilesystemGuardMiddleware(workspace_dir="/agent/home")
+
+    # Relative read_file resolves against workspace_cwd
+    assert _capture_tool(mw, "read_file", {"file_path": "src/app.py"}, "c1") == {
+        "file_path": "/Users/dev/my-project/src/app.py"
+    }
+
+    # Absolute path to Agent Home inbound/ remains untouched
+    assert _capture_tool(mw, "read_file", {"file_path": "/agent/home/inbound/doc.pdf"}, "c2") == {
+        "file_path": "/agent/home/inbound/doc.pdf"
+    }
+
+    # Omitted glob root defaults to workspace_cwd
+    assert _capture_tool(mw, "glob", {"pattern": "**/*.ts"}, "c3") == {
+        "pattern": "**/*.ts",
+        "path": "/Users/dev/my-project",
+    }
+
+    # execute without explicit cwd runs inside workspace_cwd
+    assert _capture_tool(mw, "execute", {"command": "git status"}, "c4") == {
+        "command": "cd -- /Users/dev/my-project && git status"
+    }
+
+    # execute with explicit cwd still wins
+    assert _capture_tool(mw, "execute", {"command": "ls", "cwd": "/tmp"}, "c5") == {"command": "cd -- /tmp && ls"}
+
+
+def test_turn_workspace_cwd_ignored_for_sandbox_fs_and_mapped_for_bwrap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "jail"
+    proj = root / "repos" / "app"
+    proj.mkdir(parents=True)
+    monkeypatch.setattr(
+        "langgraph.config.get_config",
+        lambda: {"configurable": {"workspace_cwd": str(proj)}},
+    )
+
+    sandbox_ws = SimpleNamespace(backend=SimpleNamespace(sandbox_fs=True, sandbox_workspace_dir="/workspace"))
+    mw_sandbox = FilesystemGuardMiddleware(workspace_dir="/agent/home", workspace=sandbox_ws)  # type: ignore[arg-type]
+    assert mw_sandbox._relative_root() == "/workspace"
+
+    # Docker / OpenSandbox / e2b_compat set sandbox_fs=True (with or without sandbox_workspace_dir).
+    e2b_like_ws = SimpleNamespace(backend=SimpleNamespace(sandbox_fs=True))
+    mw_e2b = FilesystemGuardMiddleware(workspace_dir="/agent/home", workspace=e2b_like_ws)  # type: ignore[arg-type]
+    assert mw_e2b._turn_workspace_cwd() is None
+    assert mw_e2b._relative_root() == "/"
+
+    bwrap_ws = SimpleNamespace(backend=SimpleNamespace(virtual_tool_root=True))
+    mw_bwrap = FilesystemGuardMiddleware(
+        root_dir=root,
+        workspace_dir="/.octop/workspaces/agent1",
+        workspace=bwrap_ws,  # type: ignore[arg-type]
+    )
+    assert mw_bwrap._relative_root() == "/repos/app"
+
+
+def test_local_shell_handles_workspace_cwd_without_cd_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from deepagents.backends import CompositeBackend
+
+    from octop_harness.backends.local_shell import HarnessLocalShellBackend
+    from octop_harness.working_dir import WORKING_DIR_KEY, TurnWorkingDir
+
+    agent_home = tmp_path / "agent"
+    project = tmp_path / "my project"
+    working = tmp_path / "working dir"
+    agent_home.mkdir()
+    project.mkdir()
+    working.mkdir()
+
+    backend = HarnessLocalShellBackend(root_dir=tmp_path, workspace_dir=agent_home, virtual_mode=True)
+    ws = SimpleNamespace(backend=backend)
+    mw = FilesystemGuardMiddleware(workspace_dir=str(agent_home), workspace=ws)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        "langgraph.config.get_config",
+        lambda: {"configurable": {"workspace_cwd": str(project)}},
+    )
+
+    assert _capture_tool(mw, "execute", {"command": "git status"}, "c-local") == {"command": "git status"}
+    assert backend._host_execute_cwd() == project
+
+    # CompositeBackend wrapping HarnessLocalShellBackend also skips `cd --`
+    composite_ws = SimpleNamespace(backend=CompositeBackend(default=backend, routes={}))
+    mw_composite = FilesystemGuardMiddleware(
+        workspace_dir=str(agent_home),
+        workspace=composite_ws,  # type: ignore[arg-type]
+    )
+    assert _capture_tool(mw_composite, "execute", {"command": "echo hi"}, "c-comp") == {"command": "echo hi"}
+
+    # Explicit working_dir still takes precedence over workspace_cwd
+    monkeypatch.setattr(
+        "langgraph.config.get_config",
+        lambda: {
+            "configurable": {
+                "workspace_cwd": str(project),
+                WORKING_DIR_KEY: TurnWorkingDir(path=str(working), tool_root=str(working), exists=True).as_config(),
+            }
+        },
+    )
+    assert backend._host_execute_cwd() == working
+
+
+@pytest.mark.parametrize("wrapper", ["mounted", "plain"])
+def test_wrapped_bwrap_does_not_handle_workspace_cwd_natively(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wrapper: str,
+) -> None:
+    from deepagents.backends import CompositeBackend
+
+    from octop_harness.backends.bwrap_shell import BubbledLocalShellBackend
+    from octop_harness.backends.composite import MountedCompositeBackend
+
+    agent_home = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent_home.mkdir()
+    project.mkdir()
+    jail = BubbledLocalShellBackend(root_dir=tmp_path, workspace_dir=agent_home, bwrap_path="/usr/bin/bwrap")
+    composite = MountedCompositeBackend if wrapper == "mounted" else CompositeBackend
+    mw = FilesystemGuardMiddleware(
+        root_dir=str(tmp_path),
+        workspace_dir=str(agent_home),
+        workspace=SimpleNamespace(backend=composite(default=jail, routes={})),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        "langgraph.config.get_config",
+        lambda: {"configurable": {"workspace_cwd": str(project)}},
+    )
+
+    # The jail ignores ``workspace_cwd``, so the guard must still emit the ``cd``.
+    assert mw._handles_workspace_cwd_natively() is False
+    assert _capture_tool(mw, "execute", {"command": "pwd"}, "c-jail") == {"command": f"cd -- {project} && pwd"}
+
+
+def test_wrapped_bwrap_keeps_workspace_relative_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from octop_harness.backends.bwrap_shell import BubbledLocalShellBackend
+    from octop_harness.backends.composite import MountedCompositeBackend
+
+    agent_home = tmp_path / ".octop" / "workspaces" / "a1"
+    agent_home.mkdir(parents=True)
+    jail = BubbledLocalShellBackend(root_dir=tmp_path, workspace_dir=agent_home, bwrap_path="/usr/bin/bwrap")
+    mw = FilesystemGuardMiddleware(
+        root_dir=str(tmp_path),
+        workspace_dir="/.octop/workspaces/a1",
+        workspace=SimpleNamespace(backend=MountedCompositeBackend(default=jail, routes={})),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr("langgraph.config.get_config", lambda: {"configurable": {}})
+
+    # No project bound: relative paths stay in the agent's own workspace.
+    assert _capture_tool(mw, "read_file", {"file_path": "note.txt"}, "c-read") == {
+        "file_path": "/.octop/workspaces/a1/note.txt"
+    }
