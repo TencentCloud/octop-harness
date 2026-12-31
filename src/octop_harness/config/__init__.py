@@ -802,6 +802,8 @@ class HarnessAgentConfig:
         Literal["input", "output", "tool_results"],
         ...,
     ] = ("input", "output", "tool_results")
+    # Whether to also detect mainland China mobile phone numbers and resident IDs.
+    pii_detect_personal: bool = True
 
     # —— Tool guard (L1 parameter scan for shell tools) ——
     tool_guard_enabled: bool = True
@@ -1250,6 +1252,7 @@ class HarnessAgentConfig:
             "pii_enabled": self.pii_enabled,
             "pii_strategy": self.pii_strategy,
             "pii_surfaces": list(self.pii_surfaces),
+            "pii_detect_personal": self.pii_detect_personal,
             "tool_guard_enabled": self.tool_guard_enabled,
             "tool_guard_mode": self.tool_guard_mode,
             "tool_guard_rules_dir": _path_to_str(self.tool_guard_rules_dir)

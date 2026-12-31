@@ -6,7 +6,7 @@ from itertools import pairwise
 
 import pytest
 
-from octop_harness.middleware.pii import detect_pii
+from octop_harness.middleware.pii import detect_pii, make_pii_detector
 
 
 class TestDetectsKnownFormats:
@@ -213,3 +213,15 @@ def test_wider_api_key_assignment_remains_detected() -> None:
     value = "prefixprefixprefix-sk-abcdefghijklmnopqrstuv"
     matches = detect_pii(f"api_key={value}")
     assert any(m["type"] == "generic_api_key_assignment" and m["value"] == value for m in matches)
+
+
+def test_personal_info_can_be_disabled_independently_of_api_keys() -> None:
+    text = "phone: 13800138000; id: 11010519491231002X; key: sk-4b829b7b-b0aa-4064-8d53-18b0025594f2"
+    full_types = {m["type"] for m in detect_pii(text)}
+    assert {"cn_mobile_phone", "cn_resident_id", "openai"} <= full_types
+
+    keys_only = detect_pii(text, include_personal=False)
+    assert [m["type"] for m in keys_only] == ["openai"]
+
+    detector = make_pii_detector(include_personal=False)
+    assert [m["type"] for m in detector(text)] == ["openai"]

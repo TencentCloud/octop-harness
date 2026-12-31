@@ -80,6 +80,7 @@ class PiiPolicy:
         "output",
         "tool_results",
     )
+    detect_personal_info: bool = True
 
 
 @dataclass
@@ -179,6 +180,7 @@ def _pii_from_raw(pii_raw: dict[str, Any]) -> PiiPolicy:
         enabled=bool(pii_raw.get("enabled", True)),
         strategy=strategy,
         surfaces=surfaces or ("input", "output", "tool_results"),
+        detect_personal_info=bool(pii_raw.get("detect_personal_info", True)),
     )
 
 
@@ -235,6 +237,7 @@ class SecurityPolicy:
                 "enabled": self.pii.enabled,
                 "strategy": self.pii.strategy,
                 "surfaces": list(self.pii.surfaces),
+                "detect_personal_info": self.pii.detect_personal_info,
             },
             "skill_scan": {"mode": self.skill_scan.mode},
             "tool_guard": {
@@ -366,6 +369,7 @@ class SecurityPolicy:
             pii_enabled=self.pii.enabled,
             pii_strategy=self.pii.strategy,
             pii_surfaces=self.pii.surfaces,
+            pii_detect_personal=self.pii.detect_personal_info,
             tool_guard_enabled=self.tool_guard.enabled,
             tool_guard_mode=self.tool_guard.mode,
         )
