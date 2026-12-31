@@ -61,7 +61,7 @@ def middleware(service: Any, **kwargs: Any) -> MemoryMiddleware:
 
 def prepare(mw: MemoryMiddleware, messages: list[Any]) -> list[Any]:
     update = mw.before_model({"messages": messages}, None)
-    return add_messages(messages, update["messages"]) if update else messages
+    return add_messages(messages, update["messages"]) if update and "messages" in update else messages
 
 
 def send(mw: MemoryMiddleware, messages: list[Any], system: SystemMessage | None = None) -> ModelRequest:
