@@ -48,6 +48,17 @@ class TestBackendWorkspace:
         ws = BackendWorkspace(fs_backend, tmp_path)
         assert ws.resolve_path("/etc/passwd") == "/etc/passwd"
 
+    def test_windows_drive_absolute_path_passes_through(self, fs_backend: Any, tmp_path: Path) -> None:
+        ws = BackendWorkspace(fs_backend, tmp_path)
+        drive = "C:/Users/511/.octop/skill-packages/53NCMD/skills"
+        assert ws.resolve_path(drive) == drive
+        assert ws._backend_storage_key(drive) == drive
+        assert ws.skill_paths(extra=drive)[-1] == drive
+
+    def test_windows_drive_backslash_normalized(self, fs_backend: Any, tmp_path: Path) -> None:
+        ws = BackendWorkspace(fs_backend, tmp_path)
+        assert ws.resolve_path("C:\\Users\\511\\skills") == "C:/Users/511/skills"
+
     def test_tilde_expanded(self, fs_backend: Any, tmp_path: Path) -> None:
         ws = BackendWorkspace(fs_backend, tmp_path)
         expected = str((Path.home() / ".octop" / "test.md").resolve())
