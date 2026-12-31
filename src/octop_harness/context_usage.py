@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
@@ -43,12 +43,12 @@ _FILTERED_SEGMENT_KEYS = (
 pending_decision_saved: ContextVar[int] = ContextVar("octop_pending_decision_saved", default=0)
 
 
-# Han / kana / Hangul cost far more tokens per character than Latin text: BPE
-# vocabularies spend roughly one token per 1-2 CJK characters against ~4 Latin
-# characters. A flat len/4 under-counts a Chinese prompt by more than half.
-_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\uac00-\ud7af]")
+# Non-ASCII scripts (CJK, kana, Hangul, Cyrillic, Arabic, emoji, etc.) cost
+# far more tokens per character than ASCII/Latin text: BPE vocabularies spend
+# roughly one token per 1-1.5 non-ASCII characters against ~4 ASCII characters.
+# A flat len/4 under-counts Chinese prompts by ~3x.
 _LATIN_CHARS_PER_TOKEN = 4.0
-_CJK_CHARS_PER_TOKEN = 1.6
+_NON_ASCII_CHARS_PER_TOKEN = 1.4
 # Structured JSON (tool schemas, tool-call arguments) tokenizes denser than
 # prose — braces, quotes, colons and snake_case keys each split off.
 _JSON_CHARS_PER_TOKEN = 3.0
@@ -63,9 +63,11 @@ _MEDIA_BLOCK_TOKENS = 400
 def estimate_tokens(text: str) -> int:
     if not text:
         return 0
-    cjk = len(_CJK_RE.findall(text))
-    latin = len(text) - cjk
-    est = cjk / _CJK_CHARS_PER_TOKEN + latin / _LATIN_CHARS_PER_TOKEN
+    if text.isascii():
+        return max(1, round(len(text) / _LATIN_CHARS_PER_TOKEN))
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    non_ascii_chars = len(text) - ascii_chars
+    est = non_ascii_chars / _NON_ASCII_CHARS_PER_TOKEN + ascii_chars / _LATIN_CHARS_PER_TOKEN
     return max(1, round(est))
 
 
@@ -73,7 +75,7 @@ def estimate_json_tokens(text: str) -> int:
     """Token estimate for serialized JSON, which packs denser than prose."""
     if not text:
         return 0
-    return max(1, round(len(text) / _JSON_CHARS_PER_TOKEN))
+    return max(1, round(len(text) / _JSON_CHARS_PER_TOKEN), estimate_tokens(text))
 
 
 def content_tokens(content: Any) -> int:
@@ -150,6 +152,41 @@ def message_content_text(content: Any) -> str:
     return str(content or "")
 
 
+def _has_tool_use_block(content: Any) -> bool:
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(b, dict) and str(b.get("type") or "").lower() == "tool_use" for b in content)
+
+
+def _single_message_tokens(msg: Any) -> int:
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        tool_calls = msg.get("tool_calls")
+        tool_call_id = msg.get("tool_call_id")
+        name = msg.get("name")
+    else:
+        content = getattr(msg, "content", "")
+        tool_calls = getattr(msg, "tool_calls", None)
+        tool_call_id = getattr(msg, "tool_call_id", None)
+        name = getattr(msg, "name", None)
+    total = content_tokens(content) + _MESSAGE_FRAMING_TOKENS
+    if tool_calls and not _has_tool_use_block(content):
+        total += estimate_json_tokens(json.dumps(tool_calls, ensure_ascii=False, default=str))
+    if isinstance(tool_call_id, str) and tool_call_id:
+        total += estimate_tokens(tool_call_id)
+    if isinstance(name, str) and name:
+        total += estimate_tokens(name)
+    return total
+
+
+def estimate_messages_tokens(messages: Iterable[Any], *, tools: Iterable[Any] | None = None) -> int:
+    """Estimate tokens for a full prompt slice, including system messages and tools."""
+    total = sum(_single_message_tokens(msg) for msg in messages)
+    if tools:
+        total += sum(tool_schema_tokens(tool) for tool in tools)
+    return total
+
+
 def conversation_tokens_from_messages(messages: list[Any]) -> int:
     total = 0
     for msg in messages:
@@ -157,18 +194,12 @@ def conversation_tokens_from_messages(messages: list[Any]) -> int:
             role = str(msg.get("role") or msg.get("type") or "")
             if role == "system":
                 continue
-            total += content_tokens(msg.get("content")) + _MESSAGE_FRAMING_TOKENS
-            tool_calls = msg.get("tool_calls")
-            if tool_calls:
-                total += estimate_json_tokens(json.dumps(tool_calls, ensure_ascii=False, default=str))
+            total += _single_message_tokens(msg)
             continue
         role = str(getattr(msg, "type", "") or "")
         if role == "system":
             continue
-        total += content_tokens(getattr(msg, "content", "")) + _MESSAGE_FRAMING_TOKENS
-        tool_calls = getattr(msg, "tool_calls", None)
-        if tool_calls:
-            total += estimate_json_tokens(json.dumps(tool_calls, ensure_ascii=False, default=str))
+        total += _single_message_tokens(msg)
     return total
 
 

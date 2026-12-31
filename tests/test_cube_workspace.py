@@ -47,6 +47,18 @@ class FakeStorage:
         return [FileUploadResponse(path=path) for path, _ in files]
 
 
+class _SdkCommands:
+    """SDK ``sandbox.commands.run`` stand-in used when a handle is attached."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+
+    def run(self, command: str, timeout: int | None = None) -> SimpleNamespace:
+        del timeout
+        self.ran.append(command)
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+
 class FakeSandbox:
     """Minimal sandbox surface used by restore/archive."""
 
@@ -56,7 +68,7 @@ class FakeSandbox:
         self.files = dict(files or {})
         self.find_output = find_output
         self.written: list[tuple[str, bytes]] = []
-        self.commands: list[str] = []
+        self.commands = _SdkCommands()
 
     def kill(self) -> None:
         self.files.clear()
@@ -78,7 +90,7 @@ class FakeSandbox:
 
     def execute(self, command: str, *, timeout: int | None = None) -> SimpleNamespace:
         del timeout
-        self.commands.append(command)
+        self.commands.ran.append(command)
         return SimpleNamespace(output=self.find_output, exit_code=0)
 
 
@@ -89,7 +101,7 @@ def test_prefix_and_path_mapping() -> None:
     assert backup.storage_path("/notes/today.md") == "/cube-workspaces/u/a/notes/today.md"
     assert backup.sandbox_path("notes/today.md") == "/workspace/notes/today.md"
     assert default_workspace_prefix("u", "a", "agent") == "/cube-workspaces/u/a"
-    assert default_workspace_prefix("u", "a", "user") == "/cube-workspaces/u/_shared"
+    assert default_workspace_prefix("u", "a", "user") == "/cube-workspaces/u/a"
 
 
 def test_restore_only_takes_its_own_prefix() -> None:
@@ -165,6 +177,36 @@ def test_backup_is_wired_into_a_managed_sandbox(monkeypatch: pytest.MonkeyPatch)
     assert captured["prefix"] == "/cube-workspaces/alice/bot-1"
     assert captured["sandbox_dir"] == "/workspace"
     assert remote._workspace_backup.prefix == "/cube-workspaces/alice/bot-1"
+
+
+def test_user_scope_backup_uses_per_expert_guest_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_from_spec(spec: dict[str, Any], **kwargs: Any) -> CubeWorkspaceBackup:
+        captured.update(spec=spec, **kwargs)
+        return CubeWorkspaceBackup(
+            storage=FakeStorage(),
+            prefix=kwargs["prefix"],
+            sandbox_dir=kwargs["sandbox_dir"],
+        )
+
+    monkeypatch.setattr(module, "workspace_backup_from_spec", fake_from_spec)
+    remote = resolve_backend(
+        {
+            "type": "cubesandbox",
+            "sandbox": FakeSandbox(),
+            "octop_user": "alice",
+            "octop_agent": "bot-1",
+            "octop_scope": "user",
+            "workspace_backup": {"type": "cos", "bucket": "artifacts"},
+        },
+        workspace_dir="/home/octop/agents/bot-1",
+    )
+
+    assert isinstance(remote, CubeSandbox)
+    assert remote.sandbox_workspace_dir == "/home/octop/agents/bot-1"
+    assert captured["prefix"] == "/cube-workspaces/alice/bot-1"
+    assert captured["sandbox_dir"] == "/home/octop/agents/bot-1"
 
 
 def test_backup_options_reject_incomplete_specs() -> None:

@@ -394,6 +394,21 @@ class TestIntervalExtract:
 
 
 class TestRecallInjectScope:
+    @pytest.mark.parametrize("caption", ["比较截图", ""])
+    def test_multimodal_turn_queries_only_user_text(self, service: _SpyService, caption: str) -> None:
+        from langchain_core.messages import HumanMessage
+
+        image = {"type": "image_url", "image_url": {"url": "workspace://inbound/screenshot.png"}}
+        blocks = ([{"type": "text", "text": caption}] if caption else []) + [image]
+        message = HumanMessage(content=blocks)
+        mw = MemoryMiddleware(service=service, jsonl_enabled=False)  # type: ignore[arg-type]
+        update = mw.before_model({"messages": [message]}, _make_runtime())
+        assert update is not None
+        request = MagicMock(messages=update["messages"])
+        mw.wrap_model_call(request, MagicMock())
+        assert request.override.call_args.kwargs["messages"][-1].content == blocks
+        assert [call["query"] for call in service.recall_calls] == ([caption] if caption else [])
+
     def test_inject_forwards_session_and_thread(self, service: _SpyService) -> None:
         from langchain_core.messages import HumanMessage
 

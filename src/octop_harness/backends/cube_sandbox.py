@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import hashlib
 import importlib
+import ipaddress
 import json
 import os
 import shlex
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import PurePosixPath
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from deepagents.backends.protocol import (
     FILE_NOT_FOUND,
@@ -25,6 +30,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 
 from octop_harness.backends.utils import (
+    guest_workspace_dir,
     sandbox_read_bytes_range,
     sandbox_read_text_bounded,
     sandbox_stat_file,
@@ -43,6 +49,22 @@ def _load_sdk(preferred: str | None) -> Any:
     raise ImportError("Install octop-harness[cubesandbox] or octop-harness[cubesandbox-native].")
 
 
+def _proxy_ip_from_url(url: str | None) -> str | None:
+    """Return an IP that can bypass ``*.cube.app`` DNS for *url*, if any."""
+    if not url:
+        return None
+    host = urlsplit(url.strip()).hostname
+    if not host:
+        return None
+    if host == "localhost":
+        return "127.0.0.1"
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    return host
+
+
 def _virtual_path(path: str) -> PurePosixPath:
     parsed = PurePosixPath(path)
     if parsed.anchor != "/" or ".." in parsed.parts or "\x00" in path or "\\" in path:
@@ -59,6 +81,13 @@ class CubeSandbox(BaseSandbox):
 
     The native SDK takes precedence when installed. Each backend receives its
     own connection settings. Closing the backend releases the local handle.
+
+    Agent files live under :attr:`sandbox_workspace_dir`. Pass the same
+    ``workspace_dir`` used by local backends so each expert keeps an independent
+    guest tree; omitted values fall back to ``/workspace``. The directory is
+    created when the sandbox is attached. Virtual paths such as
+    ``/inbound/note.txt`` are written there, and ``execute`` uses that directory
+    as its working directory. Object-storage backup archives the same tree.
     """
 
     sandbox_fs = True
@@ -80,8 +109,10 @@ class CubeSandbox(BaseSandbox):
         octop_agent: str | None = None,
         octop_scope: str = "agent",
         lock_dsn: str | None = None,
+        sandbox_id: str | None = None,
         restore_workspace: Callable[[CubeSandbox], None] | None = None,
         workspace_backup: Any | None = None,
+        workspace_dir: str | None = None,
         reuse_only: bool = False,
     ) -> None:
         if timeout <= 0 or command_timeout <= 0:
@@ -92,6 +123,7 @@ class CubeSandbox(BaseSandbox):
             raise ValueError("octop_scope must be 'agent' or 'user'")
         if bool(octop_user) != bool(octop_agent):
             raise ValueError("octop_user and octop_agent must be configured together")
+        self._guest_workspace = guest_workspace_dir(workspace_dir=workspace_dir)
         if workspace_backup is not None:
             if restore_workspace is not None:
                 raise ValueError("Pass either restore_workspace or workspace_backup, not both")
@@ -104,11 +136,12 @@ class CubeSandbox(BaseSandbox):
             self._attach(sandbox)
         elif octop_user and octop_agent:
             metadata = {"octop_user": octop_user, "octop_agent": octop_agent, "octop_scope": octop_scope}
-            self._attach_managed(template, timeout, metadata, lock_dsn, restore_workspace, reuse_only)
+            bound_id = str(sandbox_id).strip() if sandbox_id else None
+            self._attach_managed(template, timeout, metadata, lock_dsn, restore_workspace, reuse_only, bound_id)
         else:
-            if restore_workspace is not None or reuse_only:
-                raise ValueError("Workspace restoration and reuse require managed sandbox metadata")
-            self._attach(self._create(template, timeout, None))
+            if restore_workspace is not None or reuse_only or sandbox_id:
+                raise ValueError("Workspace restoration, reuse, and sandbox_id require managed sandbox metadata")
+            self._attach_created(self._create(template, timeout, None))
 
     def _connection_options(
         self,
@@ -124,8 +157,14 @@ class CubeSandbox(BaseSandbox):
         connection = {name: value for name, value in options.items() if value is not None}
         if self._sdk.__name__ == "cubesandbox":
             # The native SDK documents CUBE_PROXY_NODE_IP; honour it so a host
-            # reached over a tunnel needs no per-agent spec keys.
-            proxy_node_ip = proxy_node_ip or os.environ.get("CUBE_PROXY_NODE_IP")
+            # reached over a tunnel needs no per-agent spec keys. When the API
+            # URL is already an IP, reuse it so *.cube.app does not need DNS.
+            proxy_node_ip = (
+                proxy_node_ip
+                or os.environ.get("CUBE_PROXY_NODE_IP")
+                or _proxy_ip_from_url(os.environ.get("E2B_SANDBOX_URL"))
+                or _proxy_ip_from_url(endpoint)
+            )
             if sandbox_domain is not None:
                 connection["sandbox_domain"] = sandbox_domain
             if proxy_node_ip is not None:
@@ -147,21 +186,22 @@ class CubeSandbox(BaseSandbox):
         lock_dsn: str | None,
         restore_workspace: Callable[[CubeSandbox], None] | None,
         reuse_only: bool,
+        sandbox_id: str | None,
     ) -> None:
-        dsn = lock_dsn or os.environ.get("OCTOP_CUBESANDBOX_LOCK_DSN")
-        if not dsn:
-            raise ValueError("Managed CubeSandbox requires OCTOP_CUBESANDBOX_LOCK_DSN or lock_dsn")
+        dsn = (lock_dsn or os.environ.get("OCTOP_CUBESANDBOX_LOCK_DSN") or "").strip() or None
         identity = dict(metadata)
         if metadata["octop_scope"] == "user":
             del identity["octop_agent"]
-        with _creation_lock(dsn, identity):
-            sandbox = self._connect_existing(identity)
+        with _managed_lock(dsn, identity):
+            sandbox = self._connect_bound(sandbox_id, identity) if sandbox_id else None
+            if sandbox is None:
+                sandbox = self._connect_existing(identity)
             if sandbox is not None:
                 self._attach(sandbox)
                 return
             if reuse_only:
                 raise CubeSandboxMissingError("No CubeSandbox exists for this Octop workspace")
-            self._attach(self._create(template, timeout, metadata))
+            self._attach_created(self._create(template, timeout, metadata))
             if restore_workspace is not None:
                 try:
                     restore_workspace(self)
@@ -173,6 +213,29 @@ class CubeSandbox(BaseSandbox):
         self._sandbox: Any = sandbox
         self._id = str(sandbox.sandbox_id)
         self._kill = sandbox.kill
+        self._ensure_workspace_dir()
+
+    def _attach_created(self, sandbox: Any) -> None:
+        """Attach a sandbox this process just created, and kill it if attach fails."""
+        try:
+            self._attach(sandbox)
+        except Exception:
+            killer = getattr(sandbox, "kill", None)
+            if callable(killer):
+                with contextlib.suppress(Exception):
+                    killer()
+            closer = getattr(sandbox, "close", None)
+            if callable(closer):
+                with contextlib.suppress(Exception):
+                    closer()
+            raise
+
+    def _ensure_workspace_dir(self) -> None:
+        """Create the guest workspace directory. Does not depend on it already existing."""
+        root = shlex.quote(self.sandbox_workspace_dir)
+        result = self._run(f"mkdir -p -- {root}")
+        if result.exit_code != 0:
+            raise OSError(result.output or f"failed to create {self.sandbox_workspace_dir}")
 
     def _create(self, template: str | None, timeout: int, metadata: dict[str, str] | None) -> Any:
         assert self._sdk is not None
@@ -183,6 +246,33 @@ class CubeSandbox(BaseSandbox):
             lifecycle={"on_timeout": "pause", "auto_resume": True},
             **self._connection,
         )
+
+    def _connect_bound(self, sandbox_id: str, identity: dict[str, str]) -> Any:
+        """Reconnect by persisted ID and reject a sandbox that belongs to someone else."""
+        assert self._sdk is not None
+        try:
+            sandbox = self._sdk.Sandbox.connect(sandbox_id, **self._connection)
+        except Exception as exc:
+            if not self._sdk_error(exc, "SandboxNotFoundError", "SandboxNotFoundException"):
+                raise
+            return None
+        metadata = self._sandbox_metadata(sandbox)
+        if metadata and not all(metadata.get(key) == value for key, value in identity.items()):
+            closer = getattr(sandbox, "close", None)
+            if callable(closer):
+                closer()
+            raise RuntimeError("CubeSandbox id does not match this Octop workspace")
+        return sandbox
+
+    def _sandbox_metadata(self, sandbox: Any) -> dict[str, str]:
+        getter = getattr(sandbox, "get_info", None)
+        if not callable(getter):
+            return {}
+        info = getter()
+        raw = info.get("metadata") if isinstance(info, dict) else getattr(info, "metadata", None)
+        if not isinstance(raw, dict):
+            return {}
+        return {str(key): str(value) for key, value in raw.items()}
 
     def _connect_existing(self, identity: dict[str, str]) -> Any:
         assert self._sdk is not None
@@ -218,7 +308,7 @@ class CubeSandbox(BaseSandbox):
     @property
     def sandbox_workspace_dir(self) -> str:
         """Return the persistent workspace path inside the guest."""
-        return self._workspace_backup.sandbox_dir if self._workspace_backup is not None else "/workspace"
+        return self._workspace_backup.sandbox_dir if self._workspace_backup is not None else self._guest_workspace
 
     @property
     def id(self) -> str:
@@ -238,7 +328,12 @@ class CubeSandbox(BaseSandbox):
         )
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        """Run a shell command and preserve its exit status and output."""
+        """Run a shell command in the guest workspace and preserve its status."""
+        root = shlex.quote(self.sandbox_workspace_dir)
+        return self._run(f"cd -- {root} || exit $?\n{command}", timeout=timeout)
+
+    def _run(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        """Run a command without changing the working directory."""
         seconds = self._command_timeout if timeout is None else timeout
         try:
             result = self._handle().commands.run(command, timeout=seconds)
@@ -259,7 +354,7 @@ class CubeSandbox(BaseSandbox):
     def stat_file(self, path: str) -> dict[str, Any] | None:
         """Probe exact byte size, directory flag, and mtime inside the sandbox."""
         try:
-            target = str(_virtual_path(path))
+            target = self._map_path(path)
         except ValueError:
             return None
         return sandbox_stat_file(self, target)
@@ -270,7 +365,7 @@ class CubeSandbox(BaseSandbox):
     def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
         """Read at most *max_bytes* bytes starting at *offset* from a sandbox file."""
         try:
-            target = str(_virtual_path(path))
+            target = self._map_path(path)
         except ValueError:
             return None
         return sandbox_read_bytes_range(self, target, offset=offset, max_bytes=max_bytes)
@@ -281,7 +376,7 @@ class CubeSandbox(BaseSandbox):
     def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
         """Read up to *limit* UTF-8 characters from a sandbox file without full-file loads."""
         try:
-            target = str(_virtual_path(path))
+            target = self._map_path(path)
         except ValueError:
             return None
         return sandbox_read_text_bounded(self, target, limit=limit)
@@ -290,25 +385,26 @@ class CubeSandbox(BaseSandbox):
         return await asyncio.to_thread(lambda: self.read_text_bounded(path, limit=limit))
 
     def mkdir_path(self, path: str) -> None:
-        """Create a directory and any missing parents."""
-        self._run_file_command(f"mkdir -p -- {shlex.quote(str(_virtual_path(path)))}")
+        """Create a directory and any missing parents inside the workspace."""
+        target = self._map_path(path)
+        self._run_file_command(f"mkdir -p -- {shlex.quote(target)}")
 
     def move_path(self, src: str, dest: str) -> None:
-        """Move a file or directory and create missing destination parents."""
-        source, target = _virtual_path(src), _virtual_path(dest)
-        if source == PurePosixPath("/") or target == PurePosixPath("/"):
-            raise ValueError("Cannot move the sandbox root")
+        """Move a file or directory inside the workspace and create missing parents."""
+        source, target = self._map_path(src), self._map_path(dest)
+        if self.sandbox_workspace_dir in {source, target}:
+            raise ValueError("Cannot move the sandbox workspace root")
         self._run_file_command(
-            f"mkdir -p -- {shlex.quote(str(target.parent))} && "
-            f"mv -- {shlex.quote(str(source))} {shlex.quote(str(target))}"
+            f"mkdir -p -- {shlex.quote(str(PurePosixPath(target).parent))} && "
+            f"mv -- {shlex.quote(source)} {shlex.quote(target)}"
         )
 
     def delete_path(self, path: str) -> None:
-        """Remove a file or directory tree."""
-        target = _virtual_path(path)
-        if target == PurePosixPath("/"):
-            raise ValueError("Cannot delete the sandbox root")
-        self._run_file_command(f"rm -rf -- {shlex.quote(str(target))}")
+        """Remove a file or directory tree inside the workspace."""
+        target = self._map_path(path)
+        if target == self.sandbox_workspace_dir:
+            raise ValueError("Cannot delete the sandbox workspace root")
+        self._run_file_command(f"rm -rf -- {shlex.quote(target)}")
 
     def _run_file_command(self, command: str) -> None:
         result = self.execute(command)
@@ -321,7 +417,7 @@ class CubeSandbox(BaseSandbox):
         responses = []
         for path, content in files:
             try:
-                target = _virtual_path(path)
+                target = PurePosixPath(self._map_path(path))
             except ValueError:
                 responses.append(FileUploadResponse(path=path, error=INVALID_PATH))
                 continue
@@ -340,7 +436,7 @@ class CubeSandbox(BaseSandbox):
         responses = []
         for path in paths:
             try:
-                target = _virtual_path(path)
+                target = PurePosixPath(self._map_path(path))
             except ValueError:
                 responses.append(FileDownloadResponse(path=path, content=None, error=INVALID_PATH))
                 continue
@@ -376,6 +472,176 @@ class CubeSandbox(BaseSandbox):
             return FILE_NOT_FOUND
         return message or type(exc).__name__
 
+    def _map_path(self, path: str) -> str:
+        """Map an agent path onto the guest workspace directory.
+
+        ``/inbound/a.txt`` and ``inbound/a.txt`` both become
+        ``{workspace}/inbound/a.txt``. A path that is already under the workspace
+        stays there. ``..``, NUL, and backslash are rejected.
+        """
+        root = self.sandbox_workspace_dir
+        if "\x00" in path or "\\" in path:
+            raise ValueError(f"Invalid sandbox path: {path!r}")
+        raw = path.strip()
+        if not raw or raw in {".", "./", "/"}:
+            return root
+        if ".." in PurePosixPath(raw).parts:
+            raise ValueError(f"Invalid sandbox path: {path!r}")
+        if raw == root or raw.startswith(root + "/"):
+            return str(_virtual_path(raw))
+        if raw.startswith("/"):
+            guest = _virtual_path(raw)
+            if guest == PurePosixPath("/"):
+                return root
+            return f"{root}{guest}"
+        relative = raw
+        while relative.startswith("./"):
+            relative = relative.removeprefix("./")
+        if not relative or relative == ".":
+            return root
+        return str(_virtual_path(f"{root}/{relative}"))
+
+    def _to_virtual_path(self, container_or_any: str) -> str:
+        """``{workspace}/foo`` → ``/foo`` for BackendWorkspace listings."""
+        root = self.sandbox_workspace_dir
+        raw = (container_or_any or "").strip().replace("\\", "/")
+        if not raw or raw in {".", "./"}:
+            return "/"
+        if raw.startswith("/"):
+            normalized = raw
+        else:
+            relative = raw
+            while relative.startswith("./"):
+                relative = relative.removeprefix("./")
+            if not relative or relative == ".":
+                return "/"
+            normalized = f"{root}/{relative}"
+        try:
+            normalized = str(_virtual_path(normalized))
+        except ValueError:
+            return raw if raw.startswith("/") else "/"
+        if normalized == root:
+            return "/"
+        prefix = root + "/"
+        if normalized.startswith(prefix):
+            return f"/{normalized[len(prefix) :]}"
+        return raw if raw.startswith("/") else "/"
+
+    def _rewrite_entry_path(self, entry: Any) -> Any:
+        if isinstance(entry, dict):
+            listed = entry.get("path")
+            if listed is None:
+                return entry
+            return {**entry, "path": self._to_virtual_path(str(listed))}
+        listed = getattr(entry, "path", None)
+        if listed is None:
+            return entry
+        virtual = self._to_virtual_path(str(listed))
+        if (
+            dataclasses.is_dataclass(entry)
+            and not isinstance(entry, type)
+            and any(field.name == "path" and field.init for field in dataclasses.fields(entry))
+        ):
+            return dataclasses.replace(entry, path=virtual)
+        replace = getattr(entry, "_replace", None)
+        if isinstance(entry, tuple) and hasattr(entry, "_fields") and "path" in entry._fields and callable(replace):
+            return replace(path=virtual)
+        entry.path = virtual
+        return entry
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> Any:
+        return super().read(self._map_path(file_path), offset=offset, limit=limit)
+
+    def write(self, file_path: str, content: str) -> Any:
+        return super().write(self._map_path(file_path), content)
+
+    def edit(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> Any:
+        return super().edit(self._map_path(file_path), old_string, new_string, replace_all=replace_all)
+
+    def delete(self, file_path: str) -> Any:
+        return super().delete(self._map_path(file_path))
+
+    def ls(self, path: str) -> Any:
+        from deepagents.backends.protocol import LsResult
+
+        result = super().ls(self._map_path(path))
+        entries = getattr(result, "entries", None)
+        rewritten = None if entries is None else [self._rewrite_entry_path(e) for e in entries]
+        return LsResult(error=getattr(result, "error", None), entries=rewritten)
+
+    def glob(self, pattern: str, path: str | None = None) -> Any:
+        from deepagents.backends.protocol import GlobResult
+
+        result = super().glob(pattern, self._map_path(path if path is not None else "/"))
+        matches = getattr(result, "matches", None)
+        rewritten = None if matches is None else [self._rewrite_entry_path(e) for e in matches]
+        return GlobResult(
+            error=getattr(result, "error", None),
+            matches=rewritten,
+            truncated=bool(getattr(result, "truncated", False)),
+            truncation_reason=getattr(result, "truncation_reason", None),
+        )
+
+    def grep(
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+    ) -> Any:
+        from deepagents.backends.protocol import GrepResult
+
+        mapped = self._map_path(path) if path is not None else self.sandbox_workspace_dir
+        result = super().grep(pattern, path=mapped, glob=glob, max_count=max_count)
+        matches = getattr(result, "matches", None)
+        rewritten = None if matches is None else [self._rewrite_entry_path(e) for e in matches]
+        return GrepResult(
+            error=getattr(result, "error", None),
+            matches=rewritten,
+            truncated=bool(getattr(result, "truncated", False)),
+        )
+
+    async def als(self, path: str) -> Any:
+        return await asyncio.to_thread(self.ls, path)
+
+    async def aglob(self, pattern: str, path: str | None = None) -> Any:
+        return await asyncio.to_thread(self.glob, pattern, path if path is not None else "/")
+
+    async def agrep(
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+    ) -> Any:
+        return await asyncio.to_thread(self.grep, pattern, path, glob, max_count=max_count)
+
+    async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> Any:
+        return await asyncio.to_thread(self.read, file_path, offset, limit)
+
+    async def awrite(self, file_path: str, content: str) -> Any:
+        return await asyncio.to_thread(self.write, file_path, content)
+
+    async def aedit(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> Any:
+        return await asyncio.to_thread(self.edit, file_path, old_string, new_string, replace_all)
+
+    async def adelete(self, file_path: str) -> Any:
+        return await asyncio.to_thread(self.delete, file_path)
+
     def close(self) -> None:
         """Release the local SDK handle and leave the remote sandbox alive."""
         sandbox, self._sandbox = self._sandbox, None
@@ -409,6 +675,33 @@ class CubeSandbox(BaseSandbox):
         return int(self._workspace_backup.archive(self))
 
 
+_CREATION_LOCKS_GUARD = threading.Lock()
+_CREATION_LOCKS: dict[tuple[tuple[str, str], ...], threading.Lock] = {}
+
+
+@contextmanager
+def _process_creation_lock(identity: dict[str, str]) -> Iterator[None]:
+    """Serialize managed lookup and creation within this process."""
+    key = tuple(sorted((str(k), str(v)) for k, v in identity.items()))
+    with _CREATION_LOCKS_GUARD:
+        lock = _CREATION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CREATION_LOCKS[key] = lock
+    with lock:
+        yield
+
+
+@contextmanager
+def _managed_lock(dsn: str | None, identity: dict[str, str]) -> Iterator[None]:
+    if dsn:
+        with _creation_lock(dsn, identity):
+            yield
+        return
+    with _process_creation_lock(identity):
+        yield
+
+
 @contextmanager
 def _creation_lock(dsn: str, identity: dict[str, str]) -> Iterator[None]:
     """Serialize discovery and creation across harness processes."""
@@ -432,4 +725,23 @@ def _native_timeout(exc: Exception) -> bool:
     return isinstance(exc, httpx.TimeoutException)
 
 
-__all__ = ["CubeSandbox", "CubeSandboxMissingError"]
+def destroy_cube_sandbox(spec: dict[str, Any]) -> bool:
+    """Reconnect to a managed CubeSandbox and destroy it.
+
+    Returns ``True`` when an existing sandbox was found and destroyed, or
+    ``False`` when no matching sandbox exists.
+    """
+    kwargs = {key: value for key, value in spec.items() if key != "type"}
+    kwargs["reuse_only"] = True
+    try:
+        sandbox = CubeSandbox(**kwargs)
+    except CubeSandboxMissingError:
+        return False
+    try:
+        sandbox.destroy()
+    finally:
+        sandbox.close()
+    return True
+
+
+__all__ = ["CubeSandbox", "CubeSandboxMissingError", "destroy_cube_sandbox"]

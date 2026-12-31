@@ -48,7 +48,7 @@ else:
 
 ProtocolName = Literal["openai", "anthropic", "bedrock"]
 InputModality = Literal["text", "image", "audio", "video"]
-MediaProviderName = Literal["volcengine", "dashscope", "minimax", "tencent-tokenhub"]
+MediaProviderName = Literal["volcengine", "dashscope", "minimax", "tencent-tokenhub", "openai-compatible"]
 
 DEFAULT_CONFIG_FILENAME = "octop-harness.json"
 
@@ -81,6 +81,13 @@ _MEDIA_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str, str, str]] = {
         "hy-video-v1.5",
         "hy-3d-3.6",
     ),
+    "openai-compatible": (
+        "",
+        "https://api.openai.com/v1",
+        "gpt-image-1",
+        "",
+        "",
+    ),
 }
 
 
@@ -91,6 +98,11 @@ class MediaProviderConfig:
     The instance ``id`` is a routing key, while ``provider`` selects the
     built-in protocol adapter. Multiple instances may therefore use the same
     adapter with different credentials, endpoints, or model versions.
+
+    Note: ``provider="openai-compatible"`` does not bundle a default
+    ``video_model`` while ``video_enabled`` defaults to ``True``. Callers
+    constructing this dataclass directly should either set ``video_model``
+    explicitly or pass ``video_enabled=False``.
     """
 
     id: str
@@ -130,6 +142,10 @@ class MediaProviderConfig:
             raise ValueError(f"MediaProviderConfig({self.id}).base_url must be an HTTP(S) URL")
         if self.enabled and not self.image_enabled and not self.video_enabled and not self.three_d_enabled:
             raise ValueError(f"MediaProviderConfig({self.id}) must enable image, video, or 3D generation")
+        if self.enabled and self.image_enabled and not self.image_model:
+            raise ValueError(f"MediaProviderConfig({self.id}).image_model is required when image generation is enabled")
+        if self.enabled and self.video_enabled and not self.video_model:
+            raise ValueError(f"MediaProviderConfig({self.id}).video_model is required when video generation is enabled")
         if self.enabled and self.three_d_enabled and not self.three_d_model:
             raise ValueError(f"MediaProviderConfig({self.id}).three_d_model is required when 3D generation is enabled")
         if self.request_timeout_seconds <= 0:
@@ -139,12 +155,18 @@ class MediaProviderConfig:
         if self.video_timeout_seconds <= 0:
             raise ValueError(f"MediaProviderConfig({self.id}).video_timeout_seconds must be positive")
 
+    @property
+    def requires_api_key(self) -> bool:
+        """Return whether this provider requires an API key to invoke."""
+        return self.provider != "openai-compatible"
+
     def resolve_api_key(self) -> str:
         """Return the injected credential, falling back to ``api_key_env``."""
         import os
 
-        key = self.api_key or os.environ.get(self.api_key_env, "")
-        if not key:
+        env_key = os.environ.get(self.api_key_env, "") if self.api_key_env else ""
+        key = self.api_key or env_key
+        if not key and self.requires_api_key:
             raise ValueError(f"Media generation requires api_key or environment variable {self.api_key_env!r}")
         return key
 
@@ -152,7 +174,12 @@ class MediaProviderConfig:
         """Return whether a credential is available without exposing it."""
         import os
 
-        return bool(self.api_key or os.environ.get(self.api_key_env, ""))
+        env_key = os.environ.get(self.api_key_env, "") if self.api_key_env else ""
+        return bool(self.api_key or env_key)
+
+    def is_credential_ready(self) -> bool:
+        """Return whether this provider can be invoked (key present or optional)."""
+        return not self.requires_api_key or self.has_api_key()
 
     def to_dict(self) -> dict[str, Any]:
         """Return declarative provider settings without runtime credentials."""
@@ -225,7 +252,7 @@ class MediaGenerationConfig:
                 self.video_model = provider_defaults[3]
             if self.three_d_model == volcengine_defaults[4]:
                 self.three_d_model = provider_defaults[4]
-        if not self.api_key_env:
+        if not self.api_key_env and self.provider != "openai-compatible":
             raise ValueError("MediaGenerationConfig.api_key_env is required")
         if not self.base_url.startswith(("https://", "http://")):
             raise ValueError("MediaGenerationConfig.base_url must be an HTTP(S) URL")
@@ -326,8 +353,9 @@ class MediaGenerationConfig:
         """Return the injected credential, falling back to ``api_key_env``."""
         import os
 
-        key = self.api_key or os.environ.get(self.api_key_env, "")
-        if not key:
+        env_key = os.environ.get(self.api_key_env, "") if self.api_key_env else ""
+        key = self.api_key or env_key
+        if not key and self.provider != "openai-compatible":
             raise ValueError(f"Media generation requires api_key or environment variable {self.api_key_env!r}")
         return key
 
@@ -335,17 +363,27 @@ class MediaGenerationConfig:
         """Return whether a credential is currently available without exposing it."""
         return any(item.enabled and item.has_api_key() for item in self.configured_providers())
 
+    def has_ready_provider(self) -> bool:
+        """Return whether at least one enabled provider is ready to invoke."""
+        return any(item.enabled and item.is_credential_ready() for item in self.configured_providers())
+
     def has_image_provider(self) -> bool:
         """Return whether a usable image route is configured."""
-        return any(item.enabled and item.image_enabled and item.has_api_key() for item in self.configured_providers())
+        return any(
+            item.enabled and item.image_enabled and item.is_credential_ready() for item in self.configured_providers()
+        )
 
     def has_video_provider(self) -> bool:
         """Return whether a usable video route is configured."""
-        return any(item.enabled and item.video_enabled and item.has_api_key() for item in self.configured_providers())
+        return any(
+            item.enabled and item.video_enabled and item.is_credential_ready() for item in self.configured_providers()
+        )
 
     def has_three_d_provider(self) -> bool:
         """Return whether a usable 3D route is configured."""
-        return any(item.enabled and item.three_d_enabled and item.has_api_key() for item in self.configured_providers())
+        return any(
+            item.enabled and item.three_d_enabled and item.is_credential_ready() for item in self.configured_providers()
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MediaGenerationConfig:
@@ -504,6 +542,28 @@ def _optional_session_header(raw: Any) -> str | None:
     return header or None
 
 
+def _normalize_unsupported_params(raw: Any) -> tuple[str, ...]:
+    """Return unique request-field names, preserving the caller's order."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: tuple[Any, ...] | list[Any] = (raw,)
+    elif isinstance(raw, list | tuple):
+        items = raw
+    else:
+        raise ValueError("unsupported_params must be a sequence of parameter names")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"unsupported_params contains an invalid name: {item!r}")
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
+
+
 @dataclass
 class ProviderConfig:
     """Connection info for an LLM provider plus its catalog of models."""
@@ -524,6 +584,23 @@ class ProviderConfig:
     # most OpenAI-compatible vendors omit usage from streams without it.
     # Disable for relays that reject the ``stream_options`` field.
     stream_usage: bool = True
+    # openai protocol only. Requests use the Responses API as a stateless
+    # stream: ``store`` is false, ``previous_response_id`` is omitted, and the
+    # call always streams. The leading system message becomes ``instructions``;
+    # later system roles are sent as ``developer``. Encrypted reasoning is
+    # included so it can be replayed without server-side response state.
+    # Chat Completions fallback is not used. Which parameters the endpoint
+    # rejects is ``unsupported_params``, not part of this flag.
+    stateless_responses: bool = False
+    # openai protocol only. Request fields, including the same names inside
+    # ``extra_body``, that this endpoint rejects. Hosts name them; harness
+    # does not infer an endpoint or a credential type from the list.
+    unsupported_params: tuple[str, ...] = ()
+    # Optional per-request credential source. When set, the OpenAI client calls
+    # it before each request instead of reusing ``api_key``, so hosts can renew
+    # short-lived credentials without rebuilding agents. ``api_key`` stays
+    # required as the initial credential. Not serialized.
+    api_key_provider: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -534,6 +611,11 @@ class ProviderConfig:
             raise ValueError("ProviderConfig.api_key is required")
         if self.protocol not in ("openai", "anthropic", "bedrock"):
             raise ValueError(f"Unsupported provider protocol: {self.protocol!r}")
+        if not isinstance(self.stateless_responses, bool):
+            raise ValueError("stateless_responses must be a bool")
+        self.unsupported_params = _normalize_unsupported_params(self.unsupported_params)
+        if self.protocol != "openai" and (self.stateless_responses or self.unsupported_params):
+            raise ValueError("stateless_responses and unsupported_params require protocol='openai'")
         if self.protocol == "bedrock" and any(model.native_tool_search for model in self.models):
             raise ValueError("native_tool_search is only supported for openai and anthropic protocols")
         if self.session_header is not None:
@@ -575,6 +657,8 @@ class ProviderConfig:
             "session_header": self.session_header,
             "models": [m.to_dict() for m in self.models],
             "stream_usage": self.stream_usage,
+            "stateless_responses": self.stateless_responses,
+            "unsupported_params": list(self.unsupported_params),
         }
 
     @classmethod
@@ -590,6 +674,8 @@ class ProviderConfig:
             session_header=_optional_session_header(data.get("session_header")),
             models=[ModelConfig.from_dict(m) for m in data.get("models") or []],
             stream_usage=bool(data.get("stream_usage", True)),
+            stateless_responses=bool(data.get("stateless_responses", False)),
+            unsupported_params=_normalize_unsupported_params(data.get("unsupported_params")),
         )
 
 
@@ -777,9 +863,9 @@ class HarnessAgentConfig:
     media_offload_min_bytes: int = 4 * 1024  # skip blocks below this size
     media_offload_dir: str = ".media-cache"  # root-relative fragment or complete storage path
 
-    # Automatic conversation compaction. ``None`` keeps deepagents' defaults
-    # (85% of the context window to trigger, 10% kept, when the model profile
-    # exposes ``max_input_tokens``). ``summarization_enabled=False`` turns off
+    # Automatic conversation compaction. ``None`` uses the harness default:
+    # trigger at 80% of the window or 200k tokens, whichever comes first, and
+    # keep the smaller of 10% and 15k tokens. ``summarization_enabled=False`` turns off
     # that trigger and tool-argument truncation. The middleware stays installed
     # so ``/compact`` and a real context-window overflow can still summarize,
     # and an earlier summary stays applied on later turns.
@@ -804,6 +890,8 @@ class HarnessAgentConfig:
     # —— i18n ——
     language: Literal["en", "zh"] = "zh"
     default_timezone: str | None = None
+    # Include the local turn start time only in outgoing chat requests.
+    inject_current_time: bool = True
 
     # —— Optional web-search builtin tools ——
     # Auto by default: every provider whose required env vars are set is
@@ -955,6 +1043,8 @@ class HarnessAgentConfig:
                 seen_ids.add(p.id)
         if self.session_log_max_bytes <= 0:
             raise ValueError("session_log_max_bytes must be positive")
+        if not isinstance(self.inject_current_time, bool):
+            raise ValueError("inject_current_time must be a boolean")
 
         if self.memory_aux_max_tokens is not None and self.memory_aux_max_tokens < 1:
             raise ValueError(f"memory_aux_max_tokens must be >= 1, got {self.memory_aux_max_tokens!r}")
@@ -1225,6 +1315,7 @@ class HarnessAgentConfig:
             "debug": self.debug,
             "language": self.language,
             "default_timezone": self.default_timezone,
+            "inject_current_time": self.inject_current_time,
             "decision": self.decision.to_dict() if self.decision is not None else None,
         }
         # Backend: serialize only if it's a string or dict spec; live instances skipped.

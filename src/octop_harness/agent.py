@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import threading
 import time
 import uuid
@@ -17,6 +18,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, cast
 
 import deepagents
+from deepagents.backends import CompositeBackend
 from deepagents.middleware.memory import MemoryMiddleware as DeepAgentsMemoryMiddleware
 from langchain.agents.middleware import PIIMiddleware
 
@@ -25,7 +27,7 @@ from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
 from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES, BackendWorkspace
 from octop_harness.builtin.tools import browser_use, web_fetch
 from octop_harness.builtin.tools.ask_user import ASK_USER_TOOL_NAME, ask_user_question
-from octop_harness.builtin.tools.current_time import CurrentTimeTool
+from octop_harness.builtin.tools.current_time import CurrentTimeTool, turn_time_reference
 from octop_harness.builtin.tools.desktop_screenshot import build_desktop_screenshot_tool
 from octop_harness.builtin.tools.env_file import build_env_file_tools
 from octop_harness.builtin.tools.media_generation import build_media_generation_tools
@@ -46,6 +48,7 @@ from octop_harness.memory.policy import (
 from octop_harness.middleware.bootstrap import BootstrapMiddleware, bootstrap_marker_exists
 from octop_harness.middleware.checkpoint_ts import CheckpointTsMiddleware
 from octop_harness.middleware.context_usage import ContextUsageMiddleware
+from octop_harness.middleware.current_time import TURN_TIME_KEY, CurrentTimeContextMiddleware
 from octop_harness.middleware.file_capture import FileCaptureMiddleware
 from octop_harness.middleware.file_changes import FileChangeTracker
 from octop_harness.middleware.mcp_tool_error import McpToolErrorMiddleware
@@ -61,8 +64,15 @@ from octop_harness.middleware.skill_filter import SkillFilterMiddleware, render_
 from octop_harness.middleware.tool_order import TaskToolLastMiddleware
 from octop_harness.middleware.tool_search import ToolSearchMiddleware
 from octop_harness.middleware.tools_filter import ToolsFilterMiddleware
+from octop_harness.middleware.working_dir import WorkingDirContextMiddleware
 from octop_harness.protocols import resolve_protocol
 from octop_harness.request import ChatRequest
+from octop_harness.working_dir import (
+    WORKING_DIR_KEY,
+    TurnWorkingDir,
+    backend_working_dir_problem,
+    turn_working_dir,
+)
 
 # ``langgraph-checkpoint-sqlite`` is a declared dependency, but we still guard
 # the import so missing wheels surface as a single warning at construction
@@ -522,6 +532,23 @@ class HarnessAgent:
 
     # ----- Invocation -----
 
+    def working_dir_problem(self, path: str) -> str | None:
+        """Why this agent cannot take *path* as a request's ``working_dir``; ``None`` when it can.
+
+        The agent can work there when its backend acts on the host filesystem
+        (see :func:`~octop_harness.working_dir.backend_working_dir_problem`)
+        and reaches the directory: the directory is inside the backend's
+        ``root_dir``, which is every directory for a backend rooted at the
+        filesystem root, or inside the agent's workspace. A directory that does
+        not exist cannot be used.
+        """
+        resolved = self._resolve_working_dir(path)
+        if isinstance(resolved, str):
+            return resolved
+        if not resolved.exists:
+            return "the directory does not exist"
+        return None
+
     def cancel(self, thread_id: str) -> None:
         """Signal an in-flight :meth:`stream` for *thread_id* to stop."""
         if event := self._cancel_events.get(thread_id):
@@ -535,6 +562,8 @@ class HarnessAgent:
 
     def clear_thread_model(self, thread_id: str) -> None:
         self._thread_models.pop(thread_id, None)
+
+    _CANCEL_DRAIN_TIMEOUT_S: float = 5.0
 
     async def _iter_until_cancelled(
         self,
@@ -560,20 +589,16 @@ class HarnessAgent:
                 except BaseException:
                     next_task.cancel()
                     cancel_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
                     raise
 
                 if cancel_event.is_set():
                     next_task.cancel()
-                    with contextlib.suppress(
-                        asyncio.CancelledError,
-                        StopAsyncIteration,
-                        Exception,
-                    ):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     cancel_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
@@ -589,8 +614,8 @@ class HarnessAgent:
         finally:
             close = getattr(it, "aclose", None)
             if close is not None:
-                with contextlib.suppress(Exception):
-                    await close()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(close(), timeout=self._CANCEL_DRAIN_TIMEOUT_S)
 
     async def call(
         self,
@@ -639,7 +664,16 @@ class HarnessAgent:
         ctx = build_runtime_ctx(self, req)
 
         async def _stream(prepared: ChatRequest) -> AsyncGenerator[Any, None]:
-            messages, config, proto = self._prepare_call(prepared, protocol)
+            if kwargs.get("resume_checkpoint") is not None:
+                proto = self._get_protocol(protocol)
+                if proto.name != "langgraph" or prepared.messages:
+                    raise ValueError("A model resume requires LangGraph and no new messages")
+                messages: list[Any] = []
+                config = prepared.to_runnable_config()
+                self._stamp_turn_time(config)
+                self._stamp_working_dir(config, prepared.working_dir)
+            else:
+                messages, config, proto = self._prepare_call(prepared, protocol)
             thread_id = prepared.thread_id or ""
             cancel_event = asyncio.Event()
             if thread_id:
@@ -662,7 +696,7 @@ class HarnessAgent:
                                 }
                             yield chunk
             finally:
-                if thread_id:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
                     self._cancel_events.pop(thread_id, None)
 
         from octop_harness.observability.logging import logging_scope
@@ -690,6 +724,7 @@ class HarnessAgent:
         *,
         protocol: str | None = None,
         durability: Durability | None = None,
+        configurable: dict[str, Any] | None = None,
     ) -> AsyncGenerator[Any, None]:
         """Resume a paused interrupt, retaining its process-local request scope.
 
@@ -697,6 +732,8 @@ class HarnessAgent:
         selections and other config belong to the paused request, not a different
         thread's most recent invocation. A new stream replaces that thread's scope.
         Pass ``durability`` to override the default for this resume.
+        Pass ``configurable`` to supply fallback entries (e.g. after a restart)
+        without overwriting ``thread_id`` or pause-time values.
         """
         proto = self._get_protocol(protocol)
         resume_stream = getattr(proto, "resume_stream", None)
@@ -705,6 +742,14 @@ class HarnessAgent:
             raise ValueError(msg)
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
+        if configurable:
+            for key, value in configurable.items():
+                if key != "thread_id" and value is not None:
+                    config["configurable"].setdefault(key, value)
+        self._stamp_turn_time(config)
+        # The paused invocation's directory, checked again because time has passed.
+        earlier = turn_working_dir(config["configurable"])
+        self._stamp_working_dir(config, earlier.path if earlier is not None else None)
         paused = False
         options = {"durability": durability} if durability is not None else {}
         async with self._invocation():
@@ -717,12 +762,24 @@ class HarnessAgent:
             if previous_scope and previous_scope != thread_id:
                 self._file_changes.rebind_scope(previous_scope, thread_id)
                 self._file_change_scope_alias[thread_id] = thread_id
-            with session_header_scope(thread_id):
-                async with contextlib.aclosing(resume_stream(thread_id, decisions, config, **options)) as chunks:
-                    async for chunk in chunks:
-                        if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
-                            paused = True
-                        yield chunk
+            cancel_event = asyncio.Event()
+            if thread_id:
+                self._cancel_events[thread_id] = cancel_event
+            try:
+                with session_header_scope(thread_id):
+                    async with contextlib.aclosing(
+                        self._iter_until_cancelled(
+                            resume_stream(thread_id, decisions, config, **options),
+                            cancel_event,
+                        )
+                    ) as chunks:
+                        async for chunk in chunks:
+                            if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
+                                paused = True
+                            yield chunk
+            finally:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
+                    self._cancel_events.pop(thread_id, None)
         if not paused:
             self._hitl_resume_configs.pop(thread_id, None)
 
@@ -755,7 +812,7 @@ class HarnessAgent:
         self,
         thread_id: str,
         *,
-        limit: int = 50,
+        limit: int | None = 50,
         before: str | None = None,
     ) -> list[BaseMessage]:
         """Return the chat history for *thread_id* from the checkpointer.
@@ -768,7 +825,7 @@ class HarnessAgent:
         limit:
             Maximum number of messages to return. The *most recent* ``limit``
             messages are returned in chronological order (oldest first).
-            Defaults to 50.
+            Defaults to 50. ``None`` returns every retained message.
         before:
             Optional checkpoint_id cursor. When set, only messages from
             checkpoints created **before** that checkpoint are considered.
@@ -820,7 +877,7 @@ class HarnessAgent:
             if raw is not None:
                 base_messages = [m for m in raw if isinstance(m, BaseMessage)]
                 if base_messages:
-                    return base_messages[-limit:]
+                    return base_messages if limit is None else base_messages[-limit:]
 
             # Empty / missing messages on the latest checkpoint (delta savers), or
             # checkpointer read failed — reconstruct via graph state.
@@ -828,7 +885,9 @@ class HarnessAgent:
             if before is not None:
                 config["configurable"]["checkpoint_id"] = before
             base_messages = await self._read_history_from_graph_state(config)
-            return base_messages[-limit:] if base_messages else []
+            if not base_messages:
+                return []
+            return base_messages if limit is None else base_messages[-limit:]
 
     async def aappend_messages(
         self,
@@ -1185,24 +1244,41 @@ class HarnessAgent:
         )
         return True
 
+    def _own_acp_service(self, acp_config: Any) -> Any:
+        """The ACP service this agent owns, registered under its workspace.
+
+        Each agent keeps its own instance, so closing one agent never closes
+        the sessions of a newer agent built for the same workspace.
+        """
+        from octop_harness.acp.service import ACPService, bind_acp_service
+
+        service = getattr(self, "_acp_service", None)
+        if service is None:
+            service = ACPService(config=acp_config)
+            self._acp_service: Any = service
+        else:
+            service.config = acp_config
+        return bind_acp_service(str(self._workspace_path), service)
+
     def _close_acp_sessions(self) -> None:
-        """Stop ACP child processes bound to this workspace."""
+        """Stop the ACP child processes this agent started."""
+        service = getattr(self, "_acp_service", None)
         workspace = getattr(self, "_workspace_path", None)
-        if workspace is None:
+        if service is None or workspace is None:
             return
         from octop_harness.acp.service import close_acp_service
 
-        close_acp_service(str(workspace))
+        close_acp_service(str(workspace), service)
 
     async def _aclose_acp_sessions(self) -> None:
+        service = getattr(self, "_acp_service", None)
         workspace = getattr(self, "_workspace_path", None)
-        if workspace is None:
+        if service is None or workspace is None:
             return
         from octop_harness.acp.service import pop_acp_service
 
-        service = pop_acp_service(str(workspace))
-        if service is not None:
-            await service.close_all_sessions()
+        pop_acp_service(str(workspace), service)
+        await service.close_all_sessions()
 
     def close(self) -> None:
         """Release long-lived resources (idempotent, sync).
@@ -1491,11 +1567,13 @@ class HarnessAgent:
             self._seed_model_ref = None
             checkpointer = self._resolve_checkpointer()
             self._checkpointer_instance = checkpointer
+            acp_config = ACPConfig(runners=dict(self._config.acp_runners))
             self._base_graph = build_managed_graph(
                 runner=managed_runner,
-                acp_config=ACPConfig(runners=dict(self._config.acp_runners)),
+                acp_config=acp_config,
                 cwd=str(self._workspace_path),
                 checkpointer=checkpointer,
+                service=self._own_acp_service(acp_config),
             )
             self._graph = self._wrap_graph(self._base_graph)
             self._sync_protocol_graph()
@@ -1635,7 +1713,7 @@ class HarnessAgent:
         )
         if self._ask_user_active():
             tools.append(ask_user_question)
-        if cfg.media_generation is not None and cfg.media_generation.has_api_key():
+        if cfg.media_generation is not None and cfg.media_generation.has_ready_provider():
             tools.extend(build_media_generation_tools(self._workspace, cfg.media_generation))
         tools.extend(self._memory_runtime.build_tools())
         if cfg.explicit_virtual_paths:
@@ -1693,6 +1771,7 @@ class HarnessAgent:
                     service_key=str(self._workspace_path),
                     config=acp_config,
                     workspace_dir=self._workspace_path,
+                    service=self._own_acp_service(acp_config),
                 ),
             ]
         except ImportError:
@@ -1711,7 +1790,8 @@ class HarnessAgent:
         (write snapshots; also attached to every subagent spec) → mcp_tools →
         retry → pii → media_offload → checkpoint_ts → memory → user middleware → team →
         conversation_mode → decision (only when enabled) → tools_filter → tool search →
-        task tool ordering → refusal passthrough → context_usage.
+        task tool ordering → turn time → working directory → refusal passthrough →
+        context_usage.
 
         ``RefusalPassthroughMiddleware`` replaces deepagents' tail
         ``ModelRefusalMiddleware`` by name, so it runs innermost regardless of
@@ -1871,6 +1951,13 @@ class HarnessAgent:
         if cfg.task_tool_last:
             chain.append(TaskToolLastMiddleware())
 
+        chain.append(CurrentTimeContextMiddleware(language=cfg.language))
+        chain.append(
+            WorkingDirContextMiddleware(
+                language=cfg.language,
+                workspace_dir=self._agent_visible_workspace_dir().as_posix(),
+            )
+        )
         chain.append(RefusalPassthroughMiddleware())
 
         # The refusal slot forwards the fully assembled outbound request for capture.
@@ -1889,7 +1976,11 @@ class HarnessAgent:
     def _build_tool_search_middleware(self) -> Any | None:
         cfg = self._config
         deferred_tools = cfg.deferred_tools
-        if cfg.media_generation is not None and cfg.media_generation.has_api_key() and cfg.media_generation.defer_tools:
+        if (
+            cfg.media_generation is not None
+            and cfg.media_generation.has_ready_provider()
+            and cfg.media_generation.defer_tools
+        ):
             media_tools: set[str] = set()
             if cfg.media_generation.has_image_provider():
                 media_tools.add("generate_image")
@@ -2053,7 +2144,7 @@ class HarnessAgent:
                 "If the user asks for generated media, state that configuration is required; "
                 "do not claim that media was generated."
             )
-        elif not cfg.media_generation.has_api_key():
+        elif not cfg.media_generation.has_ready_provider():
             directive += (
                 " Image, video, and 3D generation tools are unavailable because media-provider "
                 "credentials are missing. If the user asks for generated media, ask them to "
@@ -2234,6 +2325,76 @@ class HarnessAgent:
     # Internal: invocation
     # ------------------------------------------------------------------
 
+    def _stamp_turn_time(self, config: dict[str, Any]) -> None:
+        """Snapshot at dispatch or explicit resume, never at agent creation or enqueue."""
+        cfg = self._config
+        if cfg.inject_current_time and not (cfg.managed_runner or "").strip():
+            config["configurable"][TURN_TIME_KEY] = turn_time_reference(cfg.default_timezone, language=cfg.language)
+        else:
+            config["configurable"].pop(TURN_TIME_KEY, None)
+
+    def _stamp_working_dir(self, config: dict[str, Any], working_dir: str | None) -> None:
+        """Resolve the request's working directory at dispatch or resume.
+
+        Existence is decided here, once, so the note the model reads and the
+        tools agree for the whole invocation.
+        """
+        configurable = config["configurable"]
+        if not working_dir:
+            configurable.pop(WORKING_DIR_KEY, None)
+            return
+        resolved = self._resolve_working_dir(working_dir)
+        if isinstance(resolved, str):
+            raise ValueError(f"working_dir {working_dir!r} cannot be used: {resolved}")
+        if not resolved.exists:
+            raise ValueError(f"working_dir {working_dir!r} cannot be used: the directory does not exist")
+        configurable[WORKING_DIR_KEY] = resolved.as_config()
+
+    def _resolve_working_dir(self, working_dir: str) -> TurnWorkingDir | str:
+        """*working_dir* as this agent would use it, or the reason it cannot."""
+        text = str(working_dir or "").strip()
+        if not text or not Path(text).is_absolute():
+            return "the working directory must be an absolute path"
+        if (self._config.managed_runner or "").strip():
+            return "the agent's turns run through a managed runner"
+        problem = backend_working_dir_problem(self._backend)
+        if problem is not None:
+            return problem
+        path = os.path.normpath(text)
+        tool_root = self._working_dir_tool_root(path)
+        if tool_root is None:
+            return f"the directory is outside the agent's storage root {self._peek_backend_mount()[0]}"
+        backend: Any = self._backend
+        while isinstance(backend, CompositeBackend):
+            if any(f"{tool_root.rstrip('/')}/".startswith(prefix) for prefix in backend.routes):
+                return "a storage route of the agent's backend covers the directory"
+            backend = backend.default
+        return TurnWorkingDir(path=path, tool_root=tool_root, exists=Path(path).is_dir())
+
+    def _working_dir_tool_root(self, path: str) -> str | None:
+        """*path* as the filesystem tools address it, or ``None`` when they cannot reach it.
+
+        A ``virtual_mode`` backend serves what lies under its ``root_dir`` as
+        ``/…`` keys. A directory outside that root is reachable only inside the
+        workspace, addressed the way workspace-relative paths already are.
+        """
+        root, virtual = self._peek_backend_mount()
+        if not virtual or root is None:
+            return path
+        target = Path(path)
+        for candidate in (target, target.resolve()):
+            try:
+                rel = candidate.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            return "/" if rel in {"", "."} else f"/{rel}"
+        try:
+            rel = target.resolve().relative_to(self._workspace_path).as_posix()
+        except ValueError:
+            return None
+        base = str(self._config.workspace_dir).replace("\\", "/").rstrip("/")
+        return base if rel in {"", "."} else f"{base}/{rel}"
+
     def _prepare_call(
         self,
         request: ChatRequest | str | dict[str, Any],
@@ -2244,7 +2405,10 @@ class HarnessAgent:
         Shared by ``call`` / ``stream`` / ``stream_events``.
         """
         req = ChatRequest.coerce(request)
-        return req.normalize_messages(), req.to_runnable_config(), self._get_protocol(protocol)
+        config = req.to_runnable_config()
+        self._stamp_turn_time(config)
+        self._stamp_working_dir(config, req.working_dir)
+        return req.normalize_messages(), config, self._get_protocol(protocol)
 
     def _get_protocol(self, name: str | None) -> ChatProtocol:
         """Resolve a protocol by name (cached). ``None`` → config default."""

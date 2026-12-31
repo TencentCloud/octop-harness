@@ -8,6 +8,7 @@ from typing import Any, Literal
 ACPToolParseMode = Literal["call_title", "update_detail", "call_detail"]
 
 DEFAULT_STDIO_BUFFER_LIMIT_BYTES = 50 * 1024 * 1024
+DEFAULT_IDLE_TIMEOUT_SECONDS = 30 * 60.0
 
 _BUILTIN_RUNNERS: dict[str, dict[str, Any]] = {
     "opencode": {
@@ -120,6 +121,8 @@ def default_acp_runners() -> dict[str, ACPRunnerConfig]:
 @dataclass
 class ACPConfig:
     runners: dict[str, ACPRunnerConfig] = field(default_factory=default_acp_runners)
+    # An idle session is closed the next time the service is used. Zero disables it.
+    idle_timeout_seconds: float = DEFAULT_IDLE_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         for name, runner in default_acp_runners().items():
@@ -127,7 +130,10 @@ class ACPConfig:
                 self.runners[name] = runner
 
     def to_dict(self) -> dict[str, Any]:
-        return {"runners": {name: cfg.to_dict() for name, cfg in self.runners.items()}}
+        return {
+            "runners": {name: cfg.to_dict() for name, cfg in self.runners.items()},
+            "idle_timeout_seconds": self.idle_timeout_seconds,
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> ACPConfig:
@@ -140,7 +146,10 @@ class ACPConfig:
         for name, item in raw.items():
             if isinstance(item, dict):
                 runners[str(name)] = ACPRunnerConfig.from_dict(item)
-        return cls(runners=runners)
+        idle = data.get("idle_timeout_seconds")
+        if idle is None:
+            return cls(runners=runners)
+        return cls(runners=runners, idle_timeout_seconds=float(idle))
 
     def enabled_runner_names(self) -> list[str]:
         return sorted(name for name, cfg in self.runners.items() if cfg.enabled)
@@ -159,3 +168,5 @@ class SuspendedPermission:
     command: str | None = None
     paths: list[str] = field(default_factory=list)
     requires_user_confirmation: bool = True
+    # Identifies this request when the agent has several waiting at once.
+    tool_call_id: str = ""

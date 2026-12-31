@@ -8,14 +8,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - 手动压缩支持备用摘要模型，并返回实际生成摘要的模型、失败候选和失败阶段（TencentCloud/Octop#3076）。
+
+## [1.0.19] - 2026-12-31
+
 ### 新增
 
-- 命令护栏新增 `is_readonly_shell_command`：只认单个只读命令的朴素形式（带管道、重定向、替换或未知程序一律不算），供宿主实现智能审批时自动放行无风险的 shell 调用。
+- 支持按回合（turn）生效的 `workspace_cwd`：工具调用、托管 ACP 运行与 HITL 恢复均以该目录为工作起点，沙箱后端和虚拟根目录场景按各自规则映射。`HarnessAgent.resume` 新增 `configurable` 参数，可在进程重启后补充回退配置，且不覆盖 `thread_id` 与暂停时已有的取值。
+
+### 变更
+
+- 精简根目录 `AGENTS.md` 开发手册，并将详细说明拆分到 `docs/dev/` 下的专题文档；修正其中的测试目录名。
+
+## [1.0.18] - 2026-12-31
+
+### 新增
+
+- Docker 沙箱可通过 `base_url` / `docker_host` 连接远端 API，并支持 TLS 证书目录。未指定时仍使用本机 `from_env`。默认 `allow_network=true`。
+- CubeSandbox、E2B 兼容和 OpenSandbox 在 `resolve_backend(..., workspace_dir=...)` 时使用调用方传入的 `workspace_dir` 作为访客工作区；未传入时 Cube / E2B 回退 `/workspace`，OpenSandbox 保持沙箱根目录映射。sessions、memory、checkpoints 仍由宿主放在同一 `workspace_dir`。
+- 新增 OpenAI 兼容的图像与视频生成服务，支持图像生成/编辑、文生视频和图生视频；可选 API key 与 HTTP base URL。OpenRouter 主机走 JSON 视频请求。
+- 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
+- 入站 ACP v2 在每次模型调用后发送 `usage_update`（`used` 为本次提示 token 数，`size` 为专家的上下文窗口）；`session/new` 与 `session/resume` 的响应带 `availableCommands: []`。
+- 入站 ACP 在握手完成后拒绝重复的 `initialize`（`-32600`），与 v2 规范一致；握手失败（如 `-32022`）后仍可用受支持的版本重试。
+- 入站 ACP v2 补齐三类更新：每段文本结束时发送整条消息的 `agent_message` / `agent_thought` 更新（内容为该段全文，按 `messageId` 覆盖）；`task` 工具调用作为子会话上报 `subagent_update`（开始、参数到达后补全标题、结束）；对话压缩时发送 `compaction_update` 与 `compaction_summary_chunk`。
+- 入站 ACP 可通过会话 `configOptions`（`id=expert`）列出多个专家，并用 `session/set_config_option` 切换当前会话的 harness。v2 使用 `configId`，类别仍为扩展值 `_expert`。
+- 入站 ACP 的 `resolve_harness` 可以是同步或异步，宿主可以在 `initialize` 之后再启动专家。
+- 入站 ACP 支持 `session/load` 回放历史、`session/resume`、`session/list` 和 `session/close`；v1 未知会话的提问返回 JSON-RPC `-32602`，v2 返回 `-32002`，取消中的回合返回 `stopReason=cancelled`。关闭后再加载会恢复该会话上次选中的专家；进行中的回合不能切换专家。
+- 入站 ACP 在工具需要审批时发送 `session/request_permission`，按用户的选择继续或拒绝该工具；v2 等待期间上报 `requires_action`。
+- `ChatRequest` 新增 `working_dir`：本次调用的 shell 命令和模型给出的相对路径以该目录为起点，专家自己的文件仍留在专家工作区，用绝对路径访问。目录不存在时拒绝这次调用。`HarnessAgent.working_dir_problem()` 可判断后端能否使用某个目录。入站 ACP 把会话的 `cwd` 作为工作目录，目录不存在、沙箱、远程存储或无法访问该目录的专家会以 `-32602` 拒绝建立会话。
+- `run_harness_acp_server` 新增 `session_store_dir`：会话的工作目录、所选专家、标题和幂等键会落盘，进程重启后 v2 仍可 `session/list`、`session/resume` 并沿用原消息 ID，v1 `session/load` 会恢复原专家。幂等键在对应消息仍保留期间一直有效。
+- 入站 ACP 在 `session/resume` 之后以及会话标题首次生成时发送 `session_info_update`。历史回放包含全部仍保留的消息。
+- 入站 ACP 不声明 `systemPrompt`。客户端若仍传入该字段，`session/new` 和 `session/resume` 返回 `-32602`，并且不创建、不恢复会话。
+- 带 `method` 且 `id` 为 `null` 或其他非法值的请求返回 `-32600`，响应里的 `id` 为 `null`。
 
 ### 修复
 
-- 移除内置技能重复的工具对照表，修正记忆与命令执行指引，并让默认模板按当前可用能力选择工具。
-- 再次套用安全策略时保留调用方已经挂上的审批 `when`，以及策略名单之外的工具。会话级放行不会在注册智能体时被全局策略清掉。
+- 入站 ACP v2：被拒绝的工具调用若由流重复送达结果，结果内容只上报一次。
+- 入站 ACP 不再丢失流式文本：模型输出按增量追加，重复或前缀相同的片段不会被吞掉。
+- 入站 ACP 的工具调用按调用 ID 跟踪：同一轮里的多个工具各自保留名称和完整参数，并行工具的结果分别回填，回合结束时未完成的工具会得到最终状态。
+- 入站 ACP v2：提示在专家就绪后才插入，专家启动失败时直接返回错误；关闭会话期间收到的提示返回 `-32800`，不会在会话关闭后执行；回合失败时 `state_update` 带 `error` 对象并隐去凭据；`session/new`、`session/resume` 拒绝未声明支持的 MCP 服务，`session/list` 校验 `cwd` 和 `cursor` 并按最近活动排序；工具调用后的文本使用新的消息 ID；回放包含正在生成的内容；切换专家后发送 `config_option_update`；`_meta` 键改为 `com.tencent.octop/agent`。
+- 入站 ACP v1：回合失败时返回 JSON-RPC 错误，不再把错误文本当作正常回复。
+- 出站 ACP 的 `acp_runner` 工具结果始终包含外部智能体的最终回答；回合因拒绝、输出上限、步数上限或取消而结束时会注明原因，`ACPErrors` 与 JSON-RPC 错误以文本返回，不再抛出。
+- 停止托管回合、取消工具调用或 `max_runtime` 超时时会发送 `session/cancel`，并把待处理的权限请求答复为 `cancelled`，会话可继续用于下一条消息；超时结果附带已产生的内容，智能体尚未停止时会明确说明。
+- 外部智能体在一轮内发起多个权限请求时，按工具调用 ID 分别等待和答复，不再答复到别的请求或卡住回合。
+- 修复出站 ACP 的子进程生命周期：打开会话失败、关闭仍在运行的会话、并发首轮、进程退出和跨线程关闭时不再遗留子进程；空闲超过 30 分钟（`ACPConfig.idle_timeout_seconds`）的会话在下次使用时关闭。
+- `memory_save` 支持用 `replace_path` 更正已确认的记忆。旧版本归档，只保留一条有效事实。目标失效时不会另存一条。
+- 入站 ACP 的会话记录读写放到工作线程，历史会话较多时不再堵住 stdio 事件循环。
+- 入站 ACP v2：`session/resume` 回放失败时恢复原来的工作目录。
+
+### 变更
+
+- 外部智能体不再继承宿主的 `OCTOP_*` 环境变量，工作区 `.env` 不能设置 `PATH`、`LD_PRELOAD`、`DYLD_*`、`NODE_OPTIONS` 等变量；`acp_runner` 的 `cwd` 必须位于专家工作区内，权限边界在会话打开时固定。
+- 出站 ACP 免审批模式优先选择 `allow_once`；只向声明了 `http`/`sse` 能力的智能体发送对应的 MCP 服务；会话模式支持 `configOptions`（类别 `mode`）并跟踪智能体自行切换的模式，模式切换失败或会话无法恢复时在回合输出中提示；流式文本按增量追加。
+- 将 `octop-memory` 最低版本从 `1.0.9` 提升至 `1.0.10`。
+
+## [1.0.17] - 2026-12-24
+
+### 新增
+
+- `e2b_compat` 远端沙箱支持在暂停、认证或连接错误后自动重连，并对瞬时连接与 409 冲突错误进行退避重试；重连过程通过进程内与 Postgres 咨询锁串行化。
+
+### 修复
+
+- 主对话默认附带本轮开始的本地日期、星期、时间和时区，减少短确认问候与资料日期错位。时间说明不写入历史，可用 `inject_current_time=False` 关闭。
+- 修复自动上下文压缩在中文等非 ASCII 场景下因按「字符 ÷ 4」低估 token 而迟迟不触发的问题（524K 窗口 + 0.70 阈值可能在溢出前无法触达）：计数改用非 ASCII、JSON 与工具 schema 感知估算，并在触发判定中以最近一轮模型回报的真实用量加上其后的新增消息增量来校准。
+
+### 变更
+
+- `cubesandbox` 与 `e2b_compat` extra 将 `e2b` 依赖放宽为 `>=2.64,<3`（`uv.lock` 保持锁定 2.64.0），避免下游解析受限。
+- 发布流程文档：合并 release PR 前先在对话中确认（y/N），不再引导用户前往 PR 页面操作。
+
+## [1.0.16] - 2026-12-18
+
+### 新增
+
+- 新增 `e2b_compat` 远程沙箱后端（安装 `octop-harness[e2b_compat]`，backend spec 使用 `{"type": "e2b_compat"}`），并提供沙箱探测、销毁与配置辅助接口。
+- LangGraph 流支持宿主按原生 checkpoint 续跑中断的模型节点，复用原取消机制和文件变更窗口；增加手动续跑校验并过滤时间戳更新导致的重复工具结果。
+- 优化上下文压缩默认策略（达到 80% 或 200k tokens 时触发，最多保留 15k）；手动 `/compact` 仅保留最近一轮用户对话，并在保存后缩略过大的工具返回结果（显式专家配置优先）。
+
+### 修复
+
+- 修复上下文压缩后，保留消息中的旧用量可能导致下一轮重复生成摘要、延迟回复的问题。
+- 多模态消息仅用用户文字召回记忆，纯图片消息跳过文本召回，发给模型的请求保留结构化图片块。
+- 补充 `tzdata`（`>=2026.2`）运行时依赖，修复无系统时区库环境下 `current_time` 报 `Unknown timezone` 的问题。
+
+### 变更
+
+- 将 `octop-memory` 最低版本提升至 `1.0.9`。
+- 将 `agent-client-protocol` 升级至 `>=1.1.0` 并改用显式 schema 模型以适配新版 ACP 协议。
+
+## [1.0.15] - 2026-12-09
+
+### 新增
+
+- 模型调用支持无状态 Responses API、动态凭证和过滤服务端不支持的参数。
+- 新增 `on_aux_usage` 回调，可统计后台模型调用用量。
+- ACP 审批卡展示命令和路径，宿主可用 `is_readonly_shell_command` 识别简单的只读命令。
+
+### 修复
+
+- CubeSandbox 将上传文件和命令生成的文件放入同一访客工作区，归档时可一并收集。
+- 工作区支持查询文件元数据和按范围读取，读取大文件时可限制数据量。
+- 流式调用取消或关闭时限制清理等待时间，恢复人工审批后的调用也支持取消。
+- 重新应用安全策略时保留会话审批条件和额外工具，修正内置技能中过时的工具指引。
+
+### 变更
+
+- `octop-browser` 最低版本升至 `1.0.1`。
 
 ## [1.0.14] - 2026-12-02
 
