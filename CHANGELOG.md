@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 兼容 Responses API 未返回 `usage.total_tokens` 或返回空值的情况。输入和输出计数齐全时自动求和，避免会话标题生成、记忆提取等调用因用量校验失败而丢失回复。
+
 ## [1.0.19] - 2026-12-31
 
 ### 新增

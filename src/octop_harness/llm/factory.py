@@ -283,6 +283,32 @@ def _omit_unsupported_params(payload: dict[str, Any], names: tuple[str, ...]) ->
             payload.pop("extra_body", None)
 
 
+def _install_responses_usage_fix(client: Any) -> None:
+    """Fill missing totals before LangChain validates Responses API usage.
+
+    The SDK materializes an omitted total as None, defeating LangChain's
+    missing-key fallback. Both JSON and SSE pass through this SDK decoder.
+    Wrap only the model's own client, leaving shared HTTP transports alone.
+    """
+    decode = getattr(client, "_process_response_data", None)
+    if decode is None:
+        return
+
+    def decode_with_total(*, data: Any, **kwargs: Any) -> Any:
+        if isinstance(data, dict):
+            response = (
+                data.get("response") if data.get("type") in ("response.completed", "response.incomplete") else data
+            )
+            usage = response.get("usage") if isinstance(response, dict) else None
+            if isinstance(usage, dict) and usage.get("total_tokens") is None:
+                inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
+                if type(inputs) is int and type(outputs) is int:
+                    usage["total_tokens"] = inputs + outputs
+        return decode(data=data, **kwargs)
+
+    client._process_response_data = decode_with_total
+
+
 def _build_openai(provider: ProviderConfig, model: ModelConfig, *, max_retries: int | None = None) -> BaseChatModel:
     try:
         from langchain_openai import ChatOpenAI
@@ -340,6 +366,9 @@ def _build_openai(provider: ProviderConfig, model: ModelConfig, *, max_retries: 
     # client's Timeout(read=...).
     kwargs["timeout"] = LLM_HTTP_TIMEOUT
     instance: BaseChatModel = cls(**kwargs)
+    if use_responses_api:
+        _install_responses_usage_fix(getattr(instance, "root_client", None))
+        _install_responses_usage_fix(getattr(instance, "root_async_client", None))
     instance._harness_stateless_responses = stateless  # type: ignore[attr-defined]
     instance._harness_unsupported_params = provider.unsupported_params  # type: ignore[attr-defined]
 
