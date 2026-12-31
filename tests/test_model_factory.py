@@ -1189,3 +1189,62 @@ class TestRetainFinalStreamUsage:
         assert cleaned.message.response_metadata["model_name"] == "demo"
         assert cleaned.message.content == "x"
         assert chunk.message.usage_metadata is not None
+
+
+class TestSafeChatAnthropic:
+    def _build(self) -> Any:
+        provider = ProviderConfig(
+            id="anthropic",
+            base_url="https://api.anthropic.com",
+            api_key="sk-test",
+            protocol="anthropic",
+        )
+        model = ModelConfig(id="claude-sonnet-4-5")
+        return build_chat_model(provider, model)
+
+    def test_handles_dict_context_management_and_container_extras(self) -> None:
+        from types import SimpleNamespace
+
+        from anthropic.types import RawMessageDeltaEvent
+        from langchain_anthropic import ChatAnthropic
+
+        model = self._build()
+        assert isinstance(model, ChatAnthropic)
+
+        event = RawMessageDeltaEvent.model_validate(
+            {
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                },
+                "usage": {"output_tokens": 7},
+                "context_management": {"applied_edits": [{"type": "clear_tool_uses_20250919"}]},
+            }
+        )
+        assert isinstance(event.__pydantic_extra__["context_management"], dict)
+        chunk, _ = model._make_message_chunk_from_anthropic_event(event, coerce_content_to_string=False)
+        assert chunk is not None
+        assert chunk.response_metadata["context_management"] == {
+            "applied_edits": [{"type": "clear_tool_uses_20250919"}]
+        }
+
+        fake_delta = SimpleNamespace(
+            stop_reason="end_turn",
+            stop_sequence=None,
+            container={"id": "c-1", "expires_at": "2027-01-01T00:00:00Z"},
+            model_dump=lambda: {"stop_reason": "end_turn", "stop_sequence": None},
+        )
+        fake_event = SimpleNamespace(
+            type="message_delta",
+            delta=fake_delta,
+            usage=event.usage,
+            context_management=SimpleNamespace(model_dump=lambda: {"applied_edits": []}),
+        )
+        chunk2, _ = model._make_message_chunk_from_anthropic_event(fake_event, coerce_content_to_string=False)
+        assert chunk2 is not None
+        assert chunk2.response_metadata["context_management"] == {"applied_edits": []}
+        assert chunk2.response_metadata["container"] == {
+            "id": "c-1",
+            "expires_at": "2027-01-01T00:00:00Z",
+        }

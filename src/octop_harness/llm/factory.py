@@ -1028,6 +1028,57 @@ def _stamp_native_tool_search_capability(
         object.__setattr__(instance, "_harness_tool_search_provider", provider)
 
 
+class _ModelDumpDict(dict[str, Any]):
+    """Dict wrapper providing ``model_dump`` for Anthropic extra event fields."""
+
+    def model_dump(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return dict(self)
+
+
+def _coerce_anthropic_event_field(obj: Any, attr: str) -> None:
+    val = getattr(obj, attr, None)
+    if not isinstance(val, dict) or hasattr(val, "model_dump"):
+        return
+    wrapped = _ModelDumpDict(val)
+    extra = getattr(obj, "__pydantic_extra__", None)
+    if isinstance(extra, dict) and attr in extra:
+        extra[attr] = wrapped
+        return
+    with contextlib.suppress(AttributeError, TypeError):
+        object.__setattr__(obj, attr, wrapped)
+
+
+_SAFE_CHAT_ANTHROPIC_CACHE: dict[type[Any], type[Any]] = {}
+
+
+def _safe_chat_anthropic_cls(base_cls: Any) -> Any:
+    """Return a ``ChatAnthropic`` subclass that tolerates dict event extras."""
+    if not isinstance(base_cls, type):
+        return base_cls
+    cached = _SAFE_CHAT_ANTHROPIC_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _SafeChatAnthropic(base_cls):  # type: ignore[misc]
+        def _make_message_chunk_from_anthropic_event(
+            self,
+            event: Any,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            if getattr(event, "type", None) == "message_delta":
+                _coerce_anthropic_event_field(event, "context_management")
+                delta = getattr(event, "delta", None)
+                if delta is not None:
+                    _coerce_anthropic_event_field(delta, "container")
+            return super()._make_message_chunk_from_anthropic_event(event, *args, **kwargs)
+
+    _SafeChatAnthropic.__name__ = f"Safe{base_cls.__name__}"
+    _SafeChatAnthropic.__qualname__ = _SafeChatAnthropic.__name__
+    _SAFE_CHAT_ANTHROPIC_CACHE[base_cls] = _SafeChatAnthropic
+    return _SafeChatAnthropic
+
+
 def _build_anthropic(provider: ProviderConfig, model: ModelConfig, *, max_retries: int | None = None) -> BaseChatModel:
     try:
         from langchain_anthropic import ChatAnthropic
@@ -1052,7 +1103,8 @@ def _build_anthropic(provider: ProviderConfig, model: ModelConfig, *, max_retrie
         kwargs["thinking"] = {"type": "adaptive"}
     # ChatAnthropic's ``timeout`` (default_request_timeout) is a plain float.
     kwargs["timeout"] = LLM_HTTP_TIMEOUT.read
-    instance_a: BaseChatModel = ChatAnthropic(**kwargs)
+    chat_cls = _safe_chat_anthropic_cls(ChatAnthropic)
+    instance_a: BaseChatModel = chat_cls(**kwargs)
     if provider.session_header:
         bind_anthropic_session_header(instance_a, provider.session_header)
     _stamp_native_tool_search_capability(instance_a, provider.protocol, model.native_tool_search)
