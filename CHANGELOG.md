@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.18] - 2026-12-31
+
 ### 新增
 
 - Docker 沙箱可通过 `base_url` / `docker_host` 连接远端 API，并支持 TLS 证书目录。未指定时仍使用本机 `from_env`。默认 `allow_network=true`。
 - CubeSandbox、E2B 兼容和 OpenSandbox 在 `resolve_backend(..., workspace_dir=...)` 时使用调用方传入的 `workspace_dir` 作为访客工作区；未传入时 Cube / E2B 回退 `/workspace`，OpenSandbox 保持沙箱根目录映射。sessions、memory、checkpoints 仍由宿主放在同一 `workspace_dir`。
+- 新增 OpenAI 兼容的图像与视频生成服务，支持图像生成/编辑、文生视频和图生视频；可选 API key 与 HTTP base URL。OpenRouter 主机走 JSON 视频请求。
 - 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
 - 入站 ACP v2 在每次模型调用后发送 `usage_update`（`used` 为本次提示 token 数，`size` 为专家的上下文窗口）；`session/new` 与 `session/resume` 的响应带 `availableCommands: []`。
 - 入站 ACP 在握手完成后拒绝重复的 `initialize`（`-32600`），与 v2 规范一致；握手失败（如 `-32022`）后仍可用受支持的版本重试。
@@ -44,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 外部智能体不再继承宿主的 `OCTOP_*` 环境变量，工作区 `.env` 不能设置 `PATH`、`LD_PRELOAD`、`DYLD_*`、`NODE_OPTIONS` 等变量；`acp_runner` 的 `cwd` 必须位于专家工作区内，权限边界在会话打开时固定。
 - 出站 ACP 免审批模式优先选择 `allow_once`；只向声明了 `http`/`sse` 能力的智能体发送对应的 MCP 服务；会话模式支持 `configOptions`（类别 `mode`）并跟踪智能体自行切换的模式，模式切换失败或会话无法恢复时在回合输出中提示；流式文本按增量追加。
+- 将 `octop-memory` 最低版本从 `1.0.9` 提升至 `1.0.10`。
 
 ## [1.0.17] - 2026-12-24
 
