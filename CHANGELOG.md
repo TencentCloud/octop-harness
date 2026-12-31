@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- 手动压缩支持备用摘要模型，并返回实际生成摘要的模型、失败候选和失败阶段（TencentCloud/Octop#3076）。
 - Python 宿主可用 `memory_embedding_config` 显式启用本地 ONNX 召回。共享实例按模型配置隔离，最后一个引用释放后由记忆库关闭索引。默认关闭，JSON 不导入也不导出该选项。
 
 ### 修复
