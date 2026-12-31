@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock, patch
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from octop_harness.backends import resolve_backend
 from octop_harness.compaction import (
@@ -620,7 +620,7 @@ async def test_force_compact_event_matches_auto_compaction_fields(tmp_path) -> N
 
     assert result.ok is True
     event = graph.aupdate_state.await_args.args[1]["_summarization_event"]
-    assert event["cutoff_index"] == len(messages) - FORCE_KEEP_MESSAGES
+    assert event["cutoff_index"] == 14  # last user turn of an 8-turn thread
     assert event["cutoff_message_id"] == messages[event["cutoff_index"]].id
     assert event["created_at_index"] == len(messages)
 
@@ -651,8 +651,44 @@ async def test_force_compact_drops_reasoning_from_kept_messages(tmp_path) -> Non
     effective = reader._apply_event_to_messages(messages, event)
 
     assert effective[0] is event["summary_message"]
-    assert len(effective) == 1 + FORCE_KEEP_MESSAGES
+    assert len(effective) == 3  # summary + the last user turn (human, assistant)
     assert _reasoning_blocks(messages) == 8  # the stored history is untouched
     assert _reasoning_blocks(effective[1:]) == 0
     # Dropping reasoning keeps the visible answer.
     assert all(any(b.get("type") == "text" for b in m.content) for m in effective[1:] if isinstance(m.content, list))
+
+
+@pytest.mark.asyncio
+async def test_force_compact_keeps_last_turn_and_shortens_tool_results(tmp_path) -> None:
+    long = "tool-output " * 400
+    messages = [
+        HumanMessage(id="h0", content="first"),
+        AIMessage(id="a0", content="reply"),
+        HumanMessage(id="h1", content="second"),
+        AIMessage(
+            id="a1",
+            content="later",
+            tool_calls=[{"id": "c2", "name": "read", "args": {}}],
+        ),
+        ToolMessage(id="t2", content=long, tool_call_id="c2", name="read"),
+    ]
+    graph = MagicMock()
+    graph.aget_state = AsyncMock(return_value=SimpleNamespace(values={"messages": messages}))
+    graph.aupdate_state = AsyncMock()
+
+    result = await force_compact_thread(
+        graph=graph,
+        backend=_workspace_backend(tmp_path),
+        model=_summary_model("SUMMARY"),
+        thread_id="thr_tools",
+    )
+
+    assert result.ok is True
+    assert result.preserved_count == 3
+    event = graph.aupdate_state.await_args.args[1]["_summarization_event"]
+    assert event["cutoff_index"] == 2
+    update = graph.aupdate_state.await_args.args[1]
+    assert update["messages"][0].content.startswith("[compact] Tool result shortened")
+    hist = tmp_path / ".octop" / "conversation_history"
+    saved = next(hist.glob("*.md")).read_text(encoding="utf-8")
+    assert "tool-output" in saved

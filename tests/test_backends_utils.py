@@ -12,6 +12,7 @@ from octop_harness.backends.utils import (
     backend_file_exists,
     backend_file_exists_strict,
     backend_write_force,
+    guest_workspace_dir,
     is_complete_storage_path,
     materialize_storage_path,
 )
@@ -125,3 +126,18 @@ class TestMaterializeStoragePath:
     def test_must_exist_false_when_missing(self, tmp_path: Path) -> None:
         backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
         assert materialize_storage_path("/missing.png", backend=backend, must_exist=True) is None
+
+
+class TestGuestWorkspaceDir:
+    def test_defaults_to_workspace(self) -> None:
+        assert guest_workspace_dir() == "/workspace"
+        assert guest_workspace_dir(workspace_dir="") == "/workspace"
+
+    def test_mirrors_the_agent_workspace_dir(self) -> None:
+        assert guest_workspace_dir(workspace_dir="/home/octop/agents/AGT1") == "/home/octop/agents/AGT1"
+        assert guest_workspace_dir(workspace_dir="/.octop/workspaces/AGT1") == "/.octop/workspaces/AGT1"
+        assert guest_workspace_dir(workspace_dir="/custom/") == "/custom"
+
+    def test_rejects_escape(self) -> None:
+        with pytest.raises(ValueError, match="Invalid sandbox workspace"):
+            guest_workspace_dir(workspace_dir="/tmp/../etc")

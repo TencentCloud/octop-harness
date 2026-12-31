@@ -24,6 +24,7 @@ from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES
 from octop_harness.config import HarnessAgentConfig, ModelConfig, ProviderConfig
 from octop_harness.memory.policy import render_memory_policy_prompt
 from octop_harness.middleware.bootstrap import BOOTSTRAP_FILENAME, BOOTSTRAPPED_MARKER
+from octop_harness.middleware.current_time import TURN_TIME_KEY
 from octop_harness.middleware.skill_filter import render_slash_skill_prompt
 from octop_harness.observability.logging import _HANDLER_NAME, _log_agent_id
 from octop_harness.request import ChatRequest
@@ -1887,10 +1888,14 @@ async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
     mock_model_factory: Callable[[], Any],
     stub_create_deep_agent: Any,
     close_on_pause: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import contextlib
     from copy import deepcopy
     from types import SimpleNamespace
+
+    times = iter(["morning", "unrelated", "afternoon", "evening"])
+    monkeypatch.setattr("octop_harness.agent.turn_time_reference", lambda *args, **kwargs: next(times))
 
     seen: list[dict[str, Any]] = []
     closed: list[str] = []
@@ -1940,7 +1945,7 @@ async def test_hitl_resume_preserves_request_scope_across_nested_pauses(
             _ = [c async for c in nested]
         assert closed == ["stream", "stream", "resume"]
         _ = [c async for c in agent.resume_hitl("design-thread", [{"type": "approve"}])]
-        assert seen == [expected, expected]
+        assert seen == [{**expected, TURN_TIME_KEY: time} for time in ("afternoon", "evening")]
         assert "design-thread" not in agent._hitl_resume_configs
         assert "other-thread" in agent._hitl_resume_configs
     finally:
@@ -2010,7 +2015,7 @@ def test_summarization_factory_patch_is_exclusive() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resume_hitl_cancel_releases_in_flight() -> None:
+async def test_resume_hitl_cancel_releases_in_flight(cfg: HarnessAgentConfig) -> None:
     """Cancelling a hung resume_hitl stream must exit promptly and release _in_flight."""
     import asyncio
     import threading
@@ -2023,6 +2028,7 @@ async def test_resume_hitl_cancel_releases_in_flight() -> None:
         await asyncio.Event().wait()
 
     agent = object.__new__(HarnessAgent)
+    agent._config = cfg
     agent._lifecycle_lock = threading.Lock()
     agent._in_flight = 0
     agent._close_pending = False
@@ -2097,7 +2103,7 @@ async def test_iter_until_cancelled_bounds_uninterruptible_next_and_close() -> N
 
 
 @pytest.mark.asyncio
-async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event() -> None:
+async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event(cfg: HarnessAgentConfig) -> None:
     """An exiting stream must not remove a newer stream's cancel_event for the same thread_id."""
     import asyncio
     import threading
@@ -2109,6 +2115,7 @@ async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event() -> None
         yield {"type": "token", "content": "ok"}
 
     agent = object.__new__(HarnessAgent)
+    agent._config = cfg
     agent._lifecycle_lock = threading.Lock()
     agent._in_flight = 0
     agent._close_pending = False
@@ -2124,3 +2131,57 @@ async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event() -> None
     assert chunks == [{"type": "token", "content": "ok"}]
     assert agent._cancel_events.get("t-race") is newer_event
     assert agent._in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_hitl_merges_fallback_configurable_without_clobbering_cached(
+    cfg: HarnessAgentConfig,
+) -> None:
+    """Fallback configurable keys fill gaps after restart without overriding pause-time values or thread_id."""
+    import threading
+    from copy import deepcopy
+
+    seen: list[dict[str, Any]] = []
+
+    async def _resume(_thread_id: str, _decisions: object, config: dict[str, Any], **_kwargs: object):
+        seen.append(deepcopy(config["configurable"]))
+        yield {"type": "token", "content": "ok"}
+
+    agent = object.__new__(HarnessAgent)
+    agent._config = cfg
+    agent._lifecycle_lock = threading.Lock()
+    agent._in_flight = 0
+    agent._close_pending = False
+    agent._cancel_events = {}
+    agent._hitl_resume_configs = {}
+    agent._file_changes = MagicMock()
+    agent._file_change_scope_alias = {}
+    agent._capture_scope_for = MagicMock(return_value=None)
+    agent._get_protocol = MagicMock(return_value=MagicMock(resume_stream=_resume))
+
+    # Empty cache (simulates restart): fallback keys apply, thread_id cannot be clobbered.
+    _ = [
+        c
+        async for c in agent.resume_hitl(
+            "t-1",
+            [{"type": "approve"}],
+            configurable={"workspace_cwd": "/proj", "workspace_id": "ws-1", "thread_id": "bad"},
+        )
+    ]
+    assert seen[-1]["thread_id"] == "t-1"
+    assert seen[-1]["workspace_cwd"] == "/proj"
+    assert seen[-1]["workspace_id"] == "ws-1"
+
+    # Cached pause-time value takes precedence over fallback.
+    agent._hitl_resume_configs["t-2"] = {"configurable": {"thread_id": "t-2", "workspace_cwd": "/original"}}
+    _ = [
+        c
+        async for c in agent.resume_hitl(
+            "t-2",
+            [{"type": "approve"}],
+            configurable={"workspace_cwd": "/fallback", "workspace_id": "ws-2"},
+        )
+    ]
+    assert seen[-1]["thread_id"] == "t-2"
+    assert seen[-1]["workspace_cwd"] == "/original"
+    assert seen[-1]["workspace_id"] == "ws-2"

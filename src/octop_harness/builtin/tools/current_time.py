@@ -57,6 +57,23 @@ def _resolve_now(tz: str | None, default_timezone: str | None) -> datetime:
     return datetime.now().astimezone()
 
 
+def turn_time_reference(default_timezone: str | None, *, language: str) -> str:
+    """Render a minute-resolution reference using the same clock as current_time."""
+    try:
+        now = _resolve_now(None, default_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        # An invalid deployment setting must not break every chat or label
+        # the machine's local time with the unresolvable zone.
+        now = _resolve_now(None, None)
+        default_timezone = None
+    zone = default_timezone or now.tzname()
+    offset = now.strftime("%z")
+    utc = f"UTC{offset[:3]}:{offset[3:5]}"
+    label = f"{zone}, {utc}" if zone else utc
+    weekdays = _WEEKDAY_EN if language == "en" else _WEEKDAY_ZH
+    return f"{now:%Y-%m-%d %H:%M} ({weekdays[now.weekday()]}, {label})"
+
+
 class CurrentTimeTool:
     def __init__(self, default_timezone: str | None = None) -> None:
         self._default_timezone = default_timezone

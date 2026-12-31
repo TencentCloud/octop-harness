@@ -686,7 +686,8 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         rendered = ""
         candidates: tuple[RecallCandidate, ...] | None = ()
         try:
-            query = _stringify_content(message.content).strip()
+            # Recall takes a text query. The API message keeps its structured media blocks.
+            query = message.text.strip()
             configurable = _get_configurable(runtime)
             thread_id = _opt_id(configurable, "thread_id")
             session_id = _opt_id(configurable, "session_id") or thread_id

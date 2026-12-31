@@ -83,6 +83,7 @@
 
 - `HarnessAgentManager` —— 持有 Agent 注册表，可在单个进程中创建、列举与流式调用多个 Agent。
 - `HarnessAgent` —— 提供 `call`、`stream`、`stream_events`、`aget_history` 与 `cancel`。
+- 主对话默认附带本轮开始的日期、星期、时分和时区。使用 `default_timezone` 或系统本地时区，工具调用期间保持一致，显式恢复任务时刷新。时间说明只随请求发送，不写入历史。设置 `HarnessAgentConfig(inject_current_time=False)` 可关闭说明并保留 `current_time` 工具。
 - 通过 LangGraph `AsyncSqliteSaver`（或 octop-memory 检查点）实现可恢复对话。
 
 
@@ -102,6 +103,7 @@
 - 用户说「记住」时，Agent 使用 `memory_save(content, topic, kind)` 直接保存到 octop-memory；当前对话模型选择 Fact、Preference、Decision 或 Task，不增加分类模型调用。省略仍为 Fact，类别与主题、实体类型分别处理。分类保存依赖配套且尚未发布的 memory `save(kind=...)` API；连接旧版时会明确提示升级，不静默降级为事实。应先发布并接入 memory；在支持该 API 的版本发布前，依赖声明保留现有正式版。历史事实不变，保存 Task 不创建定时提醒。`memory_search` / `memory_get` 用于补充历史召回。
 - 在同一会话追问“它的端口是多少”时，`memory_search` 从运行配置读取当前线程，交给支持 `thread_id` 的记忆服务解析指代并排除本线程的原始消息。无需为模型添加参数。未提供线程或使用旧接口时仍可独立搜索。
 - 记忆服务提供说话人时，原话预览会标明用户、助手或工具。时间是消息记录时间，可能与提到的事件时间不同。通过相同路径用 `memory_get` 回读原话。对于能识别的两项合计问题，工具会标明两项分别出现在第几条用户原话里。若一项只在助手消息中出现、预览缺项或预览完全相同，工具会提醒核实。提示依赖搜索措辞，请按路径核实原话和实际发生次数。
+- 更正已有事实时，用 `memory_search` 和 `memory_get` 核实 `atom/<id>.md` 路径，再调用 `memory_save(content="更正后的完整文本", replace_path=path)`。旧版本归档，只保留一条有效事实。路径不存在或已失效时不会新增记忆。若工具缺少 `replace_path`，应告知用户无法更正并保持原记录不变。
   CI 分别验证已发布记忆库的兼容行为，以及固定到配套 memory PR 源码 revision 的分类契约。
 - 自动召回在每轮首次调用模型前冻结，以带 source/role 标记的历史引用追加在当前用户原文和附件之后，让公共请求前缀尽可能延伸到完整用户输入。系统规则禁止把引用里的旧问题当成新请求；系统提示在各轮保持稳定，工具续跑和后续轮次复用历史快照，不刷新先前的召回。checkpoint 精确重放已有 v1 快照，聊天历史和记忆采集仍保留用户原文。
 - 排查召回时，将 `octop_harness.middleware.memory` 日志级别设为 DEBUG。`recall_inject` 会记录 `query_chars` 和 `query_sha256`：对实际传入 recall 的完整查询去除首尾空白后，以 UTF-8 计算 SHA-256，取前 16 位十六进制字符。按同样方法计算疑似查询的指纹即可检索、对账；长查询不会在计算前被截断，日志不输出查询原文。
@@ -144,7 +146,7 @@
 
 ## 如何使用
 
-当前版本：**1.0.15**。更新内容见[发布说明](CHANGELOG.md)。
+当前版本：**1.0.19**。更新内容见[发布说明](CHANGELOG.md)。
 
 
 
@@ -221,6 +223,12 @@ async for chunk in agent.stream(request):
 ```
 
 
+
+### 模型中断后继续执行
+
+使用 LangGraph 协议时，宿主可在 `request.metadata["octop_turn_id"]` 中设置服务端生成的轮次 ID，并给 `agent.stream` 传入同步回调 `on_model_failure`。回调接收异常和断点摘要。对于可恢复的异常，返回等待秒数，超过本轮预算时返回 `None` 让原异常继续抛出。等待结束后，协议再次核对唯一待执行的模型节点，使用空输入续图，向宿主发送 `turn.retrying` 进度事件。
+
+用户事后手动继续时，宿主重新校验身份与工具权限，沿用原线程，分配新轮次 ID，消息列表传空，`resume_checkpoint` 只能使用服务端保存的断点摘要。审批仍走 `resume_hitl`。本功能需要启用 checkpointer 并保证每个线程同时只有一个执行者。
 
 ## 文档
 

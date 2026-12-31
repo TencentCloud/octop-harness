@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import importlib
+import ipaddress
 import json
 import os
 import shlex
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import PurePosixPath
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from deepagents.backends.protocol import (
     FILE_NOT_FOUND,
@@ -26,6 +30,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 
 from octop_harness.backends.utils import (
+    guest_workspace_dir,
     sandbox_read_bytes_range,
     sandbox_read_text_bounded,
     sandbox_stat_file,
@@ -42,6 +47,22 @@ def _load_sdk(preferred: str | None) -> Any:
             if exc.name != name:
                 raise
     raise ImportError("Install octop-harness[cubesandbox] or octop-harness[cubesandbox-native].")
+
+
+def _proxy_ip_from_url(url: str | None) -> str | None:
+    """Return an IP that can bypass ``*.cube.app`` DNS for *url*, if any."""
+    if not url:
+        return None
+    host = urlsplit(url.strip()).hostname
+    if not host:
+        return None
+    if host == "localhost":
+        return "127.0.0.1"
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    return host
 
 
 def _virtual_path(path: str) -> PurePosixPath:
@@ -61,8 +82,10 @@ class CubeSandbox(BaseSandbox):
     The native SDK takes precedence when installed. Each backend receives its
     own connection settings. Closing the backend releases the local handle.
 
-    Agent files live under :attr:`sandbox_workspace_dir` (default ``/workspace``).
-    The directory is created when the sandbox is attached. Virtual paths such as
+    Agent files live under :attr:`sandbox_workspace_dir`. Pass the same
+    ``workspace_dir`` used by local backends so each expert keeps an independent
+    guest tree; omitted values fall back to ``/workspace``. The directory is
+    created when the sandbox is attached. Virtual paths such as
     ``/inbound/note.txt`` are written there, and ``execute`` uses that directory
     as its working directory. Object-storage backup archives the same tree.
     """
@@ -86,8 +109,10 @@ class CubeSandbox(BaseSandbox):
         octop_agent: str | None = None,
         octop_scope: str = "agent",
         lock_dsn: str | None = None,
+        sandbox_id: str | None = None,
         restore_workspace: Callable[[CubeSandbox], None] | None = None,
         workspace_backup: Any | None = None,
+        workspace_dir: str | None = None,
         reuse_only: bool = False,
     ) -> None:
         if timeout <= 0 or command_timeout <= 0:
@@ -98,6 +123,7 @@ class CubeSandbox(BaseSandbox):
             raise ValueError("octop_scope must be 'agent' or 'user'")
         if bool(octop_user) != bool(octop_agent):
             raise ValueError("octop_user and octop_agent must be configured together")
+        self._guest_workspace = guest_workspace_dir(workspace_dir=workspace_dir)
         if workspace_backup is not None:
             if restore_workspace is not None:
                 raise ValueError("Pass either restore_workspace or workspace_backup, not both")
@@ -110,11 +136,12 @@ class CubeSandbox(BaseSandbox):
             self._attach(sandbox)
         elif octop_user and octop_agent:
             metadata = {"octop_user": octop_user, "octop_agent": octop_agent, "octop_scope": octop_scope}
-            self._attach_managed(template, timeout, metadata, lock_dsn, restore_workspace, reuse_only)
+            bound_id = str(sandbox_id).strip() if sandbox_id else None
+            self._attach_managed(template, timeout, metadata, lock_dsn, restore_workspace, reuse_only, bound_id)
         else:
-            if restore_workspace is not None or reuse_only:
-                raise ValueError("Workspace restoration and reuse require managed sandbox metadata")
-            self._attach(self._create(template, timeout, None))
+            if restore_workspace is not None or reuse_only or sandbox_id:
+                raise ValueError("Workspace restoration, reuse, and sandbox_id require managed sandbox metadata")
+            self._attach_created(self._create(template, timeout, None))
 
     def _connection_options(
         self,
@@ -130,8 +157,14 @@ class CubeSandbox(BaseSandbox):
         connection = {name: value for name, value in options.items() if value is not None}
         if self._sdk.__name__ == "cubesandbox":
             # The native SDK documents CUBE_PROXY_NODE_IP; honour it so a host
-            # reached over a tunnel needs no per-agent spec keys.
-            proxy_node_ip = proxy_node_ip or os.environ.get("CUBE_PROXY_NODE_IP")
+            # reached over a tunnel needs no per-agent spec keys. When the API
+            # URL is already an IP, reuse it so *.cube.app does not need DNS.
+            proxy_node_ip = (
+                proxy_node_ip
+                or os.environ.get("CUBE_PROXY_NODE_IP")
+                or _proxy_ip_from_url(os.environ.get("E2B_SANDBOX_URL"))
+                or _proxy_ip_from_url(endpoint)
+            )
             if sandbox_domain is not None:
                 connection["sandbox_domain"] = sandbox_domain
             if proxy_node_ip is not None:
@@ -153,21 +186,22 @@ class CubeSandbox(BaseSandbox):
         lock_dsn: str | None,
         restore_workspace: Callable[[CubeSandbox], None] | None,
         reuse_only: bool,
+        sandbox_id: str | None,
     ) -> None:
-        dsn = lock_dsn or os.environ.get("OCTOP_CUBESANDBOX_LOCK_DSN")
-        if not dsn:
-            raise ValueError("Managed CubeSandbox requires OCTOP_CUBESANDBOX_LOCK_DSN or lock_dsn")
+        dsn = (lock_dsn or os.environ.get("OCTOP_CUBESANDBOX_LOCK_DSN") or "").strip() or None
         identity = dict(metadata)
         if metadata["octop_scope"] == "user":
             del identity["octop_agent"]
-        with _creation_lock(dsn, identity):
-            sandbox = self._connect_existing(identity)
+        with _managed_lock(dsn, identity):
+            sandbox = self._connect_bound(sandbox_id, identity) if sandbox_id else None
+            if sandbox is None:
+                sandbox = self._connect_existing(identity)
             if sandbox is not None:
                 self._attach(sandbox)
                 return
             if reuse_only:
                 raise CubeSandboxMissingError("No CubeSandbox exists for this Octop workspace")
-            self._attach(self._create(template, timeout, metadata))
+            self._attach_created(self._create(template, timeout, metadata))
             if restore_workspace is not None:
                 try:
                     restore_workspace(self)
@@ -180,6 +214,21 @@ class CubeSandbox(BaseSandbox):
         self._id = str(sandbox.sandbox_id)
         self._kill = sandbox.kill
         self._ensure_workspace_dir()
+
+    def _attach_created(self, sandbox: Any) -> None:
+        """Attach a sandbox this process just created, and kill it if attach fails."""
+        try:
+            self._attach(sandbox)
+        except Exception:
+            killer = getattr(sandbox, "kill", None)
+            if callable(killer):
+                with contextlib.suppress(Exception):
+                    killer()
+            closer = getattr(sandbox, "close", None)
+            if callable(closer):
+                with contextlib.suppress(Exception):
+                    closer()
+            raise
 
     def _ensure_workspace_dir(self) -> None:
         """Create the guest workspace directory. Does not depend on it already existing."""
@@ -197,6 +246,33 @@ class CubeSandbox(BaseSandbox):
             lifecycle={"on_timeout": "pause", "auto_resume": True},
             **self._connection,
         )
+
+    def _connect_bound(self, sandbox_id: str, identity: dict[str, str]) -> Any:
+        """Reconnect by persisted ID and reject a sandbox that belongs to someone else."""
+        assert self._sdk is not None
+        try:
+            sandbox = self._sdk.Sandbox.connect(sandbox_id, **self._connection)
+        except Exception as exc:
+            if not self._sdk_error(exc, "SandboxNotFoundError", "SandboxNotFoundException"):
+                raise
+            return None
+        metadata = self._sandbox_metadata(sandbox)
+        if metadata and not all(metadata.get(key) == value for key, value in identity.items()):
+            closer = getattr(sandbox, "close", None)
+            if callable(closer):
+                closer()
+            raise RuntimeError("CubeSandbox id does not match this Octop workspace")
+        return sandbox
+
+    def _sandbox_metadata(self, sandbox: Any) -> dict[str, str]:
+        getter = getattr(sandbox, "get_info", None)
+        if not callable(getter):
+            return {}
+        info = getter()
+        raw = info.get("metadata") if isinstance(info, dict) else getattr(info, "metadata", None)
+        if not isinstance(raw, dict):
+            return {}
+        return {str(key): str(value) for key, value in raw.items()}
 
     def _connect_existing(self, identity: dict[str, str]) -> Any:
         assert self._sdk is not None
@@ -232,7 +308,7 @@ class CubeSandbox(BaseSandbox):
     @property
     def sandbox_workspace_dir(self) -> str:
         """Return the persistent workspace path inside the guest."""
-        return self._workspace_backup.sandbox_dir if self._workspace_backup is not None else "/workspace"
+        return self._workspace_backup.sandbox_dir if self._workspace_backup is not None else self._guest_workspace
 
     @property
     def id(self) -> str:
@@ -599,6 +675,33 @@ class CubeSandbox(BaseSandbox):
         return int(self._workspace_backup.archive(self))
 
 
+_CREATION_LOCKS_GUARD = threading.Lock()
+_CREATION_LOCKS: dict[tuple[tuple[str, str], ...], threading.Lock] = {}
+
+
+@contextmanager
+def _process_creation_lock(identity: dict[str, str]) -> Iterator[None]:
+    """Serialize managed lookup and creation within this process."""
+    key = tuple(sorted((str(k), str(v)) for k, v in identity.items()))
+    with _CREATION_LOCKS_GUARD:
+        lock = _CREATION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CREATION_LOCKS[key] = lock
+    with lock:
+        yield
+
+
+@contextmanager
+def _managed_lock(dsn: str | None, identity: dict[str, str]) -> Iterator[None]:
+    if dsn:
+        with _creation_lock(dsn, identity):
+            yield
+        return
+    with _process_creation_lock(identity):
+        yield
+
+
 @contextmanager
 def _creation_lock(dsn: str, identity: dict[str, str]) -> Iterator[None]:
     """Serialize discovery and creation across harness processes."""
@@ -622,4 +725,23 @@ def _native_timeout(exc: Exception) -> bool:
     return isinstance(exc, httpx.TimeoutException)
 
 
-__all__ = ["CubeSandbox", "CubeSandboxMissingError"]
+def destroy_cube_sandbox(spec: dict[str, Any]) -> bool:
+    """Reconnect to a managed CubeSandbox and destroy it.
+
+    Returns ``True`` when an existing sandbox was found and destroyed, or
+    ``False`` when no matching sandbox exists.
+    """
+    kwargs = {key: value for key, value in spec.items() if key != "type"}
+    kwargs["reuse_only"] = True
+    try:
+        sandbox = CubeSandbox(**kwargs)
+    except CubeSandboxMissingError:
+        return False
+    try:
+        sandbox.destroy()
+    finally:
+        sandbox.close()
+    return True
+
+
+__all__ = ["CubeSandbox", "CubeSandboxMissingError", "destroy_cube_sandbox"]

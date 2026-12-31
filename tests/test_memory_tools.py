@@ -87,6 +87,61 @@ class TestBuildMemoryTools:
         assert service.save_calls == [{"content": "User prefers dark mode", "topic": "preferences"}]
         assert "saved" in result.lower()
 
+    def test_correcting_a_search_hit_keeps_one_live_fact(self, tmp_path: Path) -> None:
+        memory = Memory("test", backend_config={"db_path": str(tmp_path / "memory.sqlite")})
+        try:
+            service = MemoryService(memory, host="octop-harness")
+            tools = {tool.name: tool for tool in build_memory_tools(service)}
+            save = tools["memory_save"]
+            save.invoke({"content": "The staging cluster is kestrel-stg."})
+            [original] = memory.list_atoms()
+            path = f"atom/{original.id}.md"
+            assert path in tools["memory_search"].invoke({"query": "kestrel-stg"})
+            assert "kestrel-stg." in tools["memory_get"].invoke({"path": path})
+            corrected = "The staging cluster is kestrel-stg2."
+            result = save.invoke({"content": corrected, "replace_path": path})
+
+            [live] = memory.list_atoms()
+            assert live.assertion == corrected
+            assert f"atom/{live.id}.md" in result
+            assert memory.get_atom(original.id).superseded_by == live.id
+            assert live.candidate_id == original.candidate_id
+            assert len(memory.list_raw()) == len(memory.list_candidates()) == 1
+            [edit] = [entry for entry in memory.list_journal() if entry.action == "user_edit"]
+            assert edit.actor == "auto"
+            assert "unchanged" in save.invoke({"content": corrected, "replace_path": f"atom/{live.id}.md"})
+
+            # A stale search result must never turn a retry into an insert.
+            assert "failed" in save.invoke({"content": "Other", "replace_path": path})
+            assert memory.list_atoms() == [live]
+            assert len(memory.list_atoms(include_deprecated=True)) == 2
+        finally:
+            memory.backend.close()
+
+    @pytest.mark.parametrize("path", ["", "invalid", "USER.md", "page/a.md", "raw/2026-01-01/a.md", "atom/a.md"])
+    def test_invalid_or_unsupported_correction_never_falls_back_to_save(self, path: str) -> None:
+        service = _FakeService()
+        save = next(t for t in build_memory_tools(service) if t.name == "memory_save")
+        result = save.invoke({"content": "Corrected fact", "replace_path": path})
+        assert "failed" in result
+        assert service.save_calls == []
+
+    def test_correction_failure_cannot_append_or_disclose_backend_details(self, tmp_path: Path) -> None:
+        memory = Memory("test", backend_config={"db_path": str(tmp_path / "memory.sqlite")})
+        try:
+            service = MemoryService(memory)
+            save = next(t for t in build_memory_tools(service) if t.name == "memory_save")
+            node = service.save("Original fact")
+            args = {"content": "Corrected fact", "replace_path": f"atom/{node.atom_id}.md"}
+            with patch.object(memory, "replace_atom", side_effect=ValueError("private storage details")):
+                result = save.invoke(args)
+                assert "failed" in result and "private" not in result
+            assert "failed" in save.invoke({**args, "topic": "new topic"})
+            assert "failed" in save.invoke({**args, "kind": "Task"})
+            assert [a.assertion for a in memory.list_atoms(include_deprecated=True)] == ["Original fact"]
+        finally:
+            memory.backend.close()
+
     def test_memory_save_rejects_empty_content(self) -> None:
         service = _FakeService()
         save = next(t for t in build_memory_tools(service) if t.name == "memory_save")

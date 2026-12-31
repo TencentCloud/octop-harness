@@ -23,6 +23,7 @@ from pydantic import PrivateAttr
 from octop_harness.agent import HarnessAgent
 from octop_harness.config import HarnessAgentConfig, ModelConfig, ProviderConfig
 from octop_harness.llm.factory import ChatModelFactory
+from octop_harness.middleware.turn_note import is_turn_note
 from octop_harness.request import ChatRequest
 
 pytestmark = pytest.mark.filterwarnings("ignore:Direct attribute assignment to ModelRequest.model:DeprecationWarning")
@@ -55,8 +56,10 @@ class ProbeModel(BaseChatModel):
     async def _agenerate(
         self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any
     ) -> ChatResult:
-        self._inputs.append([_message(message) for message in messages])
-        last = messages[-1]
+        # The probe compares conversation messages, not request-only notes.
+        history = [message for message in messages if not is_turn_note(message)]
+        self._inputs.append([_message(message) for message in history])
+        last = history[-1]
         text = str(last.text)
         if isinstance(last, ToolMessage):
             parts = last.tool_call_id.split("-")
