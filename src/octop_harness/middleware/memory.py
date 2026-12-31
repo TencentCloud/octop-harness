@@ -11,8 +11,8 @@ Hooks the langgraph model loop to:
 3. **Append a daily JSONL log** under ``jsonl_dir`` for ops debugging.
 
 The MemoryService and JSONL sinks are independent; either can be used on
-its own. Capture runs on background threads; recall is synchronous before the
-first model call of a user turn, then reused through tool calls and resumes.
+its own. Capture runs on background threads. The first model call waits for
+recall (off the event loop for async calls), then tools and resumes reuse it.
 
 Fail-soft: any IO / RPC error during write or recall is logged at
 ``WARNING`` and never raised.
@@ -20,6 +20,7 @@ Fail-soft: any IO / RPC error during write or recall is logged at
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -493,19 +494,10 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         try:
             messages = _extract_messages(state)
             self._cursors[threading.get_ident()] = len(messages)
-            if (
-                self._service is not None
-                and self._recall_inject_enabled
-                and messages
-                and isinstance(messages[-1], HumanMessage)
-                and not has_recall_snapshot(messages[-1])
-            ):
-                manual_context = {
-                    str(path).replace("\\", "/").rsplit("/", 1)[-1]: body
-                    for path, body in state.get("memory_contents", {}).items()
-                    if str(path).replace("\\", "/").rsplit("/", 1)[-1] in {"USER.md", "MEMORY.md"}
-                }
-                stamped = self._prepare_recall(messages[-1], runtime, manual_context=manual_context or None)
+            pending = self._recall_inputs(state, messages)
+            if pending is not None:
+                message, manual_context = pending
+                stamped = self._prepare_recall(message, runtime, manual_context=manual_context)
                 return {"messages": [stamped]}
         except Exception:  # pragma: no cover - never raise into the user turn; pylint: disable=broad-except
             logger.warning("MemoryMiddleware before_model failed", exc_info=True)
@@ -597,7 +589,21 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
             logger.warning("MemoryMiddleware after_model failed", exc_info=True)
 
     async def abefore_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
-        return self.before_model(state, runtime)
+        """Wait for fresh recall without blocking other work on the event loop."""
+        messages: list[BaseMessage] = []
+        update = None
+        try:
+            messages = _extract_messages(state)
+            pending = self._recall_inputs(state, messages)
+            if pending is not None:
+                message, manual_context = pending
+                stamped = await self._aprepare_recall(message, runtime, manual_context=manual_context)
+                update = {"messages": [stamped]}
+        except Exception:  # pragma: no cover - never raise into the user turn; pylint: disable=broad-except
+            logger.warning("MemoryMiddleware abefore_model failed", exc_info=True)
+        # Keep the cursor on the caller's thread and out of other turns' reach during recall.
+        self._cursors[threading.get_ident()] = len(messages)
+        return update
 
     async def aafter_model(self, state: Any, runtime: Any) -> None:
         self.after_model(state, runtime)
@@ -678,6 +684,42 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
     # ------------------------------------------------------------------
     # Read-path helper (recall injection)
     # ------------------------------------------------------------------
+
+    def _recall_inputs(
+        self, state: Any, messages: list[BaseMessage]
+    ) -> tuple[HumanMessage, dict[str, str] | None] | None:
+        if self._service is None or not self._recall_inject_enabled or not messages:
+            return None
+        message = messages[-1]
+        if not isinstance(message, HumanMessage) or has_recall_snapshot(message):
+            return None
+        manual_context = {
+            str(path).replace("\\", "/").rsplit("/", 1)[-1]: body
+            for path, body in state.get("memory_contents", {}).items()
+            if str(path).replace("\\", "/").rsplit("/", 1)[-1] in {"USER.md", "MEMORY.md"}
+        }
+        return message, manual_context or None
+
+    async def _aprepare_recall(
+        self, message: HumanMessage, runtime: Any, *, manual_context: dict[str, str] | None
+    ) -> HumanMessage:
+        def run() -> HumanMessage | None:
+            # Cancelling the await cannot stop a running thread. Keep the database
+            # alive until that thread finishes, even if the graph has already exited.
+            if not self._try_start_background():
+                return None
+            try:
+                return self._prepare_recall(message, runtime, manual_context=manual_context)
+            finally:
+                self._finish_background()
+
+        try:
+            stamped = await asyncio.to_thread(run)
+            if stamped is not None:
+                return stamped
+        except Exception:
+            logger.warning("MemoryMiddleware async recall failed", exc_info=True)
+        return stamp_recall_snapshot(message, "", candidates=())
 
     def _prepare_recall(
         self, message: HumanMessage, runtime: Any, *, manual_context: dict[str, str] | None = None
@@ -961,11 +1003,16 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                 self._manual_review_running = False
                 self._manual_review_again = False
 
-    def _submit_background(self, fn: Callable[[], None], *, label: str, background: bool = True) -> bool:
+    def _try_start_background(self) -> bool:
         with self._background_condition:
             if self._background_paused or self._background_shutdown:
                 return False
             self._background_active += 1
+            return True
+
+    def _submit_background(self, fn: Callable[[], None], *, label: str, background: bool = True) -> bool:
+        if not self._try_start_background():
+            return False
 
         def run() -> None:
             try:
