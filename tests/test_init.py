@@ -80,9 +80,11 @@ def agent(cfg: HarnessAgentConfig) -> HarnessAgent:
 def test_reply_language_follows_memory_body() -> None:
     """The language rule is after workspace files, inside the memory block."""
     wrapped = memory_system_prompt(language="zh").format(agent_memory="SOUL in English")
-    assert wrapped.index("SOUL in English") < wrapped.index("简体中文")
+    assert wrapped.index("SOUL in English") < wrapped.index("language of the user's latest message")
     assert render_reply_language_prompt(language="en") in memory_system_prompt(language="en")
     assert "{agent_memory}" in memory_system_prompt(language="en")
+    assert "use Simplified Chinese" in render_reply_language_prompt(language="zh")
+    assert "use English" in render_reply_language_prompt(language="en")
 
 
 class TestInitWorkspaceInstanceMethod:

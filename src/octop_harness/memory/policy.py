@@ -216,14 +216,19 @@ def render_reply_language_prompt(*, language: str) -> str:
     outranks those files. It lives in that same memory block, which already
     carries the prompt-cache breakpoint, so the cached prefix before the
     block stays unchanged.
+
+    Follows the language of the user's latest message instead of forcing a
+    fixed language: an English message gets an English reply even when the
+    configured locale is Chinese, and vice versa. ``language`` only picks the
+    fallback used when the message language is unclear.
     """
-    if language == "en":
-        return (
-            "Use English for replies and for thinking the user can see, "
-            "ahead of skill files and persona text in any other language. "
-            "Keep code, commands, error text, and tool names unchanged."
-        )
-    return "回复和思考过程使用简体中文, 优先于技能文件和人设里的其他语言。代码、命令、报错原文和工具名保持原样。"
+    fallback = "English" if language == "en" else "Simplified Chinese"
+    return (
+        "Reply and think in the language of the user's latest message, "
+        "ahead of skill files and persona text in any other language. "
+        "Keep code, commands, error text, and tool names unchanged. "
+        f"When the language of the latest message is unclear, use {fallback}."
+    )
 
 
 def memory_system_prompt(*, language: str) -> str:
