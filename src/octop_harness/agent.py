@@ -729,6 +729,7 @@ class HarnessAgent:
         protocol: str | None = None,
         durability: Durability | None = None,
         subgraphs: bool = False,
+        configurable: dict[str, Any] | None = None,
     ) -> AsyncGenerator[Any, None]:
         """Resume a paused interrupt, retaining its process-local request scope.
 
@@ -738,6 +739,8 @@ class HarnessAgent:
         Pass ``durability`` to override the default for this resume.
         Pass ``subgraphs=True`` to keep nested subagent events, tagged with the
         parent task call, on the resumed stream.
+        Pass ``configurable`` to supply fallback entries (e.g. after a restart)
+        without overwriting ``thread_id`` or pause-time values.
         """
         proto = self._get_protocol(protocol)
         resume_stream = getattr(proto, "resume_stream", None)
@@ -746,6 +749,10 @@ class HarnessAgent:
             raise ValueError(msg)
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
+        if configurable:
+            for key, value in configurable.items():
+                if key != "thread_id" and value is not None:
+                    config["configurable"].setdefault(key, value)
         self._stamp_turn_time(config)
         # The paused invocation's directory, checked again because time has passed.
         earlier = turn_working_dir(config["configurable"])
@@ -1822,7 +1829,6 @@ class HarnessAgent:
                     else cfg.workspace_dir
                 ),
                 workspace=self._workspace,
-                working_directory=cfg.working_directory,
                 protect_user_memory=manual_documents_locked(
                     memory_enabled=cfg.memory_enabled,
                     policy=cfg.manual_document_policy,
@@ -2102,29 +2108,28 @@ class HarnessAgent:
         work_dir = self._agent_visible_workspace_dir()
         # Model guidance for the stable workspace default and opt-in document bases.
         work_dir_text = work_dir.as_posix()
-        directive = ""
-        if cfg.working_directory is None:
-            directive = (
-                f"Your working directory is {work_dir_text}. "
-                "Keep routine filesystem tool paths (ls, read_file, write_file, "
-                "edit_file, glob, grep) inside this workspace — prefer relative paths "
-                f"such as `.` or `SOUL.md`, or paths under {work_dir_text} "
-                f"(e.g. `{work_dir_text.rstrip('/')}/notes.txt`). "
-                "Relative filesystem paths resolve from this workspace by default. "
-                "When following a relative reference from a file, pass that file's "
-                "containing absolute directory as `base_dir`; the runtime consumes "
-                "that argument before the filesystem tool runs. For execute, pass "
-                "that directory as `cwd` when a command must run beside the file. "
-                "Do not treat `/` as the workspace: `/` is the backend root "
-                "(often the user home directory on Windows). "
-                "For glob, a relative path such as `.` or `docs` is this workspace, and "
-                "path='/' searches from the backend root. Patterns such as `*`, `**`, "
-                "`**/*`, and `*.md` need that path; do not omit it. "
-                "Do not invent host home prefixes like `/home/...` or `/Users/...`. "
-                "Leave the workspace only when the user explicitly asks. "
-                "For new AI-generated artifacts, prefer a subdirectory such as "
-                "`generated/` over the workspace root."
-            )
+        directive = (
+            "Active project instructions override these workspace defaults, including the meaning of `/`. "
+            f"Your working directory is {work_dir_text}. "
+            "Keep routine filesystem tool paths (ls, read_file, write_file, "
+            "edit_file, glob, grep) inside this workspace — prefer relative paths "
+            f"such as `.` or `SOUL.md`, or paths under {work_dir_text} "
+            f"(e.g. `{work_dir_text.rstrip('/')}/notes.txt`). "
+            "Relative filesystem paths resolve from this workspace by default. "
+            "When following a relative reference from a file, pass that file's "
+            "containing absolute directory as `base_dir`; the runtime consumes "
+            "that argument before the filesystem tool runs. For execute, pass "
+            "that directory as `cwd` when a command must run beside the file. "
+            "Do not treat `/` as the workspace: `/` is the backend root "
+            "(often the user home directory on Windows). "
+            "For glob, a relative path such as `.` or `docs` is this workspace, and "
+            "path='/' searches from the backend root. Patterns such as `*`, `**`, "
+            "`**/*`, and `*.md` need that path; do not omit it. "
+            "Do not invent host home prefixes like `/home/...` or `/Users/...`. "
+            "Leave the workspace only when the user explicitly asks. "
+            "For new AI-generated artifacts, prefer a subdirectory such as "
+            "`generated/` over the workspace root."
+        )
         if cfg.media_generation is None:
             directive += (
                 " Image, video, and 3D generation tools are not configured in this runtime. "
@@ -2143,7 +2148,7 @@ class HarnessAgent:
         kwargs["system_prompt"] = (
             base_prompt
             + "\n\n"
-            + directive.strip()
+            + directive
             + "\n\n"
             + render_memory_policy_prompt(
                 language=cfg.language,

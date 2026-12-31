@@ -37,6 +37,7 @@ def mock_opensandbox() -> Any:
     conn_cls = MagicMock()
     sandbox_sync = MagicMock()
     sandbox_sync.create.return_value = sandbox
+    sandbox_sync.connect.return_value = sandbox
 
     write_entry = MagicMock()
     run_opts = MagicMock()
@@ -99,6 +100,25 @@ class TestLifecycle:
         backend.close()
         assert sandbox.destroy.call_count == 1
 
+    def test_persistent_reconnects_by_id_and_keeps_on_close(self, mock_opensandbox: Any) -> None:
+        sandbox_sync, sandbox, _conn = mock_opensandbox
+        backend = resolve_backend(
+            {
+                "type": "opensandbox",
+                "image": "python:3.12",
+                "domain": "localhost:8080",
+                "lifecycle": "persistent",
+                "sandbox_id": "osb-test-id",
+            }
+        )
+        sandbox_sync.connect.assert_called_once()
+        sandbox_sync.create.assert_not_called()
+        assert backend.id == "osb-test-id"
+        backend.close()
+        sandbox.destroy.assert_not_called()
+        backend.destroy()
+        sandbox.destroy.assert_called_once()
+
     def test_upload_and_download(self, mock_opensandbox: Any) -> None:
         _sync, sandbox, _conn = mock_opensandbox
         backend = resolve_backend({"type": "opensandbox", "domain": "127.0.0.1:8080"})
@@ -151,3 +171,37 @@ class TestLifecycle:
         backend = resolve_backend({"type": "opensandbox", "domain": "127.0.0.1:8080"})
         with pytest.raises(OSError, match="missing"):
             backend.move_path("/skills/old", "/skills/new")
+
+    def test_user_scope_isolates_each_expert_workspace(self, mock_opensandbox: Any) -> None:
+        _sync, sandbox, _conn = mock_opensandbox
+        first = resolve_backend(
+            {
+                "type": "opensandbox",
+                "domain": "127.0.0.1:8080",
+                "octop_scope": "user",
+                "octop_agent": "AGT1",
+            },
+            workspace_dir="/home/octop/agents/AGT1",
+        )
+        second = resolve_backend(
+            {
+                "type": "opensandbox",
+                "domain": "127.0.0.1:8080",
+                "octop_scope": "user",
+                "octop_agent": "AGT2",
+            },
+            workspace_dir="/home/octop/agents/AGT2",
+        )
+        assert first.sandbox_workspace_dir == "/home/octop/agents/AGT1"
+        assert second.sandbox_workspace_dir == "/home/octop/agents/AGT2"
+        mkdir_cmds = [call.args[0] for call in sandbox.commands.run.call_args_list]
+        assert "mkdir -p -- /home/octop/agents/AGT1" in mkdir_cmds
+        assert "mkdir -p -- /home/octop/agents/AGT2" in mkdir_cmds
+        first.upload_files([("/SOUL.md", b"one")])
+        from opensandbox.models.filesystem import WriteEntry
+
+        WriteEntry.assert_any_call(path="/home/octop/agents/AGT1/SOUL.md", data=b"one", mode=0o644)
+        first.mkdir_path("/skills")
+        command = sandbox.commands.run.call_args.args[0]
+        assert command.startswith("cd -- /home/octop/agents/AGT1 || exit $?\n")
+        assert "/home/octop/agents/AGT1/skills" in command

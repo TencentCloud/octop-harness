@@ -54,6 +54,9 @@ def mock_docker() -> Any:
     client.api.exec_start.return_value = b"ok\n"
     client.api.exec_inspect.return_value = {"ExitCode": 0, "Pid": 1, "Running": False}
     docker_mod.from_env.return_value = client
+    docker_mod.DockerClient.return_value = client
+    docker_mod.tls = MagicMock()
+    docker_mod.tls.TLSConfig.side_effect = lambda **kwargs: kwargs
 
     with patch.dict("sys.modules", {"docker": docker_mod}):
         yield docker_mod, client, container
@@ -86,6 +89,50 @@ class TestMissingDependency:
             pytest.raises(ImportError, match=r"octop-harness\[docker\]"),
         ):
             resolve_backend({"type": "docker"}, workspace_dir=tmp_path)
+
+
+class TestRemoteDockerClient:
+    def test_normalize_docker_host_adds_tcp_scheme(self) -> None:
+        from octop_harness.backends.docker_sandbox import normalize_docker_host
+
+        assert normalize_docker_host("") == ""
+        assert normalize_docker_host("10.0.0.8:2376") == "tcp://10.0.0.8:2376"
+        assert normalize_docker_host("tcp://10.0.0.8:2375") == "tcp://10.0.0.8:2375"
+
+    def test_base_url_uses_docker_client(self, tmp_path: Path, mock_docker: Any) -> None:
+        docker_mod, client, _container = mock_docker
+        backend = resolve_backend(
+            {
+                "type": "docker",
+                "image": "python:3.12-slim",
+                "agent_id": "remote1",
+                "base_url": "tcp://10.0.0.8:2375",
+            },
+            workspace_dir=tmp_path,
+        )
+        docker_mod.DockerClient.assert_called_once()
+        assert docker_mod.DockerClient.call_args.kwargs["base_url"] == "tcp://10.0.0.8:2375"
+        docker_mod.from_env.assert_not_called()
+        backend.close()
+        client.containers.run.assert_called()
+
+    def test_name_conflict_reuses_existing_container(self, tmp_path: Path, mock_docker: Any) -> None:
+        docker_mod, client, container = mock_docker
+        conflict = docker_mod.errors.APIError("Conflict. The container name is already in use")
+        conflict.status_code = 409
+        client.containers.run.side_effect = conflict
+        client.containers.get.side_effect = [docker_mod.errors.NotFound("missing"), container]
+
+        backend = resolve_backend(
+            {
+                "type": "docker",
+                "image": "python:3.12-slim",
+                "agent_id": "race1",
+            },
+            workspace_dir=tmp_path,
+        )
+        assert backend._reused is True
+        backend.close()
 
 
 class TestResolveAndLifecycle:
@@ -127,6 +174,20 @@ class TestResolveAndLifecycle:
         # Persistent sandbox: close must not stop/remove the container.
         container.stop.assert_not_called()
         container.remove.assert_not_called()
+
+    def test_default_allows_network(self, tmp_path: Path, mock_docker: Any) -> None:
+        _docker_mod, client, _container = mock_docker
+        backend = resolve_backend(
+            {
+                "type": "docker",
+                "image": "python:3.12-slim",
+                "agent_id": "net1",
+            },
+            workspace_dir=tmp_path,
+        )
+        kwargs = client.containers.run.call_args.kwargs
+        assert "network_mode" not in kwargs
+        backend.close()
 
     def test_execute_env_is_filtered_not_full_host(
         self, tmp_path: Path, mock_docker: Any, monkeypatch: pytest.MonkeyPatch

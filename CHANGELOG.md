@@ -9,9 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
-- `HarnessAgentConfig.working_directory`：宿主可指定工具实际工作的目录（例如挂载在 `/` 的项目目录）。文件工具的相对路径从这里解析，系统提示词不再附带内置的工作区说明，由宿主在 `system_prompt` 里描述。
 - 额外技能目录如果是后端能列出的虚拟路径（例如项目根下的 `/.agents/skills`），技能清单会按这个路径读取，不再只依赖解析后的宿主路径。
 - LangGraph 流在 `subgraphs=True` 时带上子 agent 事件，并用父级 `task` 调用 id 标记；恢复审批时也可以继续带上这些事件。根事件的形状不变。
+
+### 修复
+
+- 多个子任务同时停在审批时，恢复会按各自的 interrupt id 送回决定，不再因为一次只能恢复一个中断而失败。
+- 子 agent 不再看到 `tools_disabled` 里的工具。没有按轮工具上限时，禁用名单同样生效。
+
+## [1.0.19] - 2026-12-31
+
+### 新增
+
+- 支持按回合（turn）生效的 `workspace_cwd`：工具调用、托管 ACP 运行与 HITL 恢复均以该目录为工作起点，沙箱后端和虚拟根目录场景按各自规则映射。`HarnessAgent.resume` 新增 `configurable` 参数，可在进程重启后补充回退配置，且不覆盖 `thread_id` 与暂停时已有的取值。
+
+### 变更
+
+- 精简根目录 `AGENTS.md` 开发手册，并将详细说明拆分到 `docs/dev/` 下的专题文档；修正其中的测试目录名。
+
+## [1.0.18] - 2026-12-31
+
+### 新增
+
+- Docker 沙箱可通过 `base_url` / `docker_host` 连接远端 API，并支持 TLS 证书目录。未指定时仍使用本机 `from_env`。默认 `allow_network=true`。
+- CubeSandbox、E2B 兼容和 OpenSandbox 在 `resolve_backend(..., workspace_dir=...)` 时使用调用方传入的 `workspace_dir` 作为访客工作区；未传入时 Cube / E2B 回退 `/workspace`，OpenSandbox 保持沙箱根目录映射。sessions、memory、checkpoints 仍由宿主放在同一 `workspace_dir`。
+- 新增 OpenAI 兼容的图像与视频生成服务，支持图像生成/编辑、文生视频和图生视频；可选 API key 与 HTTP base URL。OpenRouter 主机走 JSON 视频请求。
 - 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
 - 入站 ACP v2 在每次模型调用后发送 `usage_update`（`used` 为本次提示 token 数，`size` 为专家的上下文窗口）；`session/new` 与 `session/resume` 的响应带 `availableCommands: []`。
 - 入站 ACP 在握手完成后拒绝重复的 `initialize`（`-32600`），与 v2 规范一致；握手失败（如 `-32022`）后仍可用受支持的版本重试。
@@ -28,8 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
-- 多个子任务同时停在审批时，恢复会按各自的 interrupt id 送回决定，不再因为一次只能恢复一个中断而失败。
-- 子 agent 不再看到 `tools_disabled` 里的工具。没有按轮工具上限时，禁用名单同样生效。
 - 入站 ACP v2：被拒绝的工具调用若由流重复送达结果，结果内容只上报一次。
 - 入站 ACP 不再丢失流式文本：模型输出按增量追加，重复或前缀相同的片段不会被吞掉。
 - 入站 ACP 的工具调用按调用 ID 跟踪：同一轮里的多个工具各自保留名称和完整参数，并行工具的结果分别回填，回合结束时未完成的工具会得到最终状态。
@@ -47,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 外部智能体不再继承宿主的 `OCTOP_*` 环境变量，工作区 `.env` 不能设置 `PATH`、`LD_PRELOAD`、`DYLD_*`、`NODE_OPTIONS` 等变量；`acp_runner` 的 `cwd` 必须位于专家工作区内，权限边界在会话打开时固定。
 - 出站 ACP 免审批模式优先选择 `allow_once`；只向声明了 `http`/`sse` 能力的智能体发送对应的 MCP 服务；会话模式支持 `configOptions`（类别 `mode`）并跟踪智能体自行切换的模式，模式切换失败或会话无法恢复时在回合输出中提示；流式文本按增量追加。
+- 将 `octop-memory` 最低版本从 `1.0.9` 提升至 `1.0.10`。
 
 ## [1.0.17] - 2026-12-24
 

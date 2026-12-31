@@ -740,12 +740,6 @@ class HarnessAgentConfig:
     # values, and stdout/stderr are not scanned for paths. Callers convert a
     # virtual path through the ``virtual_to_native_path`` tool.
     explicit_virtual_paths: bool = False
-    # Set by a host whose tools work somewhere other than ``workspace_dir``, e.g.
-    # a project directory mounted at "/". Relative file-tool paths resolve from
-    # it, and the built-in working-directory guidance is left out of the system
-    # prompt: describe the directory in ``system_prompt``. The backend's shell
-    # must already start there.
-    working_directory: str | None = None
 
     # —— Protocol ——
     protocol: str = "langgraph"
@@ -1245,7 +1239,6 @@ class HarnessAgentConfig:
             "todos_enabled": self.todos_enabled,
             "memory": list(self.memory) if self.memory is not None else None,
             "system_prompt": self.system_prompt,
-            "working_directory": self.working_directory,
             "subagents": _subagents_to_jsonable(self.subagents),
             "session_log_enabled": self.session_log_enabled,
             "session_log_max_bytes": self.session_log_max_bytes,
