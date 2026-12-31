@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 外部智能体在一轮内发起多个权限请求时，按工具调用 ID 分别等待和答复，不再答复到别的请求或卡住回合。
 - 修复出站 ACP 的子进程生命周期：打开会话失败、关闭仍在运行的会话、并发首轮、进程退出和跨线程关闭时不再遗留子进程；空闲超过 30 分钟（`ACPConfig.idle_timeout_seconds`）的会话在下次使用时关闭。
 - `memory_save` 支持用 `replace_path` 更正已确认的记忆。旧版本归档，只保留一条有效事实。目标失效时不会另存一条。
+- 记忆采集按图状态保存模型调用前的消息位置，避免并发会话互相覆盖位置，或从检查点恢复时将历史提问合并到当前轮。
+- 修复从旧检查点恢复后使用 `ToolStrategy` 时 JSONL 会话日志漏记本轮问答的问题。
 - 入站 ACP 的会话记录读写放到工作线程，历史会话较多时不再堵住 stdio 事件循环。
 - 入站 ACP v2：`session/resume` 回放失败时恢复原来的工作目录。
 
