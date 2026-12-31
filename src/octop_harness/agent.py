@@ -2120,15 +2120,21 @@ class HarnessAgent:
         )
         if cfg.media_generation is None:
             directive += (
-                " Image, video, and 3D generation tools are not configured in this runtime. "
-                "If the user asks for generated media, state that configuration is required; "
-                "do not claim that media was generated."
+                " Built-in image, video, and 3D generation tools "
+                "(generate_image, generate_video, generate_3d) are not configured in this runtime. "
+                "If other image, video, or 3D generation tools are available (for example via MCP), "
+                "you may use them normally. Otherwise, if the user asks for generated media, "
+                "state that configuration is required; do not claim that media was generated."
             )
         elif not cfg.media_generation.has_ready_provider():
             directive += (
-                " Image, video, and 3D generation tools are unavailable because media-provider "
-                "credentials are missing. If the user asks for generated media, ask them to "
-                "configure credentials in the host application; do not retry or claim success."
+                " Built-in image, video, and 3D generation tools "
+                "(generate_image, generate_video, generate_3d) are unavailable because "
+                "media-provider credentials are missing. "
+                "If other image, video, or 3D generation tools are available (for example via MCP), "
+                "you may use them normally. Otherwise, if the user asks for generated media, "
+                "ask them to configure credentials in the host application; "
+                "do not retry or claim success."
             )
         from octop_harness.backends.explicit_virtual_path import EXPLICIT_VIRTUAL_PATH_PROMPT
 
