@@ -16,11 +16,13 @@ from pydantic import ValidationError
 from octop_harness.mcp import (
     aload_mcp_tools,
     filter_tools_for_mcp_servers,
+    install_mcp_nullable_output_schema_compat,
     mcp_args_model,
     merge_mcp_server_configs,
     prioritize_active_mcp_tools,
     resolve_active_mcp_servers,
     sanitize_llm_tool_name,
+    translate_openapi_nullable,
     validate_mcp_default_servers,
 )
 from octop_harness.middleware.mcp_tools import MCPToolMiddleware
@@ -730,3 +732,104 @@ class TestMCPToolMiddleware:
 
             mw.wrap_model_call(req, handler)
         assert captured["names"] == ["builtin"]
+
+
+class TestOpenApiNullableOutputSchema:
+    def test_leaves_standard_schema_untouched(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "price": {"type": "number"},
+                "items": {"type": "array", "items": {"type": "string"}},
+            },
+        }
+        assert translate_openapi_nullable(schema) is schema
+
+    def test_translates_all_nullable_forms_without_mutating_input(self) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "$defs": {"code": {"type": "string", "nullable": True}},
+            "properties": {
+                "fee": {"type": "number", "nullable": True},
+                "flag": {"type": ["boolean"], "nullable": True},
+                "status": {"type": "string", "enum": ["open", "closed"], "nullable": True},
+                "ref_field": {"$ref": "#/$defs/code", "nullable": True},
+                "union_field": {"anyOf": [{"type": "string"}, {"type": "integer"}], "nullable": True},
+                "data": {
+                    "type": "object",
+                    "additionalProperties": {"type": "number", "nullable": True},
+                    "properties": {
+                        "item": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "transaction_fee": {"type": "number", "nullable": True},
+                                },
+                            },
+                        }
+                    },
+                },
+            },
+        }
+        result = translate_openapi_nullable(schema)
+        assert result is not schema
+        assert schema["properties"]["fee"] == {"type": "number", "nullable": True}
+        assert result["$defs"]["code"] == {"type": ["string", "null"]}
+        assert result["properties"]["fee"] == {"type": ["number", "null"]}
+        assert result["properties"]["flag"] == {"type": ["boolean", "null"]}
+        assert result["properties"]["status"] == {
+            "type": ["string", "null"],
+            "enum": ["open", "closed", None],
+        }
+        assert result["properties"]["ref_field"] == {"anyOf": [{"$ref": "#/$defs/code"}, {"type": "null"}]}
+        assert result["properties"]["union_field"] == {
+            "anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]
+        }
+        assert result["properties"]["data"]["additionalProperties"] == {"type": ["number", "null"]}
+        assert result["properties"]["data"]["properties"]["item"]["items"]["properties"]["transaction_fee"] == {
+            "type": ["number", "null"]
+        }
+
+    @pytest.mark.asyncio
+    async def test_client_session_accepts_null_for_nullable_output_schema(self) -> None:
+        from unittest.mock import AsyncMock
+
+        import anyio
+        from mcp import ClientSession, types
+
+        install_mcp_nullable_output_schema_compat()
+        install_mcp_nullable_output_schema_compat()
+
+        incoming_send, incoming_receive = anyio.create_memory_object_stream(1)
+        outgoing_send, outgoing_receive = anyio.create_memory_object_stream(1)
+        try:
+            session = ClientSession(incoming_receive, outgoing_send)
+            session._tool_output_schemas["get_futures"] = {
+                "type": "object",
+                "properties": {"fee": {"type": "number", "nullable": True}},
+            }
+            session.send_request = AsyncMock(  # type: ignore[method-assign]
+                return_value=types.CallToolResult(
+                    content=[types.TextContent(type="text", text='{"fee": null}')],
+                    structuredContent={"fee": None},
+                    isError=False,
+                )
+            )
+            ok = await session.call_tool("get_futures", {})
+            assert ok.structuredContent == {"fee": None}
+
+            session.send_request = AsyncMock(  # type: ignore[method-assign]
+                return_value=types.CallToolResult(
+                    content=[types.TextContent(type="text", text='{"fee": "bad"}')],
+                    structuredContent={"fee": "bad"},
+                    isError=False,
+                )
+            )
+            with pytest.raises(RuntimeError, match="Invalid structured content"):
+                await session.call_tool("get_futures", {})
+        finally:
+            await incoming_send.aclose()
+            await incoming_receive.aclose()
+            await outgoing_send.aclose()
+            await outgoing_receive.aclose()

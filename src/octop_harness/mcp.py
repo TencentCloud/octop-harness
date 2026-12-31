@@ -301,10 +301,110 @@ def _prepare_connection_spec(
     return connection_spec, allowed, tool_arg_aliases
 
 
+_SCHEMA_DICT_CONTAINERS = ("properties", "patternProperties", "$defs", "definitions")
+_SCHEMA_LIST_CONTAINERS = ("prefixItems", "anyOf", "oneOf", "allOf")
+_SCHEMA_SINGLE_CONTAINERS = ("additionalProperties", "not", "if", "then", "else")
+
+
+def _translate_nullable_map(mapping: dict[str, Any]) -> dict[str, Any]:
+    changed = False
+    out: dict[str, Any] = {}
+    for key, value in mapping.items():
+        converted = _translate_nullable_node(value)
+        if converted is not value:
+            changed = True
+        out[key] = converted
+    return out if changed else mapping
+
+
+def _translate_nullable_child(key: str, value: Any) -> Any:
+    if key in _SCHEMA_DICT_CONTAINERS and isinstance(value, dict):
+        return _translate_nullable_map(value)
+    is_nested_schema = (
+        (key == "items" and isinstance(value, (dict, list)))
+        or (key in _SCHEMA_LIST_CONTAINERS and isinstance(value, list))
+        or (key in _SCHEMA_SINGLE_CONTAINERS and isinstance(value, dict))
+    )
+    return _translate_nullable_node(value) if is_nested_schema else value
+
+
+def _apply_nullable_keyword(node: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {k: v for k, v in node.items() if k != "nullable"}
+    schema_type = cleaned.get("type")
+    if isinstance(schema_type, str):
+        cleaned["type"] = [schema_type, "null"] if schema_type != "null" else "null"
+    elif isinstance(schema_type, list) and "null" not in schema_type:
+        cleaned["type"] = [*schema_type, "null"]
+
+    enum_values = cleaned.get("enum")
+    if isinstance(enum_values, list) and None not in enum_values:
+        cleaned["enum"] = [*enum_values, None]
+
+    if "type" in cleaned:
+        return cleaned
+    any_of = cleaned.get("anyOf")
+    if set(cleaned.keys()) == {"anyOf"} and isinstance(any_of, list):
+        if not any(isinstance(entry, dict) and entry.get("type") == "null" for entry in any_of):
+            cleaned["anyOf"] = [*any_of, {"type": "null"}]
+        return cleaned
+    return {"anyOf": [cleaned, {"type": "null"}]}
+
+
+def _translate_nullable_node(node: Any) -> Any:
+    if isinstance(node, list):
+        items = [_translate_nullable_node(item) for item in node]
+        return items if any(a is not b for a, b in zip(items, node, strict=True)) else node
+    if not isinstance(node, dict):
+        return node
+
+    out: dict[str, Any] = {}
+    changed = False
+    for key, value in node.items():
+        converted = _translate_nullable_child(key, value)
+        if converted is not value:
+            changed = True
+        out[key] = converted
+
+    if out.get("nullable") is not True:
+        return out if changed else node
+    return _apply_nullable_keyword(out)
+
+
+def translate_openapi_nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    """Translate OpenAPI 3.x ``nullable: true`` keywords to JSON Schema draft-07."""
+    translated = _translate_nullable_node(schema)
+    return translated if isinstance(translated, dict) else schema
+
+
+def install_mcp_nullable_output_schema_compat() -> None:
+    """Ensure MCP ``ClientSession`` accepts OpenAPI ``nullable: true`` output schemas."""
+    from mcp.client.session import ClientSession
+
+    original = getattr(ClientSession, "_validate_tool_result", None)
+    if not callable(original) or getattr(original, "_octop_nullable_compat", False):
+        return
+
+    async def _validate_tool_result_compat(self: Any, name: str, result: Any) -> None:
+        schemas = getattr(self, "_tool_output_schemas", None)
+        if isinstance(schemas, dict):
+            if name not in schemas:
+                await self.list_tools()
+            raw = schemas.get(name)
+            if isinstance(raw, dict):
+                translated = translate_openapi_nullable(raw)
+                if translated is not raw:
+                    schemas[name] = translated
+        await original(self, name, result)
+
+    setattr(_validate_tool_result_compat, "_octop_nullable_compat", True)  # noqa: B010
+    ClientSession._validate_tool_result = _validate_tool_result_compat  # type: ignore[method-assign]
+
+
 async def aload_mcp_tools_with_diagnostics(configs: dict[str, Any]) -> McpLoadResult:
     """Load LangChain tools from MCP server specs and return per-server failures."""
     if not configs:
         return McpLoadResult()
+    install_mcp_nullable_output_schema_compat()
     tools: list[BaseTool] = []
     failures: dict[str, McpLoadFailure] = {}
     for name, spec in configs.items():
@@ -599,6 +699,7 @@ __all__ = [
     "aload_mcp_tools",
     "aload_mcp_tools_with_diagnostics",
     "filter_tools_for_mcp_servers",
+    "install_mcp_nullable_output_schema_compat",
     "load_mcp_tools",
     "mcp_args_model",
     "mcp_tool_names",
@@ -606,5 +707,6 @@ __all__ = [
     "prioritize_active_mcp_tools",
     "resolve_active_mcp_servers",
     "sanitize_llm_tool_name",
+    "translate_openapi_nullable",
     "validate_mcp_default_servers",
 ]
