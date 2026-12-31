@@ -19,6 +19,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_GUEST_WORKSPACE = "/workspace"
+
+
+def guest_workspace_dir(*, workspace_dir: str | Path | None = None) -> str:
+    """Return the in-sandbox workspace root for one expert or project.
+
+    Uses the same ``workspace_dir`` string as local backends when the caller
+    supplies one. Sessions, memory, and checkpoints stay on the host at that
+    path; the sandbox only mirrors the directory name. Missing values fall
+    back to ``/workspace``.
+    """
+    explicit = str(workspace_dir or "").strip().replace("\\", "/")
+    if not explicit:
+        return _DEFAULT_GUEST_WORKSPACE
+    if ".." in explicit.split("/") or "\x00" in explicit:
+        raise ValueError(f"Invalid sandbox workspace: {workspace_dir!r}")
+    rooted = explicit if explicit.startswith("/") else f"/{explicit}"
+    return rooted.rstrip("/") or _DEFAULT_GUEST_WORKSPACE
+
+
 BACKEND_CALL_ERRORS: tuple[type[BaseException], ...] = (
     OSError,
     RuntimeError,
@@ -435,6 +455,7 @@ __all__ = [
     "backend_file_exists_strict",
     "backend_write_force",
     "delete_local_path",
+    "guest_workspace_dir",
     "is_complete_storage_path",
     "is_local_class_backend",
     "materialize_storage_path",

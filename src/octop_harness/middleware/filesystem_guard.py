@@ -43,11 +43,13 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 from wcmatch import glob as wcglob
 
+from octop_harness.middleware.runtime import current_configurable
 from octop_harness.middleware.tool_paths import (
     path_from_tool_args,
     tool_base_name,
     tool_call_meta,
 )
+from octop_harness.working_dir import TurnWorkingDir, turn_working_dir
 
 if TYPE_CHECKING:
     from octop_harness.backends.workspace import BackendWorkspace
@@ -516,13 +518,90 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             return False
         return bool(getattr(backend, "sandbox_fs", False) or getattr(backend, "virtual_tool_root", False))
 
+    def _turn_workspace_cwd(self, request: ToolCallRequest | None = None) -> str | None:
+        """Return turn-scoped ``workspace_cwd`` from LangGraph ``configurable`` when compatible."""
+        backend = self._execution_backend()
+        if backend is not None and (
+            getattr(backend, "sandbox_fs", False) or isinstance(getattr(backend, "sandbox_workspace_dir", None), str)
+        ):
+            return None
+        configurable: Any = current_configurable(request) if request is not None else None
+        if not isinstance(configurable, dict) or "workspace_cwd" not in configurable:
+            try:
+                from langgraph.config import get_config
+
+                cfg = get_config()
+            except Exception:
+                return None
+            configurable = cfg.get("configurable") if isinstance(cfg, dict) else None
+        raw = configurable.get("workspace_cwd") if isinstance(configurable, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        cleaned = raw.strip()
+        if not self._uses_virtual_tool_root():
+            return cleaned.replace("\\", "/")
+        return self._virtual_root_subpath(cleaned)
+
+    def _virtual_root_subpath(self, host_path: str) -> str | None:
+        if not self._root_dir:
+            return None
+        try:
+            rel = Path(host_path).expanduser().resolve().relative_to(Path(self._root_dir).expanduser().resolve())
+        except (OSError, ValueError):
+            return None
+        text = rel.as_posix()
+        return "/" if text in {"", "."} else f"/{text}"
+
     def _relative_root(self) -> str:
         guest_workspace = getattr(self._execution_backend(), "sandbox_workspace_dir", None)
         if isinstance(guest_workspace, str):
             return guest_workspace
+        turn_cwd = self._turn_workspace_cwd()
+        if turn_cwd is not None:
+            return turn_cwd
         if self._uses_virtual_tool_root():
             return "/"
         return str(self._workspace_dir or ".")
+
+    def _working_dir(self, request: ToolCallRequest) -> TurnWorkingDir | None:
+        """The invocation's working directory, when the model's relative paths start there.
+
+        Sandboxes and jails address their own rootfs, so a host directory never
+        applies to them. Without a workspace the agent's own files cannot be
+        told apart, so the workspace stays the base.
+        """
+        if self._workspace is None or self._uses_virtual_tool_root():
+            return None
+        working_dir = turn_working_dir(current_configurable(request))
+        return working_dir if working_dir is not None and working_dir.exists else None
+
+    def _relative_base(self, working_dir: TurnWorkingDir | None, *, shell: bool = False) -> str:
+        """Directory a model-given relative path starts from.
+
+        The workspace, unless the invocation has a working directory. Relative
+        paths, including names that also exist among the agent's own files,
+        then start in that directory. The agent's own files stay in the
+        workspace and are reached by absolute path.
+        """
+        if working_dir is None or self._workspace is None:
+            return self._relative_root()
+        return working_dir.path if shell else working_dir.tool_root
+
+    def _handles_workspace_cwd_natively(self) -> bool:
+        """True when the execution backend sets process ``cwd`` from ``workspace_cwd``."""
+        backend = self._execution_backend()
+        if backend is None or self._uses_virtual_tool_root():
+            return False
+        from deepagents.backends import CompositeBackend
+
+        from octop_harness.backends.local_shell import HarnessLocalShellBackend
+
+        leaf = backend
+        while isinstance(leaf, CompositeBackend):
+            leaf = leaf.default
+        # The bubblewrap jail subclasses the local shell but ignores ``workspace_cwd``.
+        # Checked on the leaf: a composite wrapper does not expose the jail flag.
+        return isinstance(leaf, HarnessLocalShellBackend) and not getattr(leaf, "virtual_tool_root", False)
 
     def _shell_cwd(self, path: str) -> str:
         """Turn an agent-facing cwd into the path the shell should ``cd`` to."""
@@ -585,6 +664,9 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         Relative paths otherwise have deepagents' existing backend-root
         semantics.  This opt-in layer provides an unambiguous document-relative
         alternative without mutable session cwd state.
+
+        An invocation that carries a working directory moves the default base
+        there; see :meth:`_relative_base`.
         """
         tool_name, call_id = tool_call_meta(request)
         base = tool_base_name(tool_name)
@@ -597,18 +679,29 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         if base == "execute":
             cwd = args.pop("cwd", None)
             if cwd is None:
-                return request
-            if not isinstance(cwd, str) or not cwd.strip():
-                return ToolMessage(
-                    content="Error: execute cwd must be a non-empty path.",
-                    name=tool_name or "execute",
-                    tool_call_id=call_id,
-                    status="error",
-                )
-            resolved_cwd = cwd.strip()
-            if not _is_absolute_path(resolved_cwd):
-                resolved_cwd = _relative_to_base(resolved_cwd, self._relative_root())
-            resolved_cwd = self._shell_cwd(resolved_cwd)
+                if self._working_dir(request) is not None:
+                    return request
+                turn_cwd = self._turn_workspace_cwd(request)
+                if turn_cwd is None:
+                    return request
+                if self._handles_workspace_cwd_natively():
+                    return request
+                resolved_cwd = self._shell_cwd(turn_cwd)
+            else:
+                if not isinstance(cwd, str) or not cwd.strip():
+                    return ToolMessage(
+                        content="Error: execute cwd must be a non-empty path.",
+                        name=tool_name or "execute",
+                        tool_call_id=call_id,
+                        status="error",
+                    )
+                resolved_cwd = cwd.strip()
+                if not _is_absolute_path(resolved_cwd):
+                    resolved_cwd = _relative_to_base(
+                        resolved_cwd,
+                        self._relative_base(self._working_dir(request), shell=True),
+                    )
+                resolved_cwd = self._shell_cwd(resolved_cwd)
             command = args.get("command")
             if not isinstance(command, str):
                 return ToolMessage(
@@ -620,6 +713,7 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             args["command"] = f"cd -- {shlex.quote(resolved_cwd)} && {command}"
             changed = True
         elif base in _FS_TOOL_OPS:
+            working_dir = self._working_dir(request)
             base_dir = args.pop("base_dir", None)
             if base_dir is not None and (not isinstance(base_dir, str) or not base_dir.strip()):
                 return ToolMessage(
@@ -637,15 +731,19 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             if (
                 key is None
                 and base in {"glob", "grep"}
-                and (self._workspace_dir is not None or self._uses_virtual_tool_root())
+                and (
+                    self._workspace_dir is not None
+                    or self._uses_virtual_tool_root()
+                    or self._turn_workspace_cwd(request) is not None
+                )
             ):
                 key = "path"
-                args[key] = self._relative_root()
+                args[key] = working_dir.tool_root if working_dir is not None else self._relative_root()
                 changed = True
             if key is not None:
                 path = str(args[key]).strip()
                 if not _is_absolute_path(path):
-                    root = str(base_dir).strip() if isinstance(base_dir, str) else self._relative_root()
+                    root = str(base_dir).strip() if isinstance(base_dir, str) else self._relative_base(working_dir)
                     args[key] = _relative_to_base(path, root)
                     changed = True
             changed = changed or base_dir is not None

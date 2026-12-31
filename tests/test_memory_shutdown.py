@@ -58,6 +58,55 @@ def assert_closed(memory: Any) -> None:
         memory.backend.list_raw(limit=1)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_close_detaches_only_its_own_review_scheduler(tmp_path: Path, shared: bool) -> None:
+    first = make_runtime(tmp_path)
+    second = make_runtime(tmp_path if shared else tmp_path / "other")
+    try:
+        assert (first.memory is second.memory) is shared
+        left, right = first.service, second.service
+        assert left is not right
+        assert left._manual_review_scheduler is None
+        old, live = middleware(first), middleware(second)
+        assert left._manual_review_scheduler == old.schedule_manual_review
+        first.close()
+        first.close()
+        assert left._manual_review_scheduler is None
+        assert right._manual_review_scheduler == live.schedule_manual_review
+        second.memory.backend.list_raw(limit=1)
+        second.close()
+        assert right._manual_review_scheduler is None
+    finally:
+        first.close()
+        second.close()
+
+
+def test_close_handles_missing_review_scheduler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = make_runtime(tmp_path)
+    memory = runtime.memory
+    monkeypatch.setattr(runtime.service, "set_manual_review_scheduler", None, raising=False)
+    middleware(runtime)
+    runtime.close()
+    assert_closed(memory)
+
+
+def test_scheduler_detach_failure_cannot_skip_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    runtime = make_runtime(tmp_path)
+    memory = runtime.memory
+    middleware(runtime)
+    fail = MagicMock(side_effect=RuntimeError("detach failed for /private/agent-index"))
+    monkeypatch.setattr(runtime.service, "set_manual_review_scheduler", fail)
+    runtime.close()
+    runtime.close()
+    assert_closed(memory)
+    fail.assert_called_once_with(None)
+    assert "RuntimeError" in caplog.text
+    assert "/private/agent-index" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
 def test_close_keeps_queued_capture_alive_and_persists_it(tmp_path: Path, queued: list[Callable[[], None]]) -> None:
     runtime = make_runtime(tmp_path)
     memory = runtime.memory
@@ -114,6 +163,7 @@ def test_close_does_not_wait_for_a_running_worker(tmp_path: Path, queued: list[C
 def test_close_includes_workers_from_replaced_middleware(tmp_path: Path, queued: list[Callable[[], None]]) -> None:
     runtime = make_runtime(tmp_path)
     memory = runtime.memory
+    service = runtime.service
     old = middleware(runtime)
     capture(old)
     runtime._config.memory_recall_inject_enabled = False
@@ -122,9 +172,12 @@ def test_close_includes_workers_from_replaced_middleware(tmp_path: Path, queued:
     capture(new)
     runtime.close()
     try:
+        assert service._manual_review_scheduler == new.schedule_manual_review
         queued.pop(1)()
+        assert service._manual_review_scheduler == new.schedule_manual_review
         memory.backend.list_raw(limit=1)
         queued.pop(0)()
+        assert service._manual_review_scheduler is None
         assert_closed(memory)
     finally:
         runtime.close()

@@ -113,10 +113,11 @@ def resolve_backend(
             - A dict with a ``"type"`` field and per-type kwargs.
             - An object that already implements ``BackendProtocol`` (returned as-is).
         workspace_dir: Used by local-class backends as their ``root_dir``
-            when the spec doesn't pin one. Ignored by remote backends.
-            When set, also becomes the base for ``artifacts_root`` on a
-            wrapping composite backend so deepagents offloads land under the
-            agent workspace (see ``system_files_path``).
+            when the spec doesn't pin one. Docker and remote sandboxes use
+            the same path as the in-guest expert workspace. When set, also
+            becomes the base for ``artifacts_root`` on a wrapping composite
+            backend so deepagents offloads land under the agent workspace
+            (see ``system_files_path``).
         system_files_path: Optional workspace-relative prefix (e.g. ``.octop``)
             for offload artifacts, matching skills / sessions layout. Empty
             keeps ``conversation_history`` at the workspace root (legacy).
@@ -199,11 +200,11 @@ def resolve_backend(
     if backend_type == "docker":
         return _build_docker(kwargs, workspace_dir=workspace_dir)
     if backend_type == "opensandbox":
-        return _build_opensandbox(kwargs)
+        return _build_opensandbox(kwargs, workspace_dir=workspace_dir)
     if backend_type == "cubesandbox":
-        return _build_cubesandbox(kwargs)
+        return _build_cubesandbox(kwargs, workspace_dir=workspace_dir)
     if backend_type == "e2b_compat":
-        return _build_e2b_compat(kwargs)
+        return _build_e2b_compat(kwargs, workspace_dir=workspace_dir)
     # Unreachable: ``backend_type`` was already validated against ``_BUILTIN_TYPES``.
     raise AssertionError(f"unhandled backend type {backend_type!r}")  # pragma: no cover
 
@@ -520,7 +521,11 @@ def spec_has_ephemeral_sandbox(spec: Any) -> bool:
         elif isinstance(leaf, dict):
             kind = str(leaf.get("type") or "").strip().lower()
             if kind == "opensandbox":
-                return True
+                from octop_harness.backends.opensandbox_sandbox import opensandbox_spec_lifecycle
+
+                if opensandbox_spec_lifecycle(leaf) == "ephemeral":
+                    return True
+                continue
             if kind == "e2b_compat" and e2b_compat_spec_lifecycle(leaf) == "ephemeral":
                 return True
     return False
@@ -574,6 +579,25 @@ def destroy_persistent_sandbox(
             if allowed_scopes is not None and cube_scope not in allowed_scopes:
                 continue
             if destroy_cube_sandbox(leaf):
+                destroyed += 1
+        elif kind == "opensandbox":
+            from octop_harness.backends.opensandbox_sandbox import (
+                destroy_opensandbox_sandbox,
+                opensandbox_spec_lifecycle,
+            )
+
+            if opensandbox_spec_lifecycle(leaf) != "persistent":
+                continue
+            if allowed_scopes is not None:
+                scope = "agent"
+                for key in ("sandbox_scope", "octop_scope"):
+                    raw_scope = str(leaf.get(key) or "").strip().lower()
+                    if raw_scope in {"agent", "user"}:
+                        scope = raw_scope
+                        break
+                if scope not in allowed_scopes:
+                    continue
+            if destroy_opensandbox_sandbox(leaf):
                 destroyed += 1
     return destroyed
 
@@ -690,18 +714,42 @@ def _build_docker(
     return DockerSandbox(**kwargs)
 
 
-def _build_opensandbox(kwargs: dict[str, Any]) -> BackendProtocol:
+def _guest_workspace_from_resolve(
+    kwargs: dict[str, Any],
+    workspace_dir: str | Path | None,
+) -> None:
+    """Fill sandbox ``workspace_dir`` from resolve_backend when the spec omitted it."""
+    if str(kwargs.get("workspace_dir") or "").strip():
+        return
+    if workspace_dir is None:
+        return
+    text = str(workspace_dir).strip()
+    if text:
+        kwargs["workspace_dir"] = text
+
+
+def _build_opensandbox(
+    kwargs: dict[str, Any],
+    *,
+    workspace_dir: str | Path | None,
+) -> BackendProtocol:
     """Remote OpenSandbox (optional ``[opensandbox]`` extra).
 
     Creates a sandbox on construct; ``close()`` destroys it. File tools and
-    ``execute`` run through the official ``opensandbox`` SDK.
+    ``execute`` run through the official ``opensandbox`` SDK. The guest
+    workspace mirrors ``workspace_dir`` when one is supplied.
     """
     from octop_harness.backends.opensandbox_sandbox import OpenSandbox
 
+    _guest_workspace_from_resolve(kwargs, workspace_dir)
     return OpenSandbox(**kwargs)
 
 
-def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:
+def _build_cubesandbox(
+    kwargs: dict[str, Any],
+    *,
+    workspace_dir: str | Path | None = None,
+) -> BackendProtocol:
     """Build a remote CubeSandbox using its optional SDK.
 
     ``workspace_backup`` (a nested backend spec such as ``{"type": "cos", ...}``)
@@ -714,12 +762,26 @@ def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:
     from octop_harness.backends.cube_workspace import default_workspace_prefix, workspace_backup_from_spec
 
     spec = dict(kwargs)
+    _guest_workspace_from_resolve(spec, workspace_dir)
     backup_spec = spec.pop("workspace_backup", None)
-    backup_path = spec.pop("workspace_backup_path", "/workspace")
+    from octop_harness.backends.utils import guest_workspace_dir
+
+    cube_scope = "agent"
+    for key in ("sandbox_scope", "octop_scope"):
+        raw_scope = str(spec.get(key) or "").strip().lower()
+        if raw_scope in {"agent", "user"}:
+            cube_scope = raw_scope
+            break
+    spec["octop_scope"] = cube_scope
+    spec.pop("sandbox_scope", None)
+    default_guest = guest_workspace_dir(
+        workspace_dir=str(spec["workspace_dir"]) if spec.get("workspace_dir") else None,
+    )
+    backup_path = spec.pop("workspace_backup_path", default_guest)
     backup_prefix = spec.pop("workspace_backup_prefix", None)
     backup_max_files = spec.pop("workspace_backup_max_files", 5000)
     if backup_spec is None:
-        if backup_prefix is not None or backup_max_files != 5000 or backup_path != "/workspace":
+        if backup_prefix is not None or backup_max_files != 5000 or backup_path != default_guest:
             raise ValueError("workspace_backup_* options require a workspace_backup spec")
         return CubeSandbox(**spec)
     if "restore_workspace" in spec:
@@ -737,11 +799,17 @@ def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:
     return CubeSandbox(**spec)
 
 
-def _build_e2b_compat(kwargs: dict[str, Any]) -> BackendProtocol:
+def _build_e2b_compat(
+    kwargs: dict[str, Any],
+    *,
+    workspace_dir: str | Path | None,
+) -> BackendProtocol:
     """Build a remote E2B-compatible sandbox using its optional ``[e2b_compat]`` extra."""
     from octop_harness.backends.e2b_compat_sandbox import e2b_compat_backend_from_spec
 
-    return e2b_compat_backend_from_spec(kwargs)
+    spec = dict(kwargs)
+    _guest_workspace_from_resolve(spec, workspace_dir)
+    return e2b_compat_backend_from_spec(spec)
 
 
 __all__ = [

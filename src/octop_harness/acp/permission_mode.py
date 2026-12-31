@@ -105,13 +105,59 @@ def ask_mode_id(modes: list[Any], default_mode_id: str | None) -> str | None:
     return None
 
 
+def _field(item: Any, *names: str) -> Any:
+    for name in names:
+        value = item.get(name) if isinstance(item, dict) else getattr(item, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def _select_values(options: Any) -> list[dict[str, str]]:
+    """Flatten a config option's values, grouped or not, into ``{id, name}`` modes."""
+    modes: list[dict[str, str]] = []
+    for item in options or []:
+        nested = _field(item, "options")
+        if nested is not None:
+            modes.extend(_select_values(nested))
+            continue
+        value = str(_field(item, "value") or "").strip()
+        if value:
+            modes.append({"id": value, "name": str(_field(item, "name") or value)})
+    return modes
+
+
+def config_mode(config_options: Any) -> tuple[str | None, str | None, list[Any]]:
+    """``(config id, current, available)`` for the ``mode`` config option, if any."""
+    for option in config_options or []:
+        if str(_field(option, "category") or "").strip().lower() != "mode":
+            continue
+        config_id = str(_field(option, "id") or "").strip()
+        modes = _select_values(_field(option, "options"))
+        if not config_id or not modes:
+            continue
+        current = str(_field(option, "current_value", "currentValue") or "").strip()
+        return config_id, current or None, list(modes)
+    return None, None, []
+
+
+def mode_config_id(response: Any) -> str | None:
+    """Config option that carries the mode when the agent publishes no ``modes``."""
+    if response is None or _field(response, "modes") is not None:
+        return None
+    return config_mode(_field(response, "config_options", "configOptions"))[0]
+
+
 def mode_state(response: Any) -> tuple[str | None, list[Any], str | None]:
     """``(current, available, default)`` from a new/load session response."""
     modes = getattr(response, "modes", None)
     if modes is None and isinstance(response, dict):
         modes = response.get("modes")
     if modes is None:
-        return None, [], None
+        # Newer agents publish modes only as a ``mode`` config option.
+        options = None if response is None else _field(response, "config_options", "configOptions")
+        _config_id, current_id, available = config_mode(options)
+        return current_id, available, ask_mode_id(available, current_id)
     if isinstance(modes, dict):
         current = str(modes.get("currentModeId") or modes.get("current_mode_id") or "").strip()
         available = list(modes.get("availableModes") or modes.get("available_modes") or [])
@@ -123,8 +169,19 @@ def mode_state(response: Any) -> tuple[str | None, list[Any], str | None]:
     return current_id, available, default_id
 
 
+def mode_switch_notice(mode_id: str, locale: str) -> str:
+    """One user-visible line when the agent did not take the requested mode."""
+    if locale.lower().startswith("zh"):
+        return f"外部智能体没有切换到模式 {mode_id}, 本轮仍按它当前的模式运行."
+    return f"The external agent did not switch to mode {mode_id}; this turn runs in its current mode."
+
+
 def yolo_option_id(options: list[Any]) -> str:
-    """Allow option for an unattended turn. Prefer a permanent allow."""
+    """Allow option for an unattended turn.
+
+    A one-time allow is preferred so the grant ends with this request and a
+    later ask-mode turn prompts again. A permanent allow is the last resort.
+    """
     always = ""
     plain = ""
     once = ""
@@ -141,4 +198,4 @@ def yolo_option_id(options: list[Any]) -> str:
             once = once or option_id
         else:
             plain = plain or option_id
-    return always or plain or once
+    return once or plain or always
