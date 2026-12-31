@@ -587,6 +587,22 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             return self._relative_root()
         return working_dir.path if shell else working_dir.tool_root
 
+    def _handles_workspace_cwd_natively(self) -> bool:
+        """True when the execution backend sets process ``cwd`` from ``workspace_cwd``."""
+        backend = self._execution_backend()
+        if backend is None or self._uses_virtual_tool_root():
+            return False
+        from deepagents.backends import CompositeBackend
+
+        from octop_harness.backends.local_shell import HarnessLocalShellBackend
+
+        leaf = backend
+        while isinstance(leaf, CompositeBackend):
+            leaf = leaf.default
+        # The bubblewrap jail subclasses the local shell but ignores ``workspace_cwd``.
+        # Checked on the leaf: a composite wrapper does not expose the jail flag.
+        return isinstance(leaf, HarnessLocalShellBackend) and not getattr(leaf, "virtual_tool_root", False)
+
     def _shell_cwd(self, path: str) -> str:
         """Turn an agent-facing cwd into the path the shell should ``cd`` to."""
         backend = self._execution_backend()
@@ -667,6 +683,8 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
                     return request
                 turn_cwd = self._turn_workspace_cwd(request)
                 if turn_cwd is None:
+                    return request
+                if self._handles_workspace_cwd_natively():
                     return request
                 resolved_cwd = self._shell_cwd(turn_cwd)
             else:

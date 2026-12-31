@@ -1,4 +1,4 @@
-"""Process-wide ``Memory`` reuse keyed by namespace + store location.
+"""Share ``Memory`` by namespace, backend location and local embedding settings.
 
 A ``HarnessAgent`` rebuild (MCP servers changed, security policy, …) used to
 ``close()`` the old runtime and construct a new ``Memory``. That opened a
@@ -6,8 +6,8 @@ fresh Postgres checkpointer pool and then tore down the old one — the
 structural half of ``psycopg_pool.PoolClosed`` during hot-reload.
 
 Declarative backends (sqlite path / postgres DSN) are acquired from this
-store instead. Rebuild pins the entry so remove-then-create does not drop
-the last ref; the new agent gets the same object. Graph, tools, middleware
+store instead. Rebuild pins the entry across removal and creation so the
+new agent can reuse it if the settings match. Graph, tools, middleware
 and the aux LLM stay per-agent.
 
 Pre-built ``MemoryBackend`` instances are not cached — the caller owns them.
@@ -16,11 +16,12 @@ Pre-built ``MemoryBackend`` instances are not cached — the caller owns them.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -36,11 +37,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class MemoryIdentity:
-    """Cache key: one ``Memory`` per namespace + backend location."""
+    """Identify a shared ``Memory`` by namespace, backend location and embedding settings."""
 
     namespace: str
     backend: str
     location: str
+    embedding: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -63,6 +65,21 @@ def resolve_backend_config(
     system = workspace_path / prefix if prefix else workspace_path
     resolved.setdefault("db_path", str(system / "memory.sqlite"))
     return resolved
+
+
+def _embedding_key(config: HarnessAgentConfig) -> str | None:
+    """Freeze the same local provider options for sharing and construction."""
+    options = config.memory_embedding_config
+    if options is None:
+        return None
+    if not isinstance(options, dict):
+        raise ValueError("memory_embedding_config must be a dictionary")
+    enabled = options.get("enabled", False)
+    if enabled is False:
+        return None
+    if enabled is not True or options.get("provider") != "onnx":
+        raise ValueError("memory_embedding_config requires enabled=True and provider='onnx'")
+    return json.dumps(options, sort_keys=True, allow_nan=False)
 
 
 def memory_identity(
@@ -99,11 +116,21 @@ def memory_identity(
         location = str(cfg.get("dsn") or "").strip()
     else:
         return None
-    return MemoryIdentity(namespace=namespace, backend=backend_type, location=location)
+    return MemoryIdentity(
+        namespace=namespace, backend=backend_type, location=location, embedding=_embedding_key(config)
+    )
 
 
 def close_memory_resources(memory: Any) -> None:
-    """Release the backend connection and the checkpointer handle/pool."""
+    """Release a managed projection together with its backend and checkpointer."""
+    if getattr(memory, "managed_embedding", None) is not None:
+        # The memory library owns the index and guarantees cleanup of all three handles.
+        try:
+            memory.close()
+        except Exception as exc:
+            # Index drivers use their own exception classes and may include private paths.
+            logger.warning("Error closing memory with local embeddings (%s)", type(exc).__name__)
+        return
     pool = getattr(memory, "_checkpointer_pool", None)
     if pool is not None:
         with contextlib.suppress(Exception):

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.20] - 2026-12-31
+
+### 新增
+
+- 手动压缩支持备用摘要模型，并返回实际生成摘要的模型、失败候选和失败阶段（TencentCloud/Octop#3076）。
+- Python 宿主可用 `memory_embedding_config` 显式启用本地 ONNX 召回。共享实例按模型配置隔离，最后一个引用释放后由记忆库关闭索引。默认关闭，JSON 不导入也不导出该选项。
+
+### 修复
+
+- 本地 ONNX 启动时检查上下文查询、重排和 CLS 池化所需的记忆库能力，避免旧版静默忽略配置。启动失败的实例不会释放其他实例持有的共享记忆。
+- 关闭记忆运行时后，等待已接收的后台任务结束再解除核对回调，避免循环引用使本地分词器延迟到后续请求时才回收。
+- 将 `langchain-openai` 升级到 1.3.5：Responses API 未返回 `usage.total_tokens` 或返回空值时，按输入和输出计数求和，避免会话标题生成、记忆提取等调用因用量校验失败而丢失回复。
+- 当回合指定 `workspace_cwd` 时，`HarnessLocalShellBackend` 改为通过子进程 `cwd` 直接在该目录执行本地 shell 命令，不再由文件系统守卫拼接 `cd -- <project> &&` 前缀；使用 `virtual_tool_root` 的 bubblewrap 沙箱仍保留原有行为。
+
 ## [1.0.19] - 2026-12-31
 
 ### 新增
