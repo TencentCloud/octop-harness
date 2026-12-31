@@ -76,37 +76,56 @@ def probe_backend(
     return result.as_dict()
 
 
+def _sandbox_probe_root(sandbox: Any) -> str:
+    raw_ws = getattr(sandbox, "sandbox_workspace_dir", None)
+    if isinstance(raw_ws, str) and raw_ws.strip():
+        return raw_ws.strip().rstrip("/") or "/workspace"
+    return "/workspace"
+
+
+def _open_probe_sandbox(spec: dict[str, Any], backend_type: str) -> Any:
+    if backend_type == "cubesandbox":
+        template = str(spec.get("template") or "").strip()
+        if not template:
+            raise ValueError("CubeSandbox template ID is required")
+        from octop_harness.backends.cube_sandbox import CubeSandbox
+
+        return CubeSandbox(template=template, timeout=120, command_timeout=15)
+
+    from octop_harness.backends.e2b_compat_sandbox import E2BCompatSandbox
+
+    conn: dict[str, Any] = {}
+    for key in ("api_url", "api_key", "domain"):
+        value = spec.get(key)
+        if isinstance(value, str) and value.strip():
+            conn[key] = value.strip()
+    return E2BCompatSandbox(
+        template=spec.get("template"),
+        workspace_dir=str(spec.get("workspace_dir") or "/workspace"),
+        lifecycle="ephemeral",
+        timeout=120,
+        command_timeout=15,
+        **conn,
+    )
+
+
 def _probe_disposable_sandbox(spec: dict[str, Any], backend_type: str) -> ProbeResult:
     """Verify command and file APIs inside a disposable remote sandbox."""
     sandbox: Any = None
     label = "CubeSandbox" if backend_type == "cubesandbox" else "E2B-compatible sandbox"
     try:
-        if backend_type == "cubesandbox":
-            template = str(spec.get("template") or "").strip()
-            if not template:
+        try:
+            sandbox = _open_probe_sandbox(spec, backend_type)
+        except ValueError as exc:
+            if str(exc) == "CubeSandbox template ID is required":
                 return ProbeResult(
                     ok=False,
-                    message="CubeSandbox template ID is required",
+                    message=str(exc),
                     message_key="probe_config_incomplete",
                 )
-            from octop_harness.backends.cube_sandbox import CubeSandbox
+            raise
 
-            sandbox = CubeSandbox(template=template, timeout=120, command_timeout=15)
-        else:
-            from octop_harness.backends.e2b_compat_sandbox import E2BCompatSandbox
-
-            sandbox = E2BCompatSandbox(
-                template=spec.get("template"),
-                workspace_dir=str(spec.get("workspace_dir") or "/workspace"),
-                lifecycle="ephemeral",
-                timeout=120,
-                command_timeout=15,
-            )
-
-        raw_ws = getattr(sandbox, "sandbox_workspace_dir", None)
-        workspace_root = raw_ws.strip().rstrip("/") if isinstance(raw_ws, str) and raw_ws.strip() else "/workspace"
-        if not workspace_root:
-            workspace_root = "/workspace"
+        workspace_root = _sandbox_probe_root(sandbox)
         probe_path = f"{workspace_root}/{_PROBE_PREFIX}{uuid.uuid4().hex}.txt"
         content = _PROBE_CONTENT.encode()
 

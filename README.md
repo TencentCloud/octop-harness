@@ -49,14 +49,18 @@
 
 ### CubeSandbox backend
 
-Install `octop-harness[cubesandbox-native,remote-backends]` for the native
-SDK and PostgreSQL locking, or use `[cubesandbox,remote-backends]` for the E2B
-compatibility SDK. Resolve a backend with
+Install `octop-harness[cubesandbox-native]` for the native SDK, or
+`[cubesandbox]` for the E2B compatibility SDK. Resolve a backend with
 `{"type": "cubesandbox", "template": "...", "octop_user": "...", "octop_agent": "..."}`.
-Set `CUBE_API_URL`, the SDK's API key environment variable, and
-`OCTOP_CUBESANDBOX_LOCK_DSN` on the harness host. Managed hosts must share the
-lock database. The default `octop_scope` of `agent` reuses a sandbox per agent.
-Use `user` to share the workspace across that user's agents. Closing a backend
+Set `CUBE_API_URL` and the SDK's API key environment variable on the harness
+host. Pass `sandbox_id` to reconnect a known sandbox; otherwise managed attach
+looks up `octop_user` / `octop_agent` metadata. Without `lock_dsn` or
+`OCTOP_CUBESANDBOX_LOCK_DSN`, lookup and creation serialize inside this process.
+The default `octop_scope` of `agent` reuses a sandbox per agent.
+Use `user` to share one sandbox across that user's agents. In both cases the
+guest workspace is the same `workspace_dir` passed to `resolve_backend`
+(default `/workspace` when omitted). Sessions, memory, and checkpoints stay
+on the host. Closing a backend
 releases its connection. Call `destroy()` to terminate the sandbox explicitly.
 Add `workspace_backup` (a nested backend spec such as `{"type": "cos", "bucket": "..."}`)
 to mirror the sandbox workspace into object storage: it is copied into every freshly
@@ -70,7 +74,8 @@ Set at least one of `E2B_API_URL`, `E2B_API_KEY`, or `E2B_DOMAIN` on the harness
 The default lifecycle is `ephemeral` (destroyed on close). `persistent` reconnects by
 metadata; several processes creating those sandboxes need `OCTOP_E2B_COMPAT_LOCK_DSN`
 and `octop-harness[remote-backends]`. The default `octop_scope` of `agent` reuses a
-sandbox per agent. Use `user` to share it across that user's agents.
+sandbox per agent. Use `user` to share one sandbox across that user's agents.
+The guest workspace follows `workspace_dir` from `resolve_backend`.
 
 
 ## Why Octop Harness?

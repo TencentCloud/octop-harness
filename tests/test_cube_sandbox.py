@@ -162,7 +162,7 @@ def managed_sdk(monkeypatch: pytest.MonkeyPatch, sandbox: Mock) -> Mock:
     lock = Lock()
 
     @contextmanager
-    def creation_lock(_dsn: str, _identity: dict[str, str]):
+    def creation_lock(_identity: dict[str, str]):
         with lock:
             yield
 
@@ -173,16 +173,24 @@ def managed_sdk(monkeypatch: pytest.MonkeyPatch, sandbox: Mock) -> Mock:
         records.append({"sandboxID": sandbox.sandbox_id, "metadata": kwargs["metadata"]})
         return sandbox
 
+    def connect(sandbox_id: str, **_kwargs: object) -> Mock:
+        if not any(item["sandboxID"] == sandbox_id for item in records):
+            raise MockNotFoundError()
+        return sandbox
+
     sdk.Sandbox.create.side_effect = create
     sdk.Sandbox.list_v2.side_effect = lambda **_: list(records)
-    sdk.Sandbox.connect.return_value = sandbox
+    sdk.Sandbox.connect.side_effect = connect
+    sandbox.get_info.side_effect = lambda: {
+        "metadata": records[-1]["metadata"] if records else {},
+    }
     monkeypatch.setattr(backend, "_load_sdk", lambda _: sdk)
-    monkeypatch.setattr(backend, "_creation_lock", creation_lock)
+    monkeypatch.setattr(backend, "_process_creation_lock", creation_lock)
     return sdk
 
 
 def _open_managed() -> CubeSandbox:
-    return CubeSandbox(octop_user="user", octop_agent="agent", lock_dsn="fixture")
+    return CubeSandbox(octop_user="user", octop_agent="agent")
 
 
 def test_concurrent_open_and_reload_reuse_one_sandbox(managed_sdk: Mock, sandbox: Mock) -> None:
@@ -207,7 +215,7 @@ def test_missing_sandbox_is_recreated_and_workspace_restored(managed_sdk: Mock) 
     _open_managed().close()
     managed_sdk.Sandbox.connect.side_effect = MockNotFoundError()
     restore = Mock()
-    remote = CubeSandbox(octop_user="user", octop_agent="agent", lock_dsn="fixture", restore_workspace=restore)
+    remote = CubeSandbox(octop_user="user", octop_agent="agent", restore_workspace=restore)
     assert managed_sdk.Sandbox.create.call_count == 2
     restore.assert_called_once_with(remote)
 
@@ -222,8 +230,34 @@ def test_connect_errors_do_not_duplicate_sandbox(managed_sdk: Mock) -> None:
 
 def test_reuse_only_never_creates_a_sandbox(managed_sdk: Mock) -> None:
     with pytest.raises(backend.CubeSandboxMissingError, match=r"No CubeSandbox"):
-        CubeSandbox(octop_user="user", octop_agent="agent", lock_dsn="fixture", reuse_only=True)
+        CubeSandbox(octop_user="user", octop_agent="agent", reuse_only=True)
     managed_sdk.Sandbox.create.assert_not_called()
+
+
+def test_reconnects_by_persisted_sandbox_id(managed_sdk: Mock, sandbox: Mock) -> None:
+    _open_managed().close()
+    managed_sdk.Sandbox.list_v2.reset_mock()
+    remote = CubeSandbox(octop_user="user", octop_agent="agent", sandbox_id=sandbox.sandbox_id)
+    assert remote.id == sandbox.sandbox_id
+    assert managed_sdk.Sandbox.connect.call_args.args[0] == sandbox.sandbox_id
+    managed_sdk.Sandbox.list_v2.assert_not_called()
+    managed_sdk.Sandbox.create.assert_called_once()
+
+
+def test_missing_persisted_id_falls_back_to_metadata(managed_sdk: Mock, sandbox: Mock) -> None:
+    _open_managed().close()
+    remote = CubeSandbox(octop_user="user", octop_agent="agent", sandbox_id="gone")
+    assert remote.id == sandbox.sandbox_id
+    managed_sdk.Sandbox.list_v2.assert_called()
+    managed_sdk.Sandbox.create.assert_called_once()
+
+
+def test_persisted_id_rejects_foreign_metadata(managed_sdk: Mock, sandbox: Mock) -> None:
+    _open_managed().close()
+    sandbox.get_info.side_effect = lambda: {"metadata": {"octop_user": "other", "octop_scope": "agent"}}
+    with pytest.raises(RuntimeError, match=r"does not match"):
+        CubeSandbox(octop_user="user", octop_agent="agent", sandbox_id=sandbox.sandbox_id)
+    managed_sdk.Sandbox.create.assert_called_once()
 
 
 def _postgres_worker(dsn: str, state: Path, barrier: Barrier) -> None:
@@ -494,3 +528,73 @@ def test_stat_and_bounded_reads_map_workspace_paths(sandbox: Mock) -> None:
     assert remote.stat_file("../escape") is None
     assert remote.read_bytes_range("../escape", max_bytes=16) is None
     assert remote.read_text_bounded("../escape") is None
+
+
+def test_create_kills_sandbox_when_attach_fails(monkeypatch: pytest.MonkeyPatch, sandbox: Mock) -> None:
+    sdk = SimpleNamespace(
+        __name__="e2b",
+        Sandbox=Mock(),
+        CommandExitException=MockCommandExitError,
+        TimeoutException=MockTimeoutError,
+    )
+    sdk.Sandbox.create.return_value = sandbox
+    sandbox.commands.run.return_value = SimpleNamespace(stdout="", stderr="denied", exit_code=1)
+    monkeypatch.setattr(backend, "_load_sdk", lambda _: sdk)
+    with pytest.raises(OSError, match=r"denied"):
+        CubeSandbox(api_url="https://cube.example", template="base")
+    sandbox.kill.assert_called_once()
+
+
+def test_native_sdk_reuses_api_ip_as_proxy(monkeypatch: pytest.MonkeyPatch, sandbox: Mock) -> None:
+    captured: dict[str, object] = {}
+
+    class Config:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    sdk = SimpleNamespace(__name__="cubesandbox", Config=Config, Sandbox=Mock())
+    sdk.Sandbox.create.return_value = sandbox
+    monkeypatch.setattr(backend, "_load_sdk", lambda _: sdk)
+    monkeypatch.delenv("CUBE_PROXY_NODE_IP", raising=False)
+    monkeypatch.delenv("E2B_SANDBOX_URL", raising=False)
+    CubeSandbox(api_url="http://9.135.94.239", api_key="e2b_000000", template="base")
+    assert captured["proxy_node_ip"] == "9.135.94.239"
+    assert captured["api_url"] == "http://9.135.94.239"
+
+
+def test_user_scope_isolates_each_expert_workspace(sandbox: Mock) -> None:
+    first = CubeSandbox(
+        sandbox=sandbox,
+        octop_user="u",
+        octop_agent="AGT1",
+        octop_scope="user",
+        workspace_dir="/home/octop/agents/AGT1",
+    )
+    second = CubeSandbox(
+        sandbox=sandbox,
+        octop_user="u",
+        octop_agent="AGT2",
+        octop_scope="user",
+        workspace_dir="/home/octop/agents/AGT2",
+    )
+    assert first.sandbox_workspace_dir == "/home/octop/agents/AGT1"
+    assert second.sandbox_workspace_dir == "/home/octop/agents/AGT2"
+    first.upload_files([("/SOUL.md", b"one")])
+    second.upload_files([("/SOUL.md", b"two")])
+    assert sandbox.files.write.call_args_list[-2:] == [
+        call("/home/octop/agents/AGT1/SOUL.md", b"one"),
+        call("/home/octop/agents/AGT2/SOUL.md", b"two"),
+    ]
+    first.execute("pwd")
+    assert sandbox.commands.run.call_args_list[-1] == call(
+        "cd -- /home/octop/agents/AGT1 || exit $?\npwd",
+        timeout=120,
+    )
+
+
+def test_resolve_backend_uses_workspace_dir_as_guest_root(sandbox: Mock) -> None:
+    remote = resolve_backend(
+        {"type": "cubesandbox", "sandbox": sandbox},
+        workspace_dir="/home/octop/agents/AGT9",
+    )
+    assert remote.sandbox_workspace_dir == "/home/octop/agents/AGT9"

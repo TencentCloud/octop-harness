@@ -534,3 +534,28 @@ async def test_reject_without_a_reject_option_answers_cancelled() -> None:
     assert service.resume_calls == [
         {"acp_session_id": "sess-1", "option_id": "", "tool_call_id": "call-b", "cancelled": True}
     ]
+
+
+async def test_managed_graph_honors_turn_workspace_cwd(tmp_path: Any) -> None:
+    seen_cwds: list[str] = []
+
+    class _CwdService:
+        async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+            seen_cwds.append(str(kwargs.get("cwd")))
+            await kwargs["on_message"]({"type": "text_delta", "text": "done"}, False)
+            return {"status": "completed", "event": None}
+
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    graph = build_managed_graph(
+        runner="opencode",
+        acp_config=None,  # type: ignore[arg-type]
+        cwd=str(tmp_path),
+        checkpointer=InMemorySaver(),
+        service=_CwdService(),
+    )
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="hi")]},
+        {"configurable": {"thread_id": "t-cwd", "workspace_cwd": str(project_dir)}},
+    )
+    assert seen_cwds == [str(project_dir)]
