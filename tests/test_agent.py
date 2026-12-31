@@ -2131,3 +2131,57 @@ async def test_resume_hitl_finally_does_not_clobber_newer_cancel_event(cfg: Harn
     assert chunks == [{"type": "token", "content": "ok"}]
     assert agent._cancel_events.get("t-race") is newer_event
     assert agent._in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_hitl_merges_fallback_configurable_without_clobbering_cached(
+    cfg: HarnessAgentConfig,
+) -> None:
+    """Fallback configurable keys fill gaps after restart without overriding pause-time values or thread_id."""
+    import threading
+    from copy import deepcopy
+
+    seen: list[dict[str, Any]] = []
+
+    async def _resume(_thread_id: str, _decisions: object, config: dict[str, Any], **_kwargs: object):
+        seen.append(deepcopy(config["configurable"]))
+        yield {"type": "token", "content": "ok"}
+
+    agent = object.__new__(HarnessAgent)
+    agent._config = cfg
+    agent._lifecycle_lock = threading.Lock()
+    agent._in_flight = 0
+    agent._close_pending = False
+    agent._cancel_events = {}
+    agent._hitl_resume_configs = {}
+    agent._file_changes = MagicMock()
+    agent._file_change_scope_alias = {}
+    agent._capture_scope_for = MagicMock(return_value=None)
+    agent._get_protocol = MagicMock(return_value=MagicMock(resume_stream=_resume))
+
+    # Empty cache (simulates restart): fallback keys apply, thread_id cannot be clobbered.
+    _ = [
+        c
+        async for c in agent.resume_hitl(
+            "t-1",
+            [{"type": "approve"}],
+            configurable={"workspace_cwd": "/proj", "workspace_id": "ws-1", "thread_id": "bad"},
+        )
+    ]
+    assert seen[-1]["thread_id"] == "t-1"
+    assert seen[-1]["workspace_cwd"] == "/proj"
+    assert seen[-1]["workspace_id"] == "ws-1"
+
+    # Cached pause-time value takes precedence over fallback.
+    agent._hitl_resume_configs["t-2"] = {"configurable": {"thread_id": "t-2", "workspace_cwd": "/original"}}
+    _ = [
+        c
+        async for c in agent.resume_hitl(
+            "t-2",
+            [{"type": "approve"}],
+            configurable={"workspace_cwd": "/fallback", "workspace_id": "ws-2"},
+        )
+    ]
+    assert seen[-1]["thread_id"] == "t-2"
+    assert seen[-1]["workspace_cwd"] == "/original"
+    assert seen[-1]["workspace_id"] == "ws-2"

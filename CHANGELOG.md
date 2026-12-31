@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.19] - 2026-12-31
+
+### 新增
+
+- 支持按回合（turn）生效的 `workspace_cwd`：工具调用、托管 ACP 运行与 HITL 恢复均以该目录为工作起点，沙箱后端和虚拟根目录场景按各自规则映射。`HarnessAgent.resume` 新增 `configurable` 参数，可在进程重启后补充回退配置，且不覆盖 `thread_id` 与暂停时已有的取值。
+
+### 变更
+
+- 精简根目录 `AGENTS.md` 开发手册，并将详细说明拆分到 `docs/dev/` 下的专题文档；修正其中的测试目录名。
+
 ## [1.0.18] - 2026-12-31
 
 ### 新增
