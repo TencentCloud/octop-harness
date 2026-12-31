@@ -443,6 +443,67 @@ class TestReasoningContentRoundTrip:
         assert issubclass(first, ChatOpenAI)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [({}, 12), ({"total_tokens": None}, 12), ({"total_tokens": 17}, 17)],
+    ids=["omitted", "null", "provided"],
+)
+async def test_responses_usage_total(mode: str, extra: dict[str, Any], expected: int) -> None:
+    """A missing Responses total must not discard a valid model answer."""
+    import json
+
+    import httpx
+
+    provider = ProviderConfig(id="example", base_url="https://api.example.com/v1", api_key="sk-xxx", protocol="openai")
+    model = build_chat_model(provider, ModelConfig(id="test-model", api_mode="responses"))
+    text = {"type": "output_text", "text": "OK", "annotations": []}
+    response = {
+        "id": "resp_test",
+        "object": "response",
+        "created_at": 0,
+        "model": "test-model",
+        "status": "completed",
+        "output": [{"type": "message", "id": "msg_test", "role": "assistant", "content": [text]}],
+        "usage": {"input_tokens": 9, "output_tokens": 3, **extra},
+    }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/responses"
+        if not mode.endswith("stream"):
+            return httpx.Response(200, json=response)
+        events = [
+            {
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": "msg_test",
+                "delta": "OK",
+            },
+            {"type": "response.completed", "response": response},
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(e)}\n\n" for e in events),
+        )
+
+    client = httpx.AsyncClient if mode.startswith("a") else httpx.Client
+    with patch.object(client, "_transport_for_url", return_value=httpx.MockTransport(handle)) as transport:
+        if mode.endswith("stream"):
+            chunks = list(model.stream("hi")) if mode == "stream" else [c async for c in model.astream("hi")]
+            assert "".join(c.text for c in chunks) == "OK"
+            usage = chunks[-1].usage_metadata
+        else:
+            answer = model.invoke("hi") if mode == "invoke" else await model.ainvoke("hi")
+            assert answer.text == "OK"
+            usage = answer.usage_metadata
+        assert usage is not None
+        assert usage["total_tokens"] == expected
+        transport.assert_called_once()
+
+
 _STATELESS_UNSUPPORTED_PARAMS = (
     "background",
     "conversation",

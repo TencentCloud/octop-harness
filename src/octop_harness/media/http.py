@@ -17,25 +17,30 @@ from octop_harness.media.models import GeneratedMedia, RemoteArtifact
 class BearerJsonMediaProvider(BaseMediaProvider):
     """Common HTTP behavior for the built-in domestic media providers."""
 
-    async def _request_json(
+    async def _send_for_json(
         self,
         client: httpx.AsyncClient,
         method: str,
         path: str,
         *,
+        headers: Mapping[str, str],
         json: dict[str, Any] | None = None,
-        headers: Mapping[str, str] | None = None,
+        data: Mapping[str, str] | None = None,
+        files: list[tuple[str, tuple[str, bytes, str]]] | None = None,
         provider_task_id: str | None = None,
     ) -> dict[str, Any]:
-        request_headers = self._auth_headers()
-        if headers:
-            request_headers.update(headers)
+        request_kwargs: dict[str, Any] = {"headers": dict(headers)}
+        if json is not None:
+            request_kwargs["json"] = json
+        if data is not None:
+            request_kwargs["data"] = data
+        if files is not None:
+            request_kwargs["files"] = files
         try:
             response = await client.request(
                 method,
                 f"{self._config.base_url.rstrip('/')}{path}",
-                headers=request_headers,
-                json=json,
+                **request_kwargs,
             )
         except httpx.TimeoutException as exc:
             raise MediaGenerationError(
@@ -74,6 +79,55 @@ class BearerJsonMediaProvider(BaseMediaProvider):
         if not isinstance(payload, dict):
             raise MediaGenerationError("The media provider returned an unexpected response")
         return cast(dict[str, Any], payload)
+
+    async def _request_json(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        provider_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        request_headers = self._auth_headers()
+        if headers:
+            request_headers.update(headers)
+        return await self._send_for_json(
+            client,
+            method,
+            path,
+            headers=request_headers,
+            json=json,
+            provider_task_id=provider_task_id,
+        )
+
+    def _bearer_auth_headers(self) -> dict[str, str]:
+        return {key: value for key, value in self._auth_headers().items() if key.lower() != "content-type"}
+
+    async def _request_multipart(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        path: str,
+        *,
+        data: Mapping[str, str],
+        files: list[tuple[str, tuple[str, bytes, str]]],
+        headers: Mapping[str, str] | None = None,
+        provider_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        request_headers = self._bearer_auth_headers()
+        if headers:
+            request_headers.update(headers)
+        return await self._send_for_json(
+            client,
+            method,
+            path,
+            headers=request_headers,
+            data=data,
+            files=files,
+            provider_task_id=provider_task_id,
+        )
 
     def _auth_headers(self) -> dict[str, str]:
         try:
