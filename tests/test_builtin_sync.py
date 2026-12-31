@@ -53,3 +53,24 @@ class TestSyncBuiltinSkillsToBackend:
         assert workspace.read_text(f"{DEFAULT_BUILTIN_SKILLS_DIR}/watchers/SKILL.md") == zh_skill
         assert workspace.read_text(f"{DEFAULT_BUILTIN_SKILLS_DIR}/watchers/scripts/watch_github.py") == en_script
         assert workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/jupyter-live-kernel/scripts/jupyter_live_kernel.py")
+
+    def test_skips_skills_the_platform_cannot_run(self, workspace: BackendWorkspace) -> None:
+        synced, _fallback = sync_builtin_skills_to_backend(workspace, agent_version="0.1.0", platform="linux")
+        assert synced is True
+        assert workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/using-workspace/SKILL.md")
+        assert not workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/apple-notes/SKILL.md")
+        assert not workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/imessage/SKILL.md")
+
+    def test_keeps_skills_the_platform_can_run(self, workspace: BackendWorkspace) -> None:
+        sync_builtin_skills_to_backend(workspace, agent_version="0.1.0", platform="darwin")
+        assert workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/apple-notes/SKILL.md")
+        assert workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/using-workspace/SKILL.md")
+
+    def test_zh_overlay_also_skips_incompatible_skills(self, workspace: BackendWorkspace) -> None:
+        sync_builtin_skills_to_backend(workspace, agent_version="0.1.0", language="zh", platform="win32")
+        assert workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/using-workspace/SKILL.md")
+        assert not workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/apple-reminders/SKILL.md")
+
+    def test_unknown_platform_keeps_every_skill(self, workspace: BackendWorkspace) -> None:
+        sync_builtin_skills_to_backend(workspace, agent_version="0.1.0", platform="cygwin")
+        assert workspace.exists(f"{DEFAULT_BUILTIN_SKILLS_DIR}/apple-notes/SKILL.md")
