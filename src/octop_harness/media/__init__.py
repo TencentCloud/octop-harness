@@ -20,6 +20,7 @@ from octop_harness.media.models import (
 )
 from octop_harness.media.providers.dashscope import DashScopeMediaProvider
 from octop_harness.media.providers.minimax import MiniMaxMediaProvider
+from octop_harness.media.providers.openai_compat import OpenAICompatibleMediaProvider
 from octop_harness.media.providers.tencent_tokenhub import TencentTokenHubMediaProvider
 from octop_harness.media.providers.volcengine import VolcengineMediaProvider
 from octop_harness.media.registry import BUILTIN_MEDIA_PROVIDERS, create_media_manager, create_media_provider
@@ -43,6 +44,7 @@ __all__ = [
     "MediaRouteInfo",
     "MediaSubmission",
     "MiniMaxMediaProvider",
+    "OpenAICompatibleMediaProvider",
     "ProviderTask",
     "RemoteArtifact",
     "StoredMedia",
