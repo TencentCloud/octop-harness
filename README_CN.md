@@ -101,6 +101,7 @@
 - 工作区上下文的统一读取、session 快照、提示词格式和缓存断点复用 deepagents 原生 `MemoryMiddleware`。模板更新不覆盖已有用户文档。
 - 普通记忆写入和自动晋升后，通过 `BackendWorkspace` 读取当前手动文档做核对，不刷新聊天快照。明确冲突以手动文档为准：旧 Atom 软停用，替代事实转 candidate，原证据保留；`memory_save` 会提示冲突或检查未完成。重复 Atom 保留，仅对已包含相同信息的会话快照抑制召回。语义不确定/模型不可用时不强制停用，宿主应展示待核对状态。文件工具防护不替代宿主的 shell/OS 权限策略。
 - 用户说「记住」时，Agent 使用 `memory_save(content, topic, kind)` 直接保存到 octop-memory；当前对话模型选择 Fact、Preference、Decision 或 Task，不增加分类模型调用。省略仍为 Fact，类别与主题、实体类型分别处理。分类保存依赖配套且尚未发布的 memory `save(kind=...)` API；连接旧版时会明确提示升级，不静默降级为事实。应先发布并接入 memory；在支持该 API 的版本发布前，依赖声明保留现有正式版。历史事实不变，保存 Task 不创建定时提醒。`memory_search` / `memory_get` 用于补充历史召回。
+- 更正已有事实时，用 `memory_search` 和 `memory_get` 核实 `atom/<id>.md` 路径，再调用 `memory_save(content="更正后的完整文本", replace_path=path)`。旧版本归档，只保留一条有效事实。路径不存在或已失效时不会新增记忆。若工具缺少 `replace_path`，应告知用户无法更正并保持原记录不变。
   CI 分别验证已发布记忆库的兼容行为，以及固定到配套 memory PR 源码 revision 的分类契约。
 - 可信 Python 宿主可用 `HarnessAgentConfig(memory_embedding_config={"enabled": True, "provider": "onnx", "model": "/本地编码器目录", "dimensions": 768, "directory": "/私有索引目录"})` 启用本地向量召回。
   需要支持 ONNX 的 `octop-memory[chroma]` 以及 `onnxruntime`、`tokenizers` 和 `numpy`。1.0.9 版尚未提供 ONNX 编码器。`dimensions` 按编码器实际输出维数填写。每个模型都应使用可信本地目录，内含 `tokenizer.json` 和 `model.onnx` 或 `onnx/model.onnx`。加载时不会自动下载文件。
@@ -147,7 +148,7 @@
 
 ## 如何使用
 
-当前版本：**1.0.17**。更新内容见[发布说明](CHANGELOG.md)。
+当前版本：**1.0.19**。更新内容见[发布说明](CHANGELOG.md)。
 
 
 

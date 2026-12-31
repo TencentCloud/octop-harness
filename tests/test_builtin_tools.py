@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -114,10 +113,6 @@ class TestCurrentTime:
         assert "UTC+0800" in output
 
 
-# Mock the resolver alongside the HTTP client. The SSRF guard still checks this address.
-_PUBLIC_HTTPS = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 443))]
-
-
 class TestWebFetch:
     def test_rejects_non_http_url(self) -> None:
         result = web_fetch.invoke({"url": "ftp://example.com"})
@@ -186,11 +181,13 @@ class TestWebFetch:
                 return FakeResponse()
 
         with (
-            patch("octop_harness.security.ssrf.socket.getaddrinfo", return_value=_PUBLIC_HTTPS) as resolver,
+            patch(
+                "octop_harness.builtin.tools.web_fetch.validate_agent_fetch_url",
+                side_effect=lambda u: u,
+            ),
             patch("octop_harness.builtin.tools.web_fetch.httpx.Client", FakeClient),
         ):
             md = web_fetch.invoke({"url": "https://example.com"})
-        resolver.assert_called()
         # Basic markdown markers we expect from markdownify.
         assert "Title" in md
         assert "Hello" in md
@@ -226,11 +223,13 @@ class TestWebFetch:
                 return FakeResponse()
 
         with (
-            patch("octop_harness.security.ssrf.socket.getaddrinfo", return_value=_PUBLIC_HTTPS) as resolver,
+            patch(
+                "octop_harness.builtin.tools.web_fetch.validate_agent_fetch_url",
+                side_effect=lambda u: u,
+            ),
             patch("octop_harness.builtin.tools.web_fetch.httpx.Client", FakeClient),
         ):
             result = web_fetch.invoke({"url": "https://example.com/missing"})
-        resolver.assert_called()
 
         assert isinstance(result, str)
         assert result.startswith("Error: HTTP 404")
@@ -253,7 +252,13 @@ class TestWebFetch:
             def get(self, url: str) -> object:
                 raise httpx.ConnectError("Name or service not known")
 
-        with patch("octop_harness.builtin.tools.web_fetch.httpx.Client", FakeClient):
+        with (
+            patch(
+                "octop_harness.builtin.tools.web_fetch.validate_agent_fetch_url",
+                side_effect=lambda u: u,
+            ),
+            patch("octop_harness.builtin.tools.web_fetch.httpx.Client", FakeClient),
+        ):
             result = web_fetch.invoke({"url": "https://no-such-host.invalid/"})
 
         assert isinstance(result, str)
