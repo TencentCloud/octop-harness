@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 本地 ONNX 启动时检查上下文查询、重排和 CLS 池化所需的记忆库能力，避免旧版静默忽略配置。启动失败的实例不会释放其他实例持有的共享记忆。
 - 关闭记忆运行时后，等待已接收的后台任务结束再解除核对回调，避免循环引用使本地分词器延迟到后续请求时才回收。
+- 将 `langchain-openai` 升级到 1.3.5：Responses API 未返回 `usage.total_tokens` 或返回空值时，按输入和输出计数求和，避免会话标题生成、记忆提取等调用因用量校验失败而丢失回复。
 
 ## [1.0.19] - 2026-12-31
 
