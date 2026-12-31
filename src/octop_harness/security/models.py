@@ -22,6 +22,7 @@ DEFAULT_HITL_TOOLS: tuple[str, ...] = (
     "write_file",
     "edit_file",
     "delete",
+    "write_env_file",
 )
 
 DEFAULT_SENSITIVE_PATHS: tuple[str, ...] = (
