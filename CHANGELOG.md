@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- 本地 Harness Agent 支持按调用者、MCP 服务选择及配置版本隔离工具目录，执行及人工审批恢复时校验服务权限。
 - Docker 沙箱可通过 `base_url` / `docker_host` 连接远端 API，并支持 TLS 证书目录。未指定时仍使用本机 `from_env`。默认 `allow_network=true`。
 - CubeSandbox、E2B 兼容和 OpenSandbox 在 `resolve_backend(..., workspace_dir=...)` 时使用调用方传入的 `workspace_dir` 作为访客工作区；未传入时 Cube / E2B 回退 `/workspace`，OpenSandbox 保持沙箱根目录映射。sessions、memory、checkpoints 仍由宿主放在同一 `workspace_dir`。
 - 入站 ACP 同时提供协议 v1 和 v2。客户端在 `initialize` 里选择版本；v2 覆盖会话基线方法、提示接受与 `state_update`、`messageId`、`session/resume` 历史回放，以及 `idempotencyKey`。
