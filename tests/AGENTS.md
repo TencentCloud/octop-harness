@@ -12,7 +12,7 @@ pytest tests/test_init.py::TestInitWorkspace::test_idempotent_second_call_skips 
 
 ## Conventions
 
-- Mirror `src/octop_harness/` module layout (`tests/cli/`, `tests/config/`, `tests/protocols/`, `tests/slash/`, `tests/observability/`).
+- Mirror `src/octop_harness/` module layout (`tests/cli/`, `tests/test_config/`, `tests/test_protocols/`, `tests/slash/`, `tests/test_observability/`).
 - Mock third-party SDKs — no network in tests (only `examples/` may hit real networks).
 - Assert observable behavior, not private internals.
 - Use raw strings for regex `match=r"..."` (`RUF043`).
