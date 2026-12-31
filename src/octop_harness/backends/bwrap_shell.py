@@ -38,9 +38,19 @@ logger = logging.getLogger(__name__)
 _RO_BINDS = ("/usr", "/bin", "/lib", "/lib64")
 _ETC_TRY = (
     "/etc/resolv.conf",
+    "/etc/hosts",
     "/etc/passwd",
     "/etc/group",
     "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/alternatives",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/ca-certificates.conf",
+    "/etc/pki",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
 )
 
 

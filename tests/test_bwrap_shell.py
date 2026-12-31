@@ -188,6 +188,33 @@ def test_build_bwrap_argv_extra_binds(tmp_path: Path) -> None:
     assert any(a == "--bind" and c == "/skills" for a, _b, c in pairs)
 
 
+def test_build_bwrap_argv_binds_system_etc_paths_readonly(tmp_path: Path) -> None:
+    argv = build_bwrap_argv(
+        bwrap=_BWRAP,
+        root_dir=tmp_path,
+        command="true",
+    )
+    triples = list(zip(argv, argv[1:], argv[2:], strict=False))
+    for path in (
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/nsswitch.conf",
+        "/etc/localtime",
+        "/etc/alternatives",
+        "/etc/ssl",
+        "/etc/ca-certificates",
+        "/etc/ca-certificates.conf",
+        "/etc/pki",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+    ):
+        assert ("--ro-bind-try", path, path) in triples
+    assert not any(b in {"/etc/shadow", "/etc/ssh"} for _a, b, _c in triples)
+
+
 def test_execute_uses_bwrap_on_linux(tmp_path: Path) -> None:
     backend = BubbledLocalShellBackend(
         root_dir=tmp_path,
