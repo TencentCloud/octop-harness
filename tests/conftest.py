@@ -29,6 +29,27 @@ def close_memory_instance(memory: object) -> None:
             close_fn()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _warm_octop_memory_recall(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Warm ``octop_memory``'s lazy recall imports before tests exercise recall.
+
+    Recall starts its 200 ms budget before the pipeline's lazy imports finish, so
+    under coverage on a slow runner the cold import alone can exhaust the budget
+    and return an empty result. Warm the pipeline once here, outside any call.
+    """
+    try:
+        from octop_memory import Memory, MemoryService
+    except ImportError:
+        return
+
+    db_path = tmp_path_factory.mktemp("memory_recall_warmup") / "memory.sqlite"
+    memory = Memory(namespace="recall_warmup", backend_config={"db_path": str(db_path)})
+    try:
+        MemoryService(memory, host="recall-warmup").recall("warmup")
+    finally:
+        close_memory_instance(memory)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_home_for_runtime_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """Keep default ``~/.octop-harness/logs`` out of the developer's real HOME."""
