@@ -3,7 +3,8 @@
 One :class:`HarnessAgentInboxManager` serves all agents in a shared
 :class:`~octop_harness.registry.AgentRegistry`. A dispatcher hands each
 message to a task, up to ``max_concurrency`` jobs at once. Calls to the
-same callee stay serial; different callees run in parallel. Host
+same callee thread stay serial; jobs targeting different threads of the same
+callee or different callees run in parallel. Host
 follow-up ``call``s are serialized per source thread:
 
     registry.get(target).agent.call(message) -> compose_followup ->
@@ -218,6 +219,17 @@ class HarnessAgentInboxManager:
     def _source_lock_key(self, msg: InboxMessage) -> str:
         return msg.source_thread_id or msg.source_agent_id
 
+    def _target_lock_key(self, msg: InboxMessage) -> str:
+        """Scope the target lock to the derived callee thread, not the whole agent.
+
+        Allows concurrent jobs to different threads of the same agent; jobs
+        targeting the same thread still serialize. Falls back to agent id when
+        there is no source thread.
+        """
+        if not msg.source_thread_id:
+            return msg.target_agent_id
+        return derive_peer_thread_id(msg.source_thread_id, msg.target_agent_id)
+
     async def _worker_loop(self) -> None:
         while True:
             mid = await self._queue.get()
@@ -260,7 +272,8 @@ class HarnessAgentInboxManager:
         result_text: str | None = None
         error_text: str | None = None
         status: Literal["done", "failed", "cancelled"] = "done"
-        target_lock = self._lock_for(self._target_locks, self._target_refs, msg.target_agent_id)
+        target_key = self._target_lock_key(msg)
+        target_lock = self._lock_for(self._target_locks, self._target_refs, target_key)
         try:
             async with target_lock:
                 if self._is_cancelled(msg):
@@ -296,7 +309,7 @@ class HarnessAgentInboxManager:
                     error_text = f"{type(exc).__name__}: {exc}"
                     status = "failed"
         finally:
-            self._release_lock(self._target_locks, self._target_refs, msg.target_agent_id, target_lock)
+            self._release_lock(self._target_locks, self._target_refs, target_key, target_lock)
 
         if self._is_cancelled(msg):
             await self._finish(msg, status="cancelled", reply_text=None, error_text=error_text)
