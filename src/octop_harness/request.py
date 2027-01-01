@@ -46,7 +46,7 @@ class ChatRequest:
             only the listed skills appear in the system prompt (empty list
             disables all skills). ``None`` (default) leaves the full skill set.
         conversation_mode: Optional turn permission mode (``ask`` / ``plan`` /
-            ``craft``). Ask/Plan force ``skills=[]`` and hide MCP tools.
+            ``craft`` / ``ptc``). Ask/Plan force ``skills=[]`` and hide MCP tools.
         allowed_tools: Optional per-invocation tool ceiling. None inherits permissions;
             an empty list disables tools; explicit names only narrow permissions.
         working_dir: Optional absolute host directory to work in for this

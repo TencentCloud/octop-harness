@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from deepagents import SubAgent
 
 from octop_harness.acp.models import ACPRunnerConfig, default_acp_runners
+from octop_harness.config.ptc import PTCConfig
 from octop_harness.decision.config import DecisionConfig
 
 if TYPE_CHECKING:
@@ -838,6 +839,12 @@ class HarnessAgentConfig:
     # None, or a disabled config, leaves the middleware unmounted.
     decision: DecisionConfig | None = None
 
+    # —— Turn-scoped QuickJS PTC mode ——
+    # ``None`` auto-mounts the turn-scoped QuickJS middleware when the optional
+    # ``[quickjs]`` extra is installed (or a lightweight fallback note if absent).
+    # Pass ``PTCConfig(enabled=False)`` to disable completely.
+    ptc: PTCConfig | None = None
+
     # —— Progressive tool loading ——
     # Names in this set remain registered with DeepAgents for real execution.
     # Client mode keeps name/description references visible but defers parameter
@@ -1321,6 +1328,7 @@ class HarnessAgentConfig:
             "default_timezone": self.default_timezone,
             "inject_current_time": self.inject_current_time,
             "decision": self.decision.to_dict() if self.decision is not None else None,
+            "ptc": self.ptc.to_dict() if self.ptc is not None else None,
         }
         # Backend: serialize only if it's a string or dict spec; live instances skipped.
         if isinstance(self.backend, str | dict) or self.backend is None:
@@ -1471,6 +1479,10 @@ def _coerce_config_field(
         if not isinstance(value, dict):
             raise TypeError("'decision' must be a dict or null")
         coerced = DecisionConfig.from_dict(value)
+    elif key == "ptc":
+        if not isinstance(value, dict):
+            raise TypeError("'ptc' must be a dict or null")
+        coerced = PTCConfig.from_dict(value)
     elif key == "subagents":
         coerced = [_subagent_from_dict(item) for item in value]
     else:
@@ -1674,6 +1686,7 @@ __all__ = [
     "MediaProviderName",
     "ModelConfig",
     "ModelSelector",
+    "PTCConfig",
     "ProtocolName",
     "ProviderConfig",
 ]

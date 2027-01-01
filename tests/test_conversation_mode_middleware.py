@@ -42,6 +42,7 @@ def test_parse_conversation_mode_defaults_unknown_to_craft() -> None:
     assert parse_conversation_mode("ask") == "ask"
     assert parse_conversation_mode("plan") == "plan"
     assert parse_conversation_mode("craft") == "craft"
+    assert parse_conversation_mode("ptc") == "ptc"
     assert parse_conversation_mode(None) == "craft"
     assert parse_conversation_mode("agent") == "craft"
 
@@ -223,6 +224,33 @@ def test_chat_request_craft_leaves_skills() -> None:
     cfg = ChatRequest(messages="hi", conversation_mode="craft", skills=["demo"]).to_runnable_config()
     assert cfg["configurable"]["conversation_mode"] == "craft"
     assert cfg["configurable"]["skills"] == ["demo"]
+
+
+def test_chat_request_ptc_preserves_skills_and_mcp() -> None:
+    cfg = ChatRequest(
+        messages="hi",
+        conversation_mode="ptc",
+        skills=["demo"],
+        mcp_servers=["github"],
+    ).to_runnable_config()
+    assert cfg["configurable"]["conversation_mode"] == "ptc"
+    assert cfg["configurable"]["skills"] == ["demo"]
+    assert cfg["configurable"]["mcp_servers"] == ["github"]
+
+
+def test_ptc_keeps_tools_and_adds_hint() -> None:
+    request = ModelRequest(
+        model=MagicMock(),
+        messages=[],
+        system_message=SystemMessage(content="base"),
+        tools=[_tool("write_file"), _tool("read_file"), _tool("eval")],
+        state={"skills_metadata": [{"name": "demo"}]},
+    )
+    with _configurable(conversation_mode="ptc"):
+        out = apply_conversation_mode_to_request(request)
+    assert [getattr(t, "name", None) for t in (out.tools or [])] == ["write_file", "read_file", "eval"]
+    assert out.state.get("skills_metadata") == [{"name": "demo"}]
+    assert "PTC" in str(out.messages[-1].content)
 
 
 def test_apply_uses_runtime_config_when_get_config_empty() -> None:

@@ -12,6 +12,7 @@ from octop_harness.config import (
     MediaProviderConfig,
     ModelConfig,
     ProviderConfig,
+    PTCConfig,
 )
 from octop_harness.request import ChatRequest
 
@@ -75,6 +76,7 @@ __all__ = [
     "MediaProviderConfig",
     "ModelConfig",
     "ModelPreset",
+    "PTCConfig",
     "ProviderConfig",
     "ProviderPreset",
     "SecurityPolicy",

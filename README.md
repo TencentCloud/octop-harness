@@ -242,6 +242,12 @@ Ordinary memory runtime shutdown stops accepting background work immediately and
 - Skills come from the deepagents skills middleware; manage them per agent via the CLI.
 - Optional ``system_files_path`` (e.g. ``.octop``) keeps skills, sessions, ``.env``,
   and sqlite under a workspace subdir while persona markdown stays at the root.
+- Optional **PTC conversation mode** (`conversation_mode="ptc"`, configured via `PTCConfig`):
+  install `pip install 'octop-harness[quickjs]'` to expose a turn-scoped QuickJS `eval`
+  interpreter (`langchain-quickjs`) that orchestrates allowlisted tools under `tools.*`
+  via `await` / `Promise.all` while keeping `ask` / `plan` / `craft` unchanged.
+  By default, `execute`, `task`, `ask_user_question`, `tool_search`, and `interrupt_on`
+  tools are excluded, and `ptc_tools` can further narrow the allowlist.
 
 Enable provider-neutral `generate_image` and `generate_video` tools with Volcengine Ark:
 
