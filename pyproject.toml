@@ -72,6 +72,7 @@ cubesandbox-native = ["cubesandbox>=0.8,<0.9"]
 e2b_compat = ["e2b>=2.64,<3"]
 observability = ["langfuse>=4.9.0"]
 acp = ["agent-client-protocol>=1.2.0rc1,<2", "psutil>=5.9"]
+quickjs = ["langchain-quickjs>=0.3.5,<1"]
 # Aggregate extras (category installs; fine-grained extras remain preferred)
 desktop = ["mss>=9.0", "pynput>=1.7", "pillow>=13.0.0"]
 web-search-all = [
@@ -270,6 +271,8 @@ module = [
     "defusedxml.*",
     "pymupdf.*",
     "pymupdf4llm.*",
+    "langchain_quickjs",
+    "langchain_quickjs.*",
 ]
 ignore_missing_imports = true
 

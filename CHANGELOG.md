@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 新增按回合（turn）生效的 `ptc` 对话模式与声明式 `PTCConfig`：安装可选依赖 `octop-harness[quickjs]`（`langchain-quickjs`）后，仅在 `conversation_mode="ptc"` 时暴露 `eval` 并将当前回合授权的非高危工具（自动排除 `execute`、`task`、`ask_user_question`、`tool_search` 与 `interrupt_on` 审批工具，支持 `ptc_tools` 收窄白名单）映射到 QuickJS `tools.*` 异步命名空间；`ask` / `plan` / `craft` 模式不受影响。
+
 ## [1.0.20] - 2026-12-31
 
 ### 新增

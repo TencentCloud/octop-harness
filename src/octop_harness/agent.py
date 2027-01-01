@@ -1937,7 +1937,7 @@ class HarnessAgent:
                 )
             )
 
-        chain.append(ToolsFilterMiddleware(config=cfg))
+        chain.extend([ToolsFilterMiddleware(config=cfg), *self._build_ptc_middleware()])
 
         # Search only the final model-visible tool set. In particular, this
         # must run after MCP and user filtering so hidden tools cannot leak
@@ -1972,6 +1972,15 @@ class HarnessAgent:
             chain.insert(0, bootstrap)
 
         return chain
+
+    def _build_ptc_middleware(self) -> list[Any]:
+        from octop_harness.middleware.ptc_mode import build_ptc_middleware
+
+        mw = build_ptc_middleware(
+            config=self._config.ptc,
+            blocked_tools=frozenset(self._resolve_interrupt_on()),
+        )
+        return [mw] if mw is not None else []
 
     def _build_tool_search_middleware(self) -> Any | None:
         cfg = self._config

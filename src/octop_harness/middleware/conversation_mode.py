@@ -1,6 +1,6 @@
-"""Turn-scoped Ask / Plan / Craft: allowlist tools, disable skills, restrict plan writes.
+"""Turn-scoped Ask / Plan / Craft / PTC: allowlist tools, restrict plan writes, orchestrate via QuickJS.
 
-Hosts stamp ``configurable["conversation_mode"]`` (``ask`` | ``plan`` | ``craft``).
+Hosts stamp ``configurable["conversation_mode"]`` (``ask`` | ``plan`` | ``craft`` | ``ptc``).
 Unknown / missing → craft (full tools). Ask/Plan: unknown tools are denied.
 Hosts may add extra read-only names via ``conversation_mode_extra_read_tools``.
 """
@@ -25,13 +25,13 @@ from octop_harness.middleware.turn_note import insert_turn_note
 
 logger = logging.getLogger(__name__)
 
-ConversationMode = Literal["ask", "plan", "craft"]
+ConversationMode = Literal["ask", "plan", "craft", "ptc"]
 
 CONFIG_MODE_KEY = "conversation_mode"
 CONFIG_EXTRA_READ_KEY = "conversation_mode_extra_read_tools"
 
 DEFAULT_CONVERSATION_MODE: ConversationMode = "craft"
-_VALID_MODES: frozenset[str] = frozenset({"ask", "plan", "craft"})
+_VALID_MODES: frozenset[str] = frozenset({"ask", "plan", "craft", "ptc"})
 
 ASK_READ_TOOLS: frozenset[str] = frozenset(
     {
@@ -68,11 +68,19 @@ _PLAN_HINT = (
     "or use skills. When the plan file is written, stop and wait for the user to confirm."
 )
 _CRAFT_HINT = ""
+_PTC_HINT = (
+    "You are in PTC (Programmatic Tool Calling) mode: use the `eval` JavaScript "
+    "interpreter to orchestrate batch or multi-step tool calls via `tools.*` "
+    "(for example `Promise.all(...)`), filter or aggregate intermediate data in code, "
+    "and return only the concise final result. Avoid repetitive one-by-one tool calls "
+    "when a single `eval` script can handle the batch cleanly."
+)
 
 _HINTS: dict[ConversationMode, str] = {
     "ask": _ASK_HINT,
     "plan": _PLAN_HINT,
     "craft": _CRAFT_HINT,
+    "ptc": _PTC_HINT,
 }
 
 
@@ -109,8 +117,8 @@ def allowed_tool_names(
     *,
     extra_read: Iterable[str] = (),
 ) -> frozenset[str]:
-    """Model-visible tool names for *mode*. Craft is unrestricted (empty sentinel)."""
-    if mode == "craft":
+    """Model-visible tool names for *mode*. Craft and PTC are unrestricted (empty sentinel)."""
+    if mode in ("craft", "ptc"):
         return frozenset()
     allowed = set(ASK_READ_TOOLS)
     allowed.update(str(name).strip() for name in extra_read if str(name).strip())
@@ -205,7 +213,7 @@ def apply_conversation_mode_to_request(request: ModelRequest[Any]) -> ModelReque
     mode = mode_from_configurable(configurable)
     hint = _HINTS[mode]
     out = request
-    if mode != "craft":
+    if mode not in ("craft", "ptc"):
         allowed = allowed_tool_names(mode, extra_read=extra_read_tools(configurable))
         tools_in = list(request.tools or [])
         filtered = [t for t in tools_in if _tool_base_name(_tool_name(t)) in allowed]
@@ -243,7 +251,7 @@ def _tool_block_reason(
     mode: ConversationMode,
     extra_read: Iterable[str],
 ) -> ToolMessage | None:
-    if mode == "craft":
+    if mode in ("craft", "ptc"):
         return None
     allowed = allowed_tool_names(mode, extra_read=extra_read)
     base = _tool_base_name(tool_name)

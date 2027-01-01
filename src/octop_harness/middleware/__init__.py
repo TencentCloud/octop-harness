@@ -17,6 +17,7 @@ from octop_harness.middleware.model_settings import (
 from octop_harness.middleware.native_tool_search import NativeToolSearchMiddleware
 from octop_harness.middleware.peer import PeerAgentMiddleware
 from octop_harness.middleware.pii import detect_pii
+from octop_harness.middleware.ptc_mode import PTCConfig, build_ptc_middleware
 from octop_harness.middleware.tool_search import ToolSearchMiddleware
 
 __all__ = [
@@ -30,9 +31,11 @@ __all__ = [
     "MemoryMiddleware",
     "ModelSettingsMiddleware",
     "NativeToolSearchMiddleware",
+    "PTCConfig",
     "PeerAgentMiddleware",
     "RecallCandidate",
     "ToolSearchMiddleware",
+    "build_ptc_middleware",
     "detect_pii",
     "get_recall_candidates",
 ]
