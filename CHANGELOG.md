@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 删除线程时关闭该线程的所有出站 ACP runner 进程，其他线程仍可复用各自的进程（TencentCloud/Octop#3850）。
+
 ## [1.0.20] - 2026-12-31
 
 ### 新增

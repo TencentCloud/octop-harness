@@ -224,7 +224,7 @@ async for chunk in agent.stream(request):
     print(chunk.delta, end="")
 ```
 
-
+`await agent.adelete_thread(thread_id)` 会关闭当前 Agent 在该线程启动的出站 ACP runner，即使未启用检查点也会关闭。只想关闭会话、保留检查点时，可以在对应的 `ACPService` 上调用 `await service.close_thread_sessions(thread_id=thread_id)`。两种操作都会保留已保存的 ACP 会话 ID。
 
 ### 模型中断后继续执行
 
