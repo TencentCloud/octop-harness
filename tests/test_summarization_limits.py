@@ -565,3 +565,56 @@ def test_trusted_usage_prevents_early_compaction_and_rejects_broken_low_reports(
         ),
     ]
     assert mw._should_summarize(broken_report_messages, estimated) is True
+
+
+def _anchored_upstream(messages: list[Any], event: dict[str, Any]) -> list[Any]:
+    start = next(i for i, m in enumerate(messages) if getattr(m, "id", None) == event["cutoff_message_id"])
+    return [event["summary_message"], *messages[start:]]
+
+
+def _tool_history() -> list[Any]:
+    return [
+        HumanMessage(content="q", id="h0"),
+        AIMessage(
+            content="",
+            id="a1",
+            tool_calls=[
+                {"name": "t", "args": {}, "id": "c1"},
+                {"name": "t", "args": {}, "id": "c2"},
+            ],
+        ),
+        ToolMessage(content="r1", tool_call_id="c1", id="t1"),
+        ToolMessage(content="r2", tool_call_id="c2", id="t2"),
+        AIMessage(content="done", id="a2"),
+    ]
+
+
+@pytest.mark.parametrize("cutoff", ["t1", "t2"])
+def test_cutoff_id_on_tool_message_keeps_parent_ai(cutoff: str) -> None:
+    mw = _cutoff_middleware()
+    mw._apply_event_to_messages = _anchored_upstream
+    harden_summarization_middleware(mw)
+    messages = _tool_history()
+    summary = SimpleNamespace(type="system", content="sum")
+    event = {"summary_message": summary, "cutoff_index": 3, "cutoff_message_id": cutoff}
+    snapshot = dict(event)
+    result = mw._apply_event_to_messages(messages, event)
+    assert result[0] is summary
+    assert [m.id for m in result[1:]] == ["a1", "t1", "t2", "a2"]
+    assert event == snapshot
+
+
+def test_cutoff_id_on_non_tool_message_is_unchanged() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def _apply(messages: list[Any], event: dict[str, Any]) -> list[Any]:
+        seen.append(event)
+        return _anchored_upstream(messages, event)
+
+    mw = _cutoff_middleware()
+    mw._apply_event_to_messages = _apply
+    harden_summarization_middleware(mw)
+    event = {"summary_message": SimpleNamespace(type="system", content="s"), "cutoff_index": 4, "cutoff_message_id": "a2"}
+    mw._apply_event_to_messages(_tool_history(), event)
+    assert seen == [event]
+    assert seen[0] is event
