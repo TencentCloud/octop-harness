@@ -115,6 +115,92 @@ async def test_new_session_without_id_raises() -> None:
         await resume_or_create_session(_Empty(), cwd="/work", session_id=None, load_supported=False)
 
 
+class _StrictConn:
+    """Rejects ``session/new`` and ``session/load`` unless ``mcp_servers`` is on the wire."""
+
+    def __init__(self, *, always_fail: bool = False) -> None:
+        self.always_fail = always_fail
+        self.new_calls: list[dict[str, Any]] = []
+        self.load_calls: list[dict[str, Any]] = []
+
+    async def new_session(self, cwd: str, **kwargs: Any) -> Any:
+        del cwd
+        self.new_calls.append(kwargs)
+        if self.always_fail or "mcp_servers" not in kwargs:
+            raise RuntimeError("Invalid params")
+
+        class _Created:
+            session_id = "sess-new"
+
+        return _Created()
+
+    async def load_session(self, cwd: str, session_id: str, **kwargs: Any) -> Any:
+        del cwd, session_id
+        self.load_calls.append(kwargs)
+        if self.always_fail or "mcp_servers" not in kwargs:
+            raise RuntimeError("Invalid params")
+        return object()
+
+
+@pytest.mark.asyncio
+async def test_new_session_retries_with_empty_mcp_servers_when_omitted_field_rejected(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    conn = _StrictConn()
+    with caplog.at_level("WARNING"):
+        opened = await resume_or_create_session(conn, cwd="/work", session_id=None, load_supported=False)
+    assert opened.session_id == "sess-new"
+    assert conn.new_calls == [{}, {"mcp_servers": []}]
+    assert opened.mcp_degraded is False
+    assert "retried with an explicit empty list" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_new_session_lenient_agent_is_called_once_without_mcp_servers() -> None:
+    calls: list[dict[str, Any]] = []
+
+    class _Lenient:
+        async def new_session(self, cwd: str, **kwargs: Any) -> Any:
+            del cwd
+            calls.append(kwargs)
+
+            class _Created:
+                session_id = "sess-new"
+
+            return _Created()
+
+    opened = await resume_or_create_session(_Lenient(), cwd="/work", session_id=None, load_supported=False)
+    assert opened.session_id == "sess-new"
+    assert calls == [{}]
+
+
+@pytest.mark.asyncio
+async def test_new_session_retry_failure_is_raised_after_one_retry() -> None:
+    conn = _StrictConn(always_fail=True)
+    with pytest.raises(RuntimeError, match="Invalid params"):
+        await resume_or_create_session(conn, cwd="/work", session_id=None, load_supported=False)
+    assert conn.new_calls == [{}, {"mcp_servers": []}]
+
+
+@pytest.mark.asyncio
+async def test_new_session_explicit_empty_list_failure_is_not_retried() -> None:
+    conn = _StrictConn(always_fail=True)
+    with pytest.raises(RuntimeError, match="Invalid params"):
+        await resume_or_create_session(conn, cwd="/work", session_id=None, load_supported=False, mcp_servers=[])
+    assert conn.new_calls == [{"mcp_servers": []}]
+
+
+@pytest.mark.asyncio
+async def test_load_session_retries_with_empty_mcp_servers_when_omitted_field_rejected() -> None:
+    conn = _StrictConn()
+    opened = await resume_or_create_session(conn, cwd="/work", session_id="sess-old", load_supported=True)
+    assert opened.session_id == "sess-old"
+    assert opened.resume_failed is False
+    assert opened.mcp_degraded is False
+    assert conn.load_calls == [{}, {"mcp_servers": []}]
+    assert conn.new_calls == []
+
+
 def test_damaged_index_is_moved_aside_not_overwritten(tmp_path: Path) -> None:
     path = session_index_path(str(tmp_path))
     path.parent.mkdir(parents=True)

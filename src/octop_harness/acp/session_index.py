@@ -246,7 +246,10 @@ def _opened(session_id: str, response: Any, *, degraded: bool, resume_failed: bo
 async def _load_session(conn: Any, *, cwd: str, session_id: str, attached: list[Any] | None) -> OpenedSession | None:
     """Load ``session_id``. A rejected server list is retried without it before giving up."""
     attempts: list[tuple[dict[str, Any], bool]] = [({} if attached is None else {"mcp_servers": attached}, False)]
-    if attached:
+    if attached is None:
+        # ``mcpServers`` is required by the ACP schema; strict agents reject its absence.
+        attempts.append(({"mcp_servers": []}, False))
+    elif attached:
         attempts.append(({"mcp_servers": []}, True))
     for kwargs, degraded in attempts:
         try:
@@ -293,11 +296,19 @@ async def resume_or_create_session(
         kwargs = {} if attached is None else {"mcp_servers": attached}
         created = await conn.new_session(cwd=cwd, **kwargs)
     except Exception:
-        if not attached:
+        if attached is None:
+            # Strict agents reject a request that omits the required ``mcpServers``: retry once with [].
+            created = await conn.new_session(cwd=cwd, mcp_servers=[])
+            logger.warning(
+                "ACP new_session was rejected because mcpServers was omitted; retried with an explicit empty list",
+                exc_info=True,
+            )
+        elif not attached:
             raise
-        logger.warning("ACP new_session rejected MCP servers; opening the session without them", exc_info=True)
-        created = await conn.new_session(cwd=cwd, mcp_servers=[])
-        degraded = True
+        else:
+            logger.warning("ACP new_session rejected MCP servers; opening the session without them", exc_info=True)
+            created = await conn.new_session(cwd=cwd, mcp_servers=[])
+            degraded = True
     new_id = str(getattr(created, "session_id", "") or "").strip()
     if not new_id:
         raise ACPSessionError("ACP new_session returned no session id")
