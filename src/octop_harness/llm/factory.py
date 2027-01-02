@@ -753,6 +753,7 @@ def _get_reasoning_aware_chat_openai(base_cls: type[Any]) -> type[Any]:
 
         def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
             input_ = _sanitize_input_messages(input_)
+            input_ = _repair_tool_pairing(input_)
             # Drop office/PDF ``file`` blocks before LangChain turns them into
             # ``file_data`` data URIs. ModelConfig.input has no file modality,
             # and OpenAI-compatible backends (MiniMax and others) reject the
@@ -867,6 +868,54 @@ def _sanitize_input_messages(input_: Any) -> Any:
             continue
         _sanitize_content_blocks(content)
     return input_
+
+
+_TOOL_RESULT_PLACEHOLDER = "[tool result unavailable: truncated by context compaction]"
+
+
+def _repair_tool_pairing(input_: Any) -> Any:
+    """Make ``tool`` messages pair with a preceding ``assistant.tool_calls``.
+
+    Drops ToolMessages whose call id was not declared by the previous AI turn,
+    and adds a placeholder result for declared calls that never got one. A
+    trailing AI(tool_calls) is left alone (tools are about to run). A valid
+    sequence is returned as the same object.
+    """
+    if not isinstance(input_, list):
+        return input_
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    repaired: list[Any] = []
+    pending: list[str] = []
+    dropped: list[str] = []
+    filled: list[str] = []
+
+    def _flush() -> None:
+        for call_id in pending:
+            repaired.append(ToolMessage(content=_TOOL_RESULT_PLACEHOLDER, tool_call_id=call_id))
+            filled.append(call_id)
+        pending.clear()
+
+    for msg in input_:
+        if isinstance(msg, ToolMessage):
+            if msg.tool_call_id in pending:
+                pending.remove(msg.tool_call_id)
+                repaired.append(msg)
+            else:
+                dropped.append(str(msg.tool_call_id))
+            continue
+        _flush()
+        repaired.append(msg)
+        if isinstance(msg, AIMessage):
+            pending.extend(str(call["id"]) for call in msg.tool_calls if call.get("id"))
+    if not dropped and not filled:
+        return input_
+    logger.warning(
+        "repaired tool-call pairing before request: dropped orphan tool results %s, added placeholders for %s",
+        dropped,
+        filled,
+    )
+    return repaired
 
 
 def _sanitize_content_blocks(content: list[Any]) -> None:

@@ -135,7 +135,23 @@ def _apply_with_cutoff_fallback(original: Callable[..., list[Any]], messages: An
         return original(messages, event)
     message_list = list(messages)
     cutoff_id = event.get("cutoff_message_id")
-    anchored = cutoff_id and any(getattr(message, "id", None) == cutoff_id for message in message_list)
+    anchor_idx = (
+        next((i for i, message in enumerate(message_list) if getattr(message, "id", None) == cutoff_id), None)
+        if cutoff_id
+        else None
+    )
+    anchored = anchor_idx is not None
+    if anchor_idx is not None:
+        aligned = _align_start_to_tool_boundary(message_list, anchor_idx)
+        aligned_id = getattr(message_list[aligned], "id", None)
+        if aligned != anchor_idx and aligned_id:
+            # Never keep a ToolMessage whose AI(tool_calls) parent was summarized away.
+            shifted = dict(event)
+            shifted["cutoff_message_id"] = aligned_id
+            if type(cutoff_idx) is int:
+                shifted["cutoff_index"] = max(0, cutoff_idx - (anchor_idx - aligned))
+            event = shifted
+            cutoff_idx = event["cutoff_index"]
     if not anchored and type(cutoff_idx) is int and cutoff_idx > len(message_list):
         kept = _recent_messages(message_list, summary_fallback_keep())
         logger.warning(
@@ -178,10 +194,15 @@ def _recent_messages(messages: list[Any], keep: int) -> list[Any]:
     """Return the last ``keep`` messages, extended backward to a non-tool turn."""
     if keep <= 0 or not messages:
         return []
-    start = max(0, len(messages) - keep)
+    start = _align_start_to_tool_boundary(messages, max(0, len(messages) - keep))
+    return messages[start:]
+
+
+def _align_start_to_tool_boundary(messages: list[Any], start: int) -> int:
+    """Move ``start`` back off any ToolMessage to the AI message that issued the calls."""
     while start > 0 and _is_tool_message(messages[start]):
         start -= 1
-    return messages[start:]
+    return start
 
 
 def _is_tool_message(message: Any) -> bool:
