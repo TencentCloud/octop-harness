@@ -272,6 +272,13 @@ class ACPService:
             if conversation is not None:
                 await self._close_conversation(conversation)
 
+    async def close_thread_sessions(self, *, thread_id: str) -> None:
+        """Close all live runners for one thread without changing saved session IDs."""
+        async with self._lock:
+            keys = [key for key in self._sessions if key[0] == thread_id]
+            conversations = [self._sessions.pop(key) for key in keys]
+        await self._close_many(conversations)
+
     async def close_all_sessions(self) -> None:
         async with self._lock:
             conversations = list(self._sessions.values())

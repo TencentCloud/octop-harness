@@ -930,7 +930,10 @@ class HarnessAgent:
         return prepared
 
     async def adelete_thread(self, thread_id: str) -> bool:
-        """Delete all checkpoint data for *thread_id* from the underlying checkpointer.
+        """Delete checkpoint data and close this agent's live ACP sessions for *thread_id*.
+
+        Live runners are released even if checkpointing is disabled or the
+        checkpointer fails. Saved ACP session IDs are left intact.
 
         This removes the conversation's actual state (messages, tool
         results, everything the graph persisted) — not just whatever
@@ -960,6 +963,10 @@ class HarnessAgent:
         # Captured write snapshots are per-thread in-memory data; a deleted
         # thread's file contents must not outlive the deletion request.
         self.discard_file_changes(thread_id)
+        # A host may fall back to deleting from its store if the live saver fails.
+        service = getattr(self, "_acp_service", None)
+        if service is not None:
+            await service.close_thread_sessions(thread_id=thread_id)
         if not cp:
             logger.warning(
                 "adelete_thread: checkpointer unavailable; no checkpoint data to delete for thread %r",

@@ -180,7 +180,7 @@ class _Events:
 async def _turn(service: ACPService, cwd: Path, *, thread: str = "thr", text: str = "go", **kwargs: Any) -> Any:
     return await service.run_turn(
         thread_id=thread,
-        runner="fake",
+        runner=kwargs.pop("runner", "fake"),
         prompt_blocks=[{"type": "text", "text": text}],
         cwd=str(cwd),
         on_message=kwargs.pop("on_message", _Events()),
@@ -371,6 +371,50 @@ async def test_closing_busy_sessions_returns_normally_and_closes_all(world: _Wor
     for turn in turns:
         with pytest.raises(ACPSessionError, match="closed"):
             await turn
+
+
+@pytest.mark.parametrize("checkpoint", ["enabled", "disabled", "failing"])
+async def test_delete_thread_closes_only_its_runners(world: _World, tmp_path: Path, checkpoint: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from octop_harness.agent import HarnessAgent
+    from octop_harness.config import HarnessAgentConfig
+
+    runner = ACPRunnerConfig(enabled=True, command="fake-agent")
+    saver = InMemorySaver()
+    if checkpoint == "failing":
+        saver.adelete_thread = AsyncMock(side_effect=RuntimeError("store unavailable"))
+    config = HarnessAgentConfig(
+        workspace_dir=tmp_path,
+        backend={"type": "filesystem", "root_dir": str(tmp_path), "virtual_mode": False},
+        managed_runner="fake",
+        acp_runners={"fake": runner, "second": runner},
+        checkpointer=False if checkpoint == "disabled" else saver,
+        memory_enabled=False,
+    )
+    async with HarnessAgent(config) as agent:
+        service = get_acp_service(str(tmp_path))
+        assert service is not None
+        await _turn(service, tmp_path, thread="a")
+        await _turn(service, tmp_path, thread="a", runner="second")
+        await _turn(service, tmp_path, thread="b")
+        # A replacement agent may already have written its own session ID.
+        index = AcpSessionIndex(session_index_path(str(tmp_path)))
+        index.put("a", "fake", "replacement")
+
+        if checkpoint == "failing":
+            with pytest.raises(RuntimeError, match="store unavailable"):
+                await agent.adelete_thread("a")
+        else:
+            assert await agent.adelete_thread("a") is (checkpoint == "enabled")
+        assert [process.closed for process in world.processes] == [True, True, False]
+        assert await service.get_session("a", "fake") is None
+        assert await service.get_session("a", "second") is None
+        assert index.get("a", "fake") == "replacement"
+        await _turn(service, tmp_path, thread="b", require_existing=True)
+        assert world.agents[2].prompts == 2
 
 
 async def test_concurrent_first_turns_share_one_agent(world: _World, tmp_path: Path) -> None:

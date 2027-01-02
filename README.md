@@ -371,6 +371,8 @@ async for chunk in agent.stream(request):
     print(chunk.delta, end="")
 ```
 
+`await agent.adelete_thread(thread_id)` also stops this agent's outbound ACP runners for that thread, even with checkpointing disabled. To close just the live sessions and keep the checkpoints, use `await service.close_thread_sessions(thread_id=thread_id)` on the owning `ACPService`. Both paths leave saved ACP session IDs intact.
+
 ### Per-invocation tool permissions
 
 Pass `ChatRequest(messages="Hello", allowed_tools=[])` for a chat-only turn, or
